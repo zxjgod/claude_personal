@@ -73,7 +73,7 @@ describe("spillIfLarge (M30)", () => {
     const written = fs.readFileSync(path.join(dir, files[0]!), "utf-8");
     expect(written).toBe(content);
     // The model-facing notice names the path.
-    expect(out).toContain(path.join(dir, files[0]!));
+    expect(out).toContain(fs.realpathSync.native(path.join(dir, files[0]!)));
     expect(spillIfLarge(content, opts({ maxChars: 1000 }))).toBe(out);
     expect(fs.readdirSync(dir)).toEqual(files);
   });

@@ -136,8 +136,9 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
         const writeFileSync = fs.writeFileSync;
         try {
           if (parked) {
+            const canonicalFilePath = path.join(fs.realpathSync.native(root), file);
             fs.writeFileSync = (target, ...params) => {
-              if (target === filePath) {
+              if (target === canonicalFilePath) {
                 if (torn) writeFileSync(target, "partial", "utf8");
                 emit({ paused: file });
                 const release = path.join(root, "release-write");

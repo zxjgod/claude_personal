@@ -272,7 +272,7 @@ if (${partial}) {
   const rename = fs.renameSync;
   fs.renameSync = (from, to) => {
     rename(from, to);
-    if (to !== ${JSON.stringify(paths[0])} || !from.endsWith('.rewind.tmp')) return;
+    if (to !== ${JSON.stringify(fs.realpathSync.native(paths[0]))} || !from.endsWith('.rewind.tmp')) return;
     process.stderr.write('REWIND_PARKED\\n');
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);
   };
@@ -413,7 +413,7 @@ it.each([
       fs.writeFileSync(path.join(root, "release-write"), "");
     }
     expect(await editing.read()).toEqual({ written: file });
-    expect(await rewound).toEqual({ restored: [target], deleted: [] });
+    expect(await rewound).toEqual({ restored: [fs.realpathSync.native(target)], deleted: [] });
     expect(fs.readFileSync(target, "utf8")).toBe(original);
     expect(lockedDuringWrite).toBe(true);
     if (rewind === "fork-rewind") {
@@ -448,7 +448,10 @@ it("recovers a partly written file after the checkpoint lock owner is killed", a
     rewinding = writer("checkpoints-write", "rewinder");
     expect(await rewinding.read()).toEqual({ turns: [1, 2] });
     rewinding.write("rewind");
-    expect(await rewinding.read()).toEqual({ restored: [target], deleted: [] });
+    expect(await rewinding.read()).toEqual({
+      restored: [fs.realpathSync.native(target)],
+      deleted: [],
+    });
     expect(fs.readFileSync(target, "utf8")).toBe("original");
   } finally {
     await Promise.all([!stopped ? editing.close() : undefined, rewinding?.close()]);
