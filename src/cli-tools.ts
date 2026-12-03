@@ -4,7 +4,6 @@
 // gating), MCP resource tools, and ToolSearch.
 // ============================================================
 
-import * as path from "node:path";
 import chalk from "chalk";
 
 import { loadAgentsDir } from "./agents/loadAgentsDir.js";
@@ -50,6 +49,7 @@ export interface ToolSetup {
   toolSources: ReturnType<ToolRegistry["listSources"]>;
   /** The enabled tool set handed to the agent loop. */
   tools: Tool[];
+  reloadPluginMcp: (workspaceRoot: string, pluginName?: string) => Promise<void>;
 }
 
 /**
@@ -209,6 +209,76 @@ export function reloadWorkspaceExtensions(
   return loadWorkspaceExtensions(workspaceRoot, options);
 }
 
+async function loadWorkspaceMcp(
+  mcpManager: MCPManager,
+  workspaceRoot: string,
+  { pluginsOnly = false, pluginName }: { pluginsOnly?: boolean; pluginName?: string } = {},
+): Promise<void> {
+  // Official `disabledMcpjsonServers` (settings.json): skip those servers by
+  // name across every discovered mcp.json — they neither connect nor trigger
+  // the project-config trust prompt.
+  const mergedSettings = readSettings(workspaceRoot);
+  const disabledMcpServers = new Set(
+    (Array.isArray(mergedSettings.disabledMcpjsonServers)
+      ? mergedSettings.disabledMcpjsonServers
+      : []
+    ).filter((n): n is string => typeof n === "string"),
+  );
+  const plugins = new Map<string, ReturnType<typeof readManifest>>();
+  if (
+    !["--safe-mode", "--bare", "--strict-mcp-config"].some((flag) => process.argv.includes(flag))
+  ) {
+    for (const dir of pluginDirs(workspaceRoot)) {
+      const manifest = readManifest(dir);
+      if (pluginName === undefined || manifest?.name.toLowerCase() === pluginName.toLowerCase()) {
+        plugins.set(dir, manifest);
+      }
+    }
+  }
+  const mcpConfigs = discoverMCPConfigs(workspaceRoot, [...plugins.keys()]);
+  for (const cfg of mcpConfigs) {
+    if (pluginsOnly && cfg.scope !== "plugin") continue;
+    const namespace = cfg.scope === "plugin" ? plugins.get(cfg.pluginDir)?.name : undefined;
+    // Trust gate binds on the discovery SCOPE, not a path string comparison
+    // (the old comparison never matched the discovered location, leaving the
+    // gate dead — Top10 #1). Project configs travel with cloned repos and can
+    // spawn arbitrary stdio commands, so they require a fingerprint-trust
+    // confirmation; plugin configs are install-is-trust (see McpConfigScope).
+    const gated = cfg.scope === "project";
+    await mcpManager.loadConfig(cfg.path, {
+      namespace,
+      pluginOwner: cfg.scope === "plugin" ? (namespace?.toLowerCase() ?? "") : undefined,
+      requireTrust: gated,
+      disabledServers: disabledMcpServers,
+      confirm:
+        gated && process.stdin.isTTY && process.stdout.isTTY
+          ? async (descriptions) => {
+              console.log(
+                chalk.yellow(
+                  "\nThis project defines MCP servers that can execute external actions:",
+                ),
+              );
+              for (const description of descriptions) console.log(chalk.gray(`   ${description}`));
+              return (await import("./cli-prompts.js")).askYesNo(
+                "Trust and enable these project MCP servers? [y/N] ",
+              );
+            }
+          : undefined,
+    });
+  }
+  for (const manifest of plugins.values()) {
+    if (manifest?.mcpServers && typeof manifest.mcpServers === "object") {
+      // Inline plugin entries obey the same validation and disabled-server
+      // policy as file-backed configs; strict mode only loads explicit configs.
+      await mcpManager.loadConfig(JSON.stringify({ mcpServers: manifest.mcpServers }), {
+        namespace: manifest.name,
+        pluginOwner: manifest.name.toLowerCase(),
+        disabledServers: disabledMcpServers,
+      });
+    }
+  }
+}
+
 export async function setupTools(deps: {
   workspaceRoot: string;
   verbose: boolean;
@@ -235,65 +305,8 @@ export async function setupTools(deps: {
 
   loadWorkspaceExtensions(workspaceRoot, { customizations, skillsDisabled });
 
-  // MCP Setup
   const mcpManager = new MCPManager();
-  // Official `disabledMcpjsonServers` (settings.json): skip those servers by
-  // name across every discovered mcp.json — they neither connect nor trigger
-  // the project-config trust prompt.
-  const mergedSettings = readSettings(workspaceRoot);
-  const disabledMcpServers = new Set(
-    (Array.isArray(mergedSettings.disabledMcpjsonServers)
-      ? mergedSettings.disabledMcpjsonServers
-      : []
-    ).filter((n): n is string => typeof n === "string"),
-  );
-  const mcpConfigs = discoverMCPConfigs(workspaceRoot);
-  for (const cfg of mcpConfigs) {
-    // Trust gate binds on the discovery SCOPE, not a path string comparison
-    // (the old comparison never matched the discovered location, leaving the
-    // gate dead — Top10 #1). Project configs travel with cloned repos and can
-    // spawn arbitrary stdio commands, so they require a fingerprint-trust
-    // confirmation; plugin configs are install-is-trust (see McpConfigScope).
-    const gated = cfg.scope === "project";
-    await mcpManager.loadConfig(cfg.path, {
-      namespace:
-        cfg.scope === "plugin"
-          ? readManifest(
-              pluginDirs(workspaceRoot).find((dir) => cfg.path.startsWith(`${dir}${path.sep}`)) ??
-                "",
-            )?.name
-          : undefined,
-      requireTrust: gated,
-      disabledServers: disabledMcpServers,
-      confirm:
-        gated && process.stdin.isTTY && process.stdout.isTTY
-          ? async (descriptions) => {
-              console.log(
-                chalk.yellow(
-                  "\nThis project defines MCP servers that can execute external actions:",
-                ),
-              );
-              for (const description of descriptions) console.log(chalk.gray(`   ${description}`));
-              return (await import("./cli-prompts.js")).askYesNo(
-                "Trust and enable these project MCP servers? [y/N] ",
-              );
-            }
-          : undefined,
-    });
-  }
-  for (const dir of customizations && !process.argv.includes("--strict-mcp-config")
-    ? pluginDirs(workspaceRoot)
-    : []) {
-    const manifest = readManifest(dir);
-    if (manifest?.mcpServers && typeof manifest.mcpServers === "object") {
-      // Inline plugin entries obey the same validation and disabled-server
-      // policy as file-backed configs; strict mode only loads explicit configs.
-      await mcpManager.loadConfig(JSON.stringify({ mcpServers: manifest.mcpServers }), {
-        namespace: manifest.name,
-        disabledServers: disabledMcpServers,
-      });
-    }
-  }
+  await loadWorkspaceMcp(mcpManager, workspaceRoot);
   for (const mcpTool of mcpManager.getAllTools()) {
     toolRegistry.register(mcpTool, "mcp");
   }
@@ -354,7 +367,7 @@ export async function setupTools(deps: {
   // CONTENTS fresh on MCP tool-set changes while preserving the array identity
   // the TUI/REPL/agent loop hold.
   const tools = toolRegistry.getEnabledTools();
-  mcpManager.onToolsChanged(() => {
+  const syncMcpTools = () => {
     // Capture the full incoming set BEFORE touching the registry (getAllTools
     // is deduped by name, so the re-register loop below cannot throw on a
     // hostile/broken server listing) — a failure partway through must not
@@ -371,7 +384,8 @@ export async function setupTools(deps: {
     setCoreToolsForSubagents(allowedTools([...CORE_TOOLS, ...incoming], toolSelection));
     tools.length = 0;
     tools.push(...toolRegistry.getEnabledTools());
-  });
+  };
+  mcpManager.onToolsChanged(syncMcpTools);
 
   if (verbose) {
     console.log(`Tools loaded: ${toolRegistry.enabledCount}`);
@@ -388,5 +402,13 @@ export async function setupTools(deps: {
       return toolRegistry.listSources();
     },
     tools,
+    async reloadPluginMcp(root, pluginName) {
+      try {
+        await mcpManager.disconnectPluginServers(pluginName);
+        await loadWorkspaceMcp(mcpManager, root, { pluginsOnly: true, pluginName });
+      } finally {
+        syncMcpTools();
+      }
+    },
   };
 }

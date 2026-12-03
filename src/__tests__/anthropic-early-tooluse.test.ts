@@ -24,6 +24,7 @@ function makeFakeStream(events: FakeEvent[], finalContent: unknown[]) {
     }),
     async *[Symbol.asyncIterator]() {
       for (const e of events) yield e;
+      yield { type: "message_stop" };
     },
   };
 }

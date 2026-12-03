@@ -16,15 +16,16 @@
 // that list are still clipped in place by the context-pipeline budget, so a
 // very long prior run resumes with trimmed tool output — by design.)
 //
-// Orphan semantics: a record left in "running" state belongs to a dead
-// process (we are the only writer of our own records mid-run). listRuns
-// reports them as "interrupted", and the next write heals the status on disk.
+// Each live run has a process claim beside its record. A running snapshot
+// without a live owner is interrupted and can be resumed.
 // ============================================================
 
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Message } from "./types.js";
-import { renameSyncWithRetry } from "./utils/atomic-rename.js";
+import { isUnknownToolOutcome, type Message, type ToolResultMessage } from "./types.js";
+import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
+import { processIsAlive } from "./utils/owned-process.js";
 import { ccrPath } from "./workspace-config.js";
 import type { WorktreeInfo } from "./worktrees.js";
 
@@ -47,53 +48,83 @@ export interface SubagentRunRecord {
   messages: Message[];
   /** Original isolation identity, kept even after an empty worktree is removed. */
   worktree?: WorktreeInfo;
+  /** True when delegation policy, rather than model input, required isolation. */
+  isolationEnforced?: boolean;
+  /** Parent progress snapshots can identify this run even before it reports. */
+  toolInvocationIds?: string[];
 }
 
-let counter = 0;
-/** Monotonic suffix so two concurrent saveRun() calls never share a temp file. */
-let writeSeq = 0;
+const activeRuns = new Map<string, string>();
 
-/** In-process running runs: "<sessionId>/<agentId>". A resume of a live run is
- * rejected; cross-process orphans heal via listRuns' interrupted mapping. */
-const activeRuns = new Set<string>();
-
-export function markRunActive(sessionId: string, agentId: string): void {
-  activeRuns.add(`${sessionId}/${agentId}`);
+function readOwner(file: string): { pid: number; token: string } | undefined {
+  try {
+    const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (Number.isSafeInteger(owner?.pid) && owner.pid > 0 && typeof owner.token === "string")
+      return owner;
+    throw new Error("Invalid sub-agent run owner");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 }
 
-/**
- * Atomic check-and-set over the active marker (single-threaded JS: no await
- * inside, so check+add cannot interleave). Both `task` and `Agent` are
- * concurrency-safe tools, so two calls resuming the SAME id in one assistant
- * turn both passed the earlier isRunActive() check before either marked itself;
- * the loser then wrote the record the winner was still updating. The claimant
- * is the only writer and the only one that releases the marker.
- */
-export function claimRun(sessionId: string, agentId: string): boolean {
-  const key = `${sessionId}/${agentId}`;
-  if (activeRuns.has(key)) return false;
-  activeRuns.add(key);
-  return true;
+/** Claim a fresh run or the exact snapshot checked by the resume caller. */
+export function claimRun(
+  root: string,
+  sessionId: string,
+  agentId: string,
+  expected?: SubagentRunRecord,
+): "claimed" | "busy" | "changed" {
+  const file = `${recordPath(root, sessionId, agentId)}.owner`;
+  if (activeRuns.has(file)) return "busy";
+  return withFileLock(file, () => {
+    const owner = readOwner(file);
+    if (owner && processIsAlive(owner.pid)) return "busy";
+    if (JSON.stringify(loadRun(root, sessionId, agentId)) !== JSON.stringify(expected))
+      return "changed";
+    const token = randomUUID();
+    atomicWriteFile(file, JSON.stringify({ pid: process.pid, token }));
+    activeRuns.set(file, token);
+    return "claimed";
+  });
 }
 
-export function unmarkRunActive(sessionId: string, agentId: string): void {
-  activeRuns.delete(`${sessionId}/${agentId}`);
+export function releaseRun(root: string, sessionId: string, agentId: string): void {
+  const file = `${recordPath(root, sessionId, agentId)}.owner`;
+  const token = activeRuns.get(file);
+  if (!token) return;
+  try {
+    withFileLock(file, () => {
+      if (readOwner(file)?.token === token) fs.rmSync(file, { force: true });
+    });
+  } catch {
+    // Leave the claim visible until the process exits if the release could not be recorded.
+  } finally {
+    activeRuns.delete(file);
+  }
 }
 
-export function isRunActive(sessionId: string, agentId: string): boolean {
-  return activeRuns.has(`${sessionId}/${agentId}`);
+export function isRunActive(root: string, sessionId: string, agentId: string): boolean {
+  const file = `${recordPath(root, sessionId, agentId)}.owner`;
+  if (activeRuns.has(file)) return true;
+  try {
+    const owner = readOwner(file);
+    return !!owner && processIsAlive(owner.pid);
+  } catch {
+    // An unreadable claim cannot be safely replaced.
+    return true;
+  }
 }
 
-/** Human-readable unique id per session: <type>-<base36 time>-<seq>.
+/** Human-readable unique id per session: <type>-<base36 time>-<random suffix>.
  *  The type name is sanitized because it becomes a FILE name: plugin-namespaced
  *  agents are registered as "ns:agent" (loadAgentsDir namespace option) and a
  *  colon is an illegal NTFS character — the write then failed with EINVAL,
  *  saveRun swallowed it, and the agentId handed back for `resume` pointed at a
  *  record that was never written. */
 export function newAgentId(typeName: string): string {
-  counter = (counter + 1) % 46656; // 36^3
   const safe = typeName.replace(/[^\w.-]/g, "_") || "agent";
-  return `${safe}-${Date.now().toString(36)}-${counter.toString(36).padStart(3, "0")}`;
+  return `${safe}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
 }
 
 function runsDirFor(sessionsDir: string, sessionId: string): string {
@@ -111,7 +142,7 @@ function recordPath(workspaceRoot: string, sessionId: string, agentId: string): 
   // Same allow-list newAgentId() sanitizes the type name against — keeping ':'
   // out means a lookup can never map to a file saveRun could not have written.
   const safe = agentId.replace(/[^\w.-]/g, "_");
-  return path.join(runsDir(workspaceRoot, sessionId), `${safe}.json`);
+  return path.resolve(runsDir(workspaceRoot, sessionId), `${safe}.json`);
 }
 
 /** Create a new run record in "running" state. Never throws. */
@@ -143,14 +174,13 @@ export function createRun(
 export function saveRun(workspaceRoot: string, run: SubagentRunRecord): void {
   try {
     const file = recordPath(workspaceRoot, run.sessionId, run.agentId);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    // Per-write temp name: two processes (or two parallel writers in one
-    // process) sharing `<file>.tmp` could rename a half-written buffer into
-    // place — the record then failed to parse and became unresumable.
-    writeSeq = (writeSeq + 1) % 1_000_000;
-    const tmp = `${file}.${process.pid}.${writeSeq}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ ...run, updatedAt: new Date().toISOString() }), "utf-8");
-    renameSyncWithRetry(tmp, file);
+    const ownerFile = `${file}.owner`;
+    const token = activeRuns.get(ownerFile);
+    withFileLock(ownerFile, () => {
+      const owner = readOwner(ownerFile);
+      if (token ? owner?.token !== token : !!owner && processIsAlive(owner.pid)) return;
+      atomicWriteFile(file, JSON.stringify({ ...run, updatedAt: new Date().toISOString() }));
+    });
   } catch {
     // Resume data is best-effort — never break the sub-agent over persistence.
   }
@@ -174,10 +204,7 @@ export function loadRun(
   }
 }
 
-/**
- * Every stored run of a session, oldest first. Records stuck in "running"
- * belong to a dead process — reported as "interrupted" (orphan resume).
- */
+/** Every stored run, oldest first. A saved running status without a live owner is interrupted. */
 export function listRuns(workspaceRoot: string, sessionId: string): SubagentRunRecord[] {
   try {
     const dir = runsDir(workspaceRoot, sessionId);
@@ -189,7 +216,11 @@ export function listRuns(workspaceRoot: string, sessionId: string): SubagentRunR
           fs.readFileSync(path.join(dir, name), "utf-8"),
         ) as SubagentRunRecord;
         if (!parsed || typeof parsed.agentId !== "string") continue;
-        out.push(parsed.status === "running" ? { ...parsed, status: "interrupted" } : parsed);
+        const active = isRunActive(workspaceRoot, sessionId, parsed.agentId);
+        out.push({
+          ...parsed,
+          status: active ? "running" : parsed.status === "running" ? "interrupted" : parsed.status,
+        });
       } catch {
         // Corrupt file — skip.
       }
@@ -198,6 +229,42 @@ export function listRuns(workspaceRoot: string, sessionId: string): SubagentRunR
   } catch {
     return [];
   }
+}
+
+/** Add saved run identities to the model's view of unresolved tool calls. */
+export function annotateSubagentRecovery(
+  workspaceRoot: string,
+  sessionId: string,
+  messages: Message[],
+): Message[] {
+  const unresolved = new Map<string, ToolResultMessage>();
+  for (const message of messages) {
+    if (message.role === "tool" && message.toolInvocationId && isUnknownToolOutcome(message))
+      unresolved.set(message.toolInvocationId, message);
+  }
+  if (unresolved.size === 0) return messages;
+
+  const enriched = new Map<Message, Message>();
+  for (const run of listRuns(workspaceRoot, sessionId)) {
+    if (
+      run.sessionId !== sessionId ||
+      !/^[\w.-]+$/.test(run.agentId) ||
+      !["running", "interrupted", "completed", "error"].includes(run.status) ||
+      !Array.isArray(run.toolInvocationIds)
+    )
+      continue;
+    for (const invocationId of run.toolInvocationIds) {
+      const message = unresolved.get(invocationId);
+      if (!message) continue;
+      const tool = message.name?.trim().toLowerCase() === "task" ? "Task" : "Agent";
+      const detail =
+        run.status === "running"
+          ? `This ${tool} run is still active (agent id: ${run.agentId}). Wait for it before trying to continue it.`
+          : `Saved ${tool} run ${run.agentId} (${run.status}). To continue this run, call ${tool} with resume: "${run.agentId}" and a continuation prompt.`;
+      enriched.set(message, { ...message, content: `${message.content}\n${detail}` });
+    }
+  }
+  return enriched.size ? messages.map((message) => enriched.get(message) ?? message) : messages;
 }
 
 /** Delete all run records of a session from its resolved sessions directory. */

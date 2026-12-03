@@ -12,12 +12,19 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { agentLoop, WORKER_COMPACT_THRESHOLD } from "./agent-loop.js";
+import { delegationBudgetFromEnv, remainingInvocationBudget } from "./delegation-budget.js";
 import { createModelCaller } from "./llm-adapter.js";
 import { consumeSubagentLoop, subagentTerminalError } from "./subagent-outcome.js";
 import { extractLastAssistantText, getCoreToolsForSubagents } from "./subagents.js";
-import { deriveSubContext, type Message, type ToolContext } from "./types.js";
-import { renameSyncWithRetry } from "./utils/atomic-rename.js";
+import {
+  deriveSubContext,
+  type Message,
+  type SubAgentProgress,
+  type ToolContext,
+} from "./types.js";
 import { CancellationScope } from "./utils/cancellation.js";
+import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
+import { processIsAlive } from "./utils/owned-process.js";
 import { Semaphore } from "./utils/semaphore.js";
 import { createSubAgentApprover } from "./utils/subagent-security.js";
 import {
@@ -25,6 +32,7 @@ import {
   parseWorkflowPlan,
   runWorkflowPlan,
   type StepResult,
+  WorkflowWorkerBudgetError,
 } from "./workflow-dsl.js";
 
 const WORKER_PROMPT = [
@@ -61,6 +69,14 @@ export const __workerSlots = {
   reset: (): void => workerSlots.reset(),
 };
 
+const activeWorkerFinalizers = new Set<(reason?: string) => void>();
+
+export const __workerLifecycle = {
+  get active() {
+    return activeWorkerFinalizers.size;
+  },
+};
+
 export async function runWorkerAgent(
   prompt: string,
   context: ToolContext,
@@ -89,7 +105,22 @@ export async function runWorkerAgent(
         askUser: approver,
         abortSignal,
       }),
-      () => {},
+      (event) => {
+        if (event.type === "tool_use") {
+          context.onSubAgentProgress?.({
+            subagentName: "workflow-worker",
+            phase: "tool_use",
+            toolName: event.name,
+            input: event.input,
+          });
+        } else if (event.type === "tool_results") {
+          context.onSubAgentProgress?.({
+            subagentName: "workflow-worker",
+            phase: "tool_results",
+            results: event.results,
+          });
+        }
+      },
     );
     errorMessage = subagentTerminalError(completion);
   } catch (error) {
@@ -105,6 +136,11 @@ export async function runWorkerAgent(
   throw new Error("worker incomplete: no final report");
 }
 
+interface UnconfirmedWorkflowWorker {
+  invocationId: string;
+  location: string;
+}
+
 export interface WorkflowRecord {
   id: string;
   status: "running" | "completed" | "failed";
@@ -112,20 +148,171 @@ export interface WorkflowRecord {
   finishedAt?: number;
   logs: string[];
   result?: string;
+  budgetExhausted?: boolean;
+  budgetMs?: number;
+  failedWorker?: string;
+  checkpointId?: string;
+  unconfirmedWorkers?: UnconfirmedWorkflowWorker[];
 }
 
 interface WorkflowSnapshot {
   version: 2;
   sessionId: string;
   id: string;
+  lineageId?: string;
   startedAt: number;
+  status?: WorkflowRecord["status"];
   cache: Record<string, string>;
   unconfirmed: Record<string, string>;
+  callerConfirmed?: string[];
+}
+
+function unconfirmedWorkers(unconfirmed: Record<string, string>): UnconfirmedWorkflowWorker[] {
+  return Object.entries(unconfirmed).map(([invocationId, location]) => ({
+    invocationId,
+    location,
+  }));
+}
+
+function describeUnconfirmed(workers: UnconfirmedWorkflowWorker[]): string {
+  return workers
+    .slice(0, 12)
+    .map(({ location, invocationId }) => `${location} (${invocationId})`)
+    .join(", ");
 }
 
 const workflowRoot = (context: Pick<ToolContext, "workspaceRoot">) =>
   path.join(context.workspaceRoot, ".claude", "workflow-runs");
 const workflowPrefix = (sessionId: string) => `${sessionId.replace(/[^a-zA-Z0-9_-]/g, "_")}-`;
+
+function workflowLineage(snapshot: { lineageId?: unknown }, runId: string): string {
+  const lineageId = snapshot.lineageId ?? runId;
+  if (typeof lineageId !== "string" || !/^[a-zA-Z0-9_-]+$/.test(lineageId))
+    throw new Error("Invalid workflow lineage id");
+  return lineageId;
+}
+
+function workflowOwnerPath(root: string, prefix: string, lineageId: string): string {
+  return path.join(path.dirname(root), "workflow-owners", `${prefix}${lineageId}.json`);
+}
+
+function workflowHeadPath(root: string, prefix: string, lineageId: string): string {
+  return path.join(path.dirname(root), "workflow-owners", `${prefix}${lineageId}.head`);
+}
+
+function readWorkflowOwner(
+  file: string,
+): { pid: number; runId: string; token: string } | undefined {
+  try {
+    const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (
+      Number.isSafeInteger(owner?.pid) &&
+      owner.pid > 0 &&
+      typeof owner.runId === "string" &&
+      typeof owner.token === "string"
+    )
+      return owner;
+    throw new Error("Invalid workflow owner record");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function claimWorkflow(file: string, runId: string): () => void {
+  const token = randomUUID();
+  withFileLock(file, () => {
+    const owner = readWorkflowOwner(file);
+    if (owner && processIsAlive(owner.pid))
+      throw new Error(
+        `Workflow ${owner.runId} is still running or stopping in this recovery lineage`,
+      );
+    atomicWriteFile(file, JSON.stringify({ pid: process.pid, runId, token }));
+  });
+  return () => {
+    try {
+      withFileLock(file, () => {
+        if (readWorkflowOwner(file)?.token === token) fs.rmSync(file, { force: true });
+      });
+    } catch {
+      // If removal fails, a later process can reclaim the record after this owner exits.
+    }
+  };
+}
+
+function loadResumeSnapshot(file: string, sessionId: string, runId: string) {
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (
+    !saved ||
+    (saved.version !== 1 &&
+      (saved.version !== 2 ||
+        saved.sessionId !== sessionId ||
+        saved.id !== runId ||
+        saved.unconfirmed === undefined)) ||
+    (saved.unconfirmed !== undefined &&
+      (!saved.unconfirmed ||
+        typeof saved.unconfirmed !== "object" ||
+        Array.isArray(saved.unconfirmed) ||
+        Object.values(saved.unconfirmed).some((value) => typeof value !== "string"))) ||
+    (saved.callerConfirmed !== undefined &&
+      (!Array.isArray(saved.callerConfirmed) ||
+        saved.callerConfirmed.some((key: unknown) => typeof key !== "string")))
+  )
+    throw new Error("Invalid workflow snapshot for this session");
+  return saved;
+}
+
+/** Called only while holding the lineage claim. Older runs predate the head file. */
+function loadCurrentWorkflowSnapshot(
+  root: string,
+  sessionId: string,
+  resumeId: string,
+  lineageId: string,
+) {
+  const prefix = workflowPrefix(sessionId);
+  const load = (id: string) => ({
+    ...loadResumeSnapshot(path.join(root, `${prefix}${id}.json`), sessionId, id),
+    id,
+  });
+  const requested = load(resumeId);
+  if (workflowLineage(requested, resumeId) !== lineageId)
+    throw new Error("Workflow recovery lineage changed while claiming it");
+  let head: string | undefined;
+  try {
+    head = fs.readFileSync(workflowHeadPath(root, prefix, lineageId), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (head !== undefined) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(head)) throw new Error("Invalid current workflow run id");
+    const current = head === resumeId ? requested : load(head);
+    if (workflowLineage(current, head) !== lineageId)
+      throw new Error("Current workflow checkpoint belongs to another lineage");
+    return current;
+  }
+
+  let current = requested;
+  const unresolved = new Map<string, unknown>(Object.entries(current.unconfirmed ?? {}));
+  for (const file of fs.readdirSync(root)) {
+    const candidateId = file.startsWith(prefix) ? file.slice(prefix.length, -5) : "";
+    if (candidateId === resumeId || !file.endsWith(".json") || !/^wf-[a-z0-9-]+$/.test(candidateId))
+      continue;
+    try {
+      const candidate = load(candidateId);
+      if (workflowLineage(candidate, candidateId) !== lineageId) continue;
+      if ((candidate.startedAt ?? 0) > (current.startedAt ?? 0)) current = candidate;
+      for (const [key, location] of Object.entries(candidate.unconfirmed ?? {}))
+        if (!unresolved.has(key)) unresolved.set(key, location);
+    } catch {
+      // This entry could be unrelated or unreadable. The selected run was validated above.
+    }
+  }
+  // Older branches may have unknown effects absent from the most recent history.
+  // Keep those entries unless the current snapshot contains a report for the exact key.
+  for (const [key, report] of Object.entries(current.cache ?? {}))
+    if (typeof report === "string") unresolved.delete(key);
+  return { ...current, unconfirmed: { ...Object.fromEntries(unresolved), ...current.unconfirmed } };
+}
 
 const WORKFLOWS = new Map<string, { sessionId: string; record: WorkflowRecord }>();
 let wfCounter = 0;
@@ -159,16 +346,31 @@ export function listWorkflows(
         file !== `${prefix}${snapshot.id}.json`
       )
         continue;
-      if (!records.has(snapshot.id) && Object.keys(snapshot.unconfirmed).length > 0)
+      const owner = readWorkflowOwner(
+        workflowOwnerPath(root, prefix, workflowLineage(snapshot, snapshot.id)),
+      );
+      if (owner?.runId === snapshot.id && processIsAlive(owner.pid)) {
+        if (!records.has(snapshot.id))
+          records.set(snapshot.id, {
+            id: snapshot.id,
+            startedAt: snapshot.startedAt,
+            status: "running",
+            logs: [],
+          });
+      } else if (!records.has(snapshot.id) && Object.keys(snapshot.unconfirmed).length > 0) {
+        const workers = unconfirmedWorkers(snapshot.unconfirmed);
         records.set(snapshot.id, {
           id: snapshot.id,
           startedAt: snapshot.startedAt,
-          status: "failed",
+          status: snapshot.status === "completed" ? "completed" : "failed",
+          checkpointId: snapshot.id,
+          unconfirmedWorkers: workers,
           logs: [
-            `Unconfirmed workers: ${Object.values(snapshot.unconfirmed).slice(0, 12).join(", ")}`,
-            "Inspect their effects before retrying.",
+            `Unconfirmed workers: ${describeUnconfirmed(workers)}`,
+            "Inspect their effects before confirming reports or retrying.",
           ],
         });
+      }
     } catch {
       // A missing or unreadable snapshot does not prevent listing other runs.
     }
@@ -184,6 +386,7 @@ export function resetWorkflows(): void {
 export interface WorkflowOptions {
   resumeFromRunId?: string;
   retryUnconfirmed?: boolean;
+  reconcileUnconfirmed?: { checkpointId: string; reports: Record<string, string> };
   args?: unknown;
   agentRunner?: (
     prompt: string,
@@ -199,13 +402,23 @@ export async function runWorkflow(
   options: WorkflowOptions = {},
 ): Promise<WorkflowRecord> {
   const agentRunner = options.agentRunner ?? runWorkerAgent;
+  const delegationBudget = delegationBudgetFromEnv();
   const id = `wf-${Date.now().toString(36)}-${++wfCounter}-${randomUUID().slice(0, 8)}`;
   const cache = new Map<string, string>();
   const unconfirmed = new Map<string, string>();
+  const callerConfirmed = new Set<string>();
   const occurrences = new Map<string, number>();
+  const workerFinalizers = new Set<(reason?: string) => void>();
+  const runningWorkers = new Set<Promise<string>>();
   const runRoot = workflowRoot(context);
   const prefix = workflowPrefix(context.sessionId);
   const snapshotPath = path.join(runRoot, `${prefix}${id}.json`);
+  let lineageId = id;
+  let published = false;
+  let releaseOwnership: (() => void) | undefined;
+  const ensureOwnership = () => {
+    releaseOwnership ??= claimWorkflow(workflowOwnerPath(runRoot, prefix, lineageId), id);
+  };
   const record: WorkflowRecord = {
     id,
     status: "running",
@@ -215,23 +428,35 @@ export async function runWorkflow(
   WORKFLOWS.set(snapshotPath, { sessionId: context.sessionId, record });
 
   const saveProgress = () => {
+    ensureOwnership();
     const data: WorkflowSnapshot = {
       version: 2,
       sessionId: context.sessionId,
       id,
+      lineageId,
       startedAt: record.startedAt,
+      status: record.status,
       cache: Object.fromEntries(cache),
       unconfirmed: Object.fromEntries(unconfirmed),
+      ...(callerConfirmed.size > 0 && { callerConfirmed: [...callerConfirmed] }),
     };
     fs.mkdirSync(runRoot, { recursive: true });
-    const temp = `${snapshotPath}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(data));
-    renameSyncWithRetry(temp, snapshotPath);
+    atomicWriteFile(snapshotPath, JSON.stringify(data));
+    if (!published) {
+      // Publish the new target only after it exists, before any worker starts.
+      atomicWriteFile(workflowHeadPath(runRoot, prefix, lineageId), id);
+      published = true;
+    }
+    record.checkpointId = id;
+    record.unconfirmedWorkers = unconfirmedWorkers(data.unconfirmed);
   };
 
   const timeoutMs = Math.max(1, options.timeoutMs ?? 120_000);
   const workflowScope = new CancellationScope(context.abortSignal);
   let revoked = false;
+  let budgetFailure:
+    | { budgetMs?: number; workerLocation: string; workerStarted: boolean }
+    | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
@@ -243,36 +468,69 @@ export async function runWorkflow(
   });
 
   try {
+    const reconciliation = options.reconcileUnconfirmed;
+    if (reconciliation && !options.resumeFromRunId)
+      throw new Error("Reconciling worker reports requires resumeFromRunId");
     if (options.resumeFromRunId) {
       const resumeId = options.resumeFromRunId;
       if (!/^[a-zA-Z0-9_-]+$/.test(resumeId)) throw new Error("Invalid workflow run id");
       const source = path.join(runRoot, `${prefix}${resumeId}.json`);
       if (WORKFLOWS.get(source)?.record.status === "running")
         throw new Error(`Workflow ${resumeId} is still running`);
-      const saved = JSON.parse(fs.readFileSync(source, "utf8"));
-      if (
-        saved.version !== 1 &&
-        (saved.version !== 2 ||
-          saved.sessionId !== context.sessionId ||
-          saved.id !== resumeId ||
-          !saved.unconfirmed ||
-          typeof saved.unconfirmed !== "object" ||
-          Array.isArray(saved.unconfirmed) ||
-          Object.values(saved.unconfirmed).some((value) => typeof value !== "string"))
-      )
-        throw new Error("Invalid workflow snapshot for this session");
-      const unresolved = Object.values(saved.unconfirmed ?? {});
-      if (unresolved.length && !options.retryUnconfirmed)
-        throw new Error(
-          `Workflow ${resumeId} has ${unresolved.length} unconfirmed worker outcome(s): ${unresolved.slice(0, 12).join(", ")}. Inspect their effects before resuming with retryUnconfirmed: true.`,
-        );
+      lineageId = workflowLineage(
+        loadResumeSnapshot(source, context.sessionId, resumeId),
+        resumeId,
+      );
+      ensureOwnership();
+      const saved = loadCurrentWorkflowSnapshot(runRoot, context.sessionId, resumeId, lineageId);
+      record.checkpointId = saved.id;
+      record.unconfirmedWorkers = unconfirmedWorkers(saved.unconfirmed ?? {});
+      // A retry may stop before reaching a previously unconfirmed worker.
+      // Keep its record until that same invocation produces a saved report.
+      for (const { invocationId, location } of record.unconfirmedWorkers)
+        unconfirmed.set(invocationId, location);
       for (const [key, value] of Object.entries(saved.cache ?? {}))
-        if (typeof value === "string") cache.set(key, value);
+        if (typeof value === "string" && !unconfirmed.has(key)) cache.set(key, value);
+      for (const key of saved.callerConfirmed ?? []) if (cache.has(key)) callerConfirmed.add(key);
+      if (reconciliation) {
+        if (reconciliation.checkpointId !== saved.id)
+          throw new Error(
+            `Workflow checkpoint changed to ${saved.id}; inspect it before confirming reports`,
+          );
+        const reports = Object.entries(reconciliation.reports);
+        if (reports.length === 0) throw new Error("Supply at least one confirmed worker report");
+        for (const [key, report] of reports) {
+          if (!unconfirmed.has(key) || typeof report !== "string" || !report.trim())
+            throw new Error(
+              "Each report must identify an unconfirmed invocation and contain confirmed text",
+            );
+        }
+        for (const [key, report] of reports) {
+          cache.set(key, report);
+          unconfirmed.delete(key);
+          callerConfirmed.add(key);
+        }
+      }
     }
     // Parse BEFORE racing the timeout: a malformed plan is the caller's
     // mistake and should fail fast with a precise message, not surface as a
     // generic timeout.
     const plan = parseWorkflowPlan(script);
+    // A resumed plan can finish entirely from cache. Publish its inherited state
+    // even before any new worker starts so the returned run id remains resumable.
+    const blocked = unconfirmed.size > 0 && !options.retryUnconfirmed;
+    if (options.resumeFromRunId && (!blocked || reconciliation)) {
+      if (blocked) record.status = "failed";
+      saveProgress();
+      if (reconciliation)
+        record.logs.push(
+          `Saved ${Object.keys(reconciliation.reports).length} caller-confirmed worker report(s)`,
+        );
+    }
+    if (blocked)
+      throw new Error(
+        `Workflow ${record.checkpointId} has ${unconfirmed.size} unconfirmed worker outcome(s). Inspect their effects before confirming reports or resuming with retryUnconfirmed: true.`,
+      );
     if (options.args !== undefined) {
       record.logs.push(`args: ${safePreview(options.args)}`);
     }
@@ -295,14 +553,109 @@ export async function runWorkflow(
             .digest("hex");
           const cached = cache.get(key);
           if (cached !== undefined) {
-            record.logs.push(`resumed: ${label ?? key.slice(0, 8)}`);
+            record.logs.push(
+              `resumed: ${label ?? key.slice(0, 8)}${callerConfirmed.has(key) ? " (caller-confirmed)" : ""}`,
+            );
             return cached;
           }
           const workerLocation = stepPath ?? label ?? key.slice(0, 8);
+          const remainingBudget = remainingInvocationBudget(delegationBudget);
+          if (remainingBudget <= 0) {
+            budgetFailure = { budgetMs: 0, workerLocation, workerStarted: false };
+            throw new WorkflowWorkerBudgetError(
+              `worker ${workerLocation} has no invocation budget remaining; no worker was started`,
+            );
+          }
+          const effectiveBudgetMs = Number.isFinite(remainingBudget)
+            ? Math.max(0, Math.floor(remainingBudget))
+            : undefined;
+          const workerStartedAt = Date.now();
+          const workerScope = new CancellationScope(workflowScope.signal);
+          let workerBudgetExhausted = false;
+          let workerBudgetTimer: ReturnType<typeof setTimeout> | undefined;
+          let workerHeartbeat: ReturnType<typeof setInterval> | undefined;
+          let terminalReason: string | undefined;
+          const emitProgress = (
+            phase: SubAgentProgress["phase"],
+            detail: Partial<SubAgentProgress> = {},
+          ) => {
+            try {
+              context.onSubAgentProgress?.({
+                subagentName: workerLocation,
+                phase,
+                agentId: workerLocation,
+                resumed: Boolean(options.resumeFromRunId),
+                elapsedMs: Date.now() - workerStartedAt,
+                budgetMs: effectiveBudgetMs,
+                budgetExhausted: workerBudgetExhausted,
+                isolationEnforced: false,
+                ...detail,
+              });
+            } catch {
+              // Progress observers cannot alter cache or recovery semantics.
+            }
+          };
+          let finalized = false;
+          const finalize = (reason?: string) => {
+            if (finalized) return;
+            finalized = true;
+            if (workerBudgetTimer) clearTimeout(workerBudgetTimer);
+            if (workerHeartbeat) clearInterval(workerHeartbeat);
+            workerScope.dispose();
+            workerFinalizers.delete(finalize);
+            activeWorkerFinalizers.delete(finalize);
+            emitProgress("done", {
+              reason:
+                reason ??
+                terminalReason ??
+                (workerBudgetExhausted
+                  ? "budget_exhausted"
+                  : workflowScope.aborted || workerScope.signal.aborted
+                    ? "aborted"
+                    : "model_error"),
+            });
+          };
+          workerFinalizers.add(finalize);
+          activeWorkerFinalizers.add(finalize);
           unconfirmed.set(key, workerLocation);
           saveProgress();
-          const result = await agentRunner(prompt, context, workflowScope.signal);
-          if (!workflowScope.aborted) {
+          if (Number.isFinite(remainingBudget)) {
+            workerBudgetTimer = setTimeout(() => {
+              workerBudgetExhausted = true;
+              workerScope.cancel("hard", "Workflow worker time budget exhausted");
+            }, remainingBudget);
+          }
+          emitProgress("started", { reason: "running" });
+          if (delegationBudget.progressIntervalMs > 0) {
+            workerHeartbeat = setInterval(() => {
+              if (!workerScope.signal.aborted) emitProgress("progress", { reason: "running" });
+            }, delegationBudget.progressIntervalMs);
+          }
+          try {
+            const workerContext: ToolContext = {
+              ...context,
+              onSubAgentProgress: (event) => {
+                if (event.phase === "tool_use" || event.phase === "tool_results") {
+                  emitProgress(event.phase, {
+                    toolName: event.toolName,
+                    input: event.input,
+                    results: event.results,
+                  });
+                }
+              },
+            };
+            const pending = agentRunner(prompt, workerContext, workerScope.signal);
+            runningWorkers.add(pending);
+            const result = await pending.finally(() => {
+              runningWorkers.delete(pending);
+            });
+            if (workflowScope.aborted) {
+              terminalReason = "aborted";
+              return result;
+            }
+            if (workerScope.signal.aborted || workerBudgetExhausted) {
+              throw new Error("Workflow worker time budget exhausted");
+            }
             cache.set(key, result);
             unconfirmed.delete(key);
             try {
@@ -312,8 +665,27 @@ export async function runWorkflow(
               unconfirmed.set(key, workerLocation);
               throw error;
             }
+            terminalReason = "end_turn";
+            return result;
+          } catch (error) {
+            if (workerBudgetExhausted && !workflowScope.aborted) {
+              budgetFailure = {
+                budgetMs: effectiveBudgetMs,
+                workerLocation,
+                workerStarted: true,
+              };
+              terminalReason = "budget_exhausted";
+              throw new WorkflowWorkerBudgetError(
+                `worker time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}; ${workerLocation} remains unconfirmed`,
+                { cause: error },
+              );
+            }
+            terminalReason =
+              workflowScope.aborted || workerScope.signal.aborted ? "aborted" : "model_error";
+            throw error;
+          } finally {
+            finalize();
           }
-          return result;
         },
         log: (line) => record.logs.push(line),
         signal: workflowScope.signal,
@@ -323,15 +695,39 @@ export async function runWorkflow(
     record.status = "completed";
     record.finishedAt = Date.now();
     record.result = renderResult(result);
+    if (unconfirmed.size) {
+      record.logs.push(
+        `Unconfirmed workers from prior inputs: ${describeUnconfirmed(record.unconfirmedWorkers ?? [])}. Inspect their effects before confirming reports or retrying.`,
+      );
+    }
+    if (releaseOwnership) saveProgress();
   } catch (error) {
     record.status = "failed";
     record.finishedAt = Date.now();
     record.logs.push(`error: ${error instanceof Error ? error.message : String(error)}`);
+    if (budgetFailure) {
+      record.budgetExhausted = true;
+      record.budgetMs = budgetFailure.budgetMs;
+      record.failedWorker = budgetFailure.workerLocation;
+      if (budgetFailure.workerStarted) {
+        record.logs.push(`unconfirmed worker: ${budgetFailure.workerLocation}`);
+      }
+    }
     if (revoked) record.logs.push("note: timed out; in-flight worker calls were revoked");
+    if (record.unconfirmedWorkers?.length)
+      record.logs.push(
+        `Unconfirmed workers at checkpoint ${record.checkpointId}: ${describeUnconfirmed(record.unconfirmedWorkers)}`,
+      );
   } finally {
     if (timer) clearTimeout(timer);
     if (!workflowScope.aborted) workflowScope.cancel("hard", "workflow completed");
+    for (const finalize of [...workerFinalizers]) finalize("aborted");
     workflowScope.dispose();
+    if (releaseOwnership) {
+      // The caller can receive a timeout before all cancelled workers have settled.
+      if (runningWorkers.size) void Promise.allSettled([...runningWorkers]).then(releaseOwnership);
+      else releaseOwnership();
+    }
   }
 
   return record;

@@ -11,7 +11,7 @@
 // one turn.
 // ============================================================
 import chalk from "chalk";
-import { restoreToTurn, turnOfMessage } from "../checkpoint.js";
+import { latestCheckpointTurn, restoreToTurn, turnOfMessage } from "../checkpoint.js";
 import { isSyntheticUserMessage } from "../tui/history-replay.js";
 import type { Message } from "../types.js";
 import type { SlashCommand } from "./types.js";
@@ -50,52 +50,45 @@ export const rewindCommand: SlashCommand = {
     // user turn (1-based). Its checkpoint tag — read straight off the message
     // object — identifies the boundary to restore, including resumed turns.
     // Untagged legacy messages can only rewind the conversation.
-    const targetMsgIndex = userIdx[Math.max(0, userIdx.length - n)]!;
-    const cpTurn = turnOfMessage(messages[targetMsgIndex] as Message, ctx.sessionId);
+    const cutAt = userIdx[Math.max(0, userIdx.length - n)]!;
+    const cpTurn = turnOfMessage(messages[cutAt] as Message, ctx.sessionId);
     let restored = 0;
     let deleted = 0;
-    if (cpTurn !== null) {
-      const r = restoreToTurn(ctx.sessionId, cpTurn);
-      if (r.failures?.length) {
-        console.log(
-          chalk.red(
-            `  Rewind incomplete: ${r.failures.map((f) => `${f.path}: ${f.error}`).join("; ")}. Conversation and checkpoints retained for retry.`,
-          ),
-        );
-        return;
-      }
-      restored = r.restored.length;
-      deleted = r.deleted.length;
-    }
+    const target =
+      cpTurn === null
+        ? undefined
+        : { turn: cpTurn, visibleThrough: latestCheckpointTurn(messages, ctx.sessionId) };
 
-    if (n >= userIdx.length) {
-      const before = messages.length;
-      messages.length = 0;
-      console.log(chalk.gray(`  Rewound all ${userIdx.length} turn(s) (${before} → 0 messages).`));
-    } else {
-      // Keep everything before the (length - n)-th user message.
-      const cutAt = userIdx[userIdx.length - n]!;
-      const before = messages.length;
-      messages.length = cutAt;
-      console.log(chalk.gray(`  Rewound ${n} turn(s) (${before} → ${messages.length} messages).`));
-    }
-
-    // Top10 #9: persist the truncated conversation IMMEDIATELY. File
-    // restoration above is synchronous on-disk state, but the session file
-    // used to stay un-rewound until the next turn's auto-save — a kill in
-    // between left "files restored, session history not", and resume showed
-    // ghost turns whose edits no longer existed. The TUI's Esc+Esc picker
-    // path already saves (run.tsx deps.onSave); this aligns the slash path.
-    if (ctx.persistence) {
-      try {
-        await ctx.persistence.save(ctx.sessionId, messages, { taskState: "paused" });
-      } catch (error) {
-        console.warn(
-          chalk.yellow("  Failed to persist the rewound session (rewind itself succeeded):"),
-          error instanceof Error ? error.message : String(error),
-        );
+    // Validate the visible transcript before restoring files. The truncated
+    // transcript and its new revision are published together under the session lock.
+    try {
+      const result = ctx.persistence
+        ? await ctx.persistence.rewriteHistory(
+            ctx.sessionId,
+            messages,
+            messages.slice(0, cutAt),
+            target,
+          )
+        : target && restoreToTurn(ctx.sessionId, target.turn, target.visibleThrough);
+      if (result?.failures?.length)
+        throw new Error(result.failures.map(({ path, error }) => `${path}: ${error}`).join("; "));
+      if (result) {
+        restored = result.restored.length;
+        deleted = result.deleted.length;
       }
+    } catch (error) {
+      console.log(
+        chalk.red(`  Rewind incomplete: ${error instanceof Error ? error.message : String(error)}`),
+      );
+      return;
     }
+    const before = messages.length;
+    messages.length = cutAt;
+    const label = n >= userIdx.length ? `all ${userIdx.length}` : String(n);
+    console.log(
+      chalk.gray(`  Rewound ${label} turn(s) (${before} → ${messages.length} messages).`),
+    );
+
     if (cpTurn === null) {
       console.log(chalk.gray("  (This turn has no file checkpoint to restore.)"));
     } else if (restored > 0 || deleted > 0) {

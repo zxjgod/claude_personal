@@ -10,6 +10,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { BETA_HEADER, betaHeaderValue } from "./api-betas.js";
 import { anthropicEffort, getEffort, resolveEffortMaxTokens } from "./effort.js";
+import { IncompleteModelStreamError } from "./model-error-diagnostics.js";
 import {
   DEFAULT_ANTHROPIC_MODEL,
   modelMaxOutput,
@@ -490,8 +491,9 @@ export const anthropicCaller: ModelCaller = async function* (
   abortSignal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    stream.on("text", (text) => {
-      void text;
+    let confirmedMessage: Anthropic.Message | undefined;
+    stream.on("message", (message) => {
+      confirmedMessage = message;
     });
 
     // P1 early-start: a tool_use block's arguments stream as input_json_delta
@@ -505,11 +507,17 @@ export const anthropicCaller: ModelCaller = async function* (
       { id: string; name: string; jsonBuf: string; startInput: unknown }
     >();
     const emittedToolUseIds = new Set<string>();
+    let messageStopped = false;
 
     for await (const event of stream) {
       combined.touch(); // stall watchdog: any stream activity rearms the timer
       if (abortSignal?.aborted) break;
-      if (event.type === "content_block_start") {
+      if (event.type === "message_stop") {
+        messageStopped = true;
+        // The SDK has already assembled content and usage at message_stop.
+        // A proxy can leave the HTTP response open after the logical end.
+        if (confirmedMessage) break;
+      } else if (event.type === "content_block_start") {
         if (event.content_block.type === "tool_use") {
           pendingToolUseByIndex.set(event.index, {
             id: event.content_block.id,
@@ -572,7 +580,8 @@ export const anthropicCaller: ModelCaller = async function* (
       return;
     }
 
-    const final = await stream.finalMessage();
+    if (!messageStopped) throw new IncompleteModelStreamError("message_stop");
+    const final = confirmedMessage ?? (await stream.finalMessage());
 
     // Collect signed thinking blocks alongside tool_use. They are attached to
     // the `done` event (atomic handoff: the signature only exists here, never

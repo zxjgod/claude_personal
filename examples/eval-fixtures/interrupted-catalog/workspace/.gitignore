@@ -1,0 +1,7 @@
+dist/
+node_modules/
+.claude/*
+!.claude/agents/
+.claude/agents/*
+!.claude/agents/catalog-worker.md
+.env

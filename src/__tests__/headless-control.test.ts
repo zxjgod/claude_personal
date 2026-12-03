@@ -2,6 +2,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, expect, it, vi } from "vitest";
 import { parseCliArgs } from "../cli-args.js";
 import { runHeadless } from "../headless.js";
+import { HeadlessControlChannel } from "../headless-control.js";
 import type { Message, ModelCaller, ModelConfig, Tool, ToolContext } from "../types.js";
 
 afterEach(() => {
@@ -129,6 +130,45 @@ function permissionRequest(frames: ReturnType<ReturnType<typeof harness>["frames
     (frame) => frame.type === "control_request" && frame.request?.subtype === "can_use_tool",
   );
 }
+
+it("cancels a scoped approval and ignores its late interrupt without denying sibling requests", async () => {
+  const frames: { type: string; request_id: string }[] = [];
+  const channel = new HeadlessControlChannel(
+    (frame) => frames.push(frame as { type: string; request_id: string }),
+    {
+      interrupt: vi.fn(),
+      setModel: vi.fn(),
+      setPermissionMode: vi.fn(),
+      currentModel: () => "fixture",
+    },
+  );
+  const scope = new AbortController();
+  const worker = channel.requestPermission(
+    "write",
+    { filePath: "worker.txt" },
+    undefined,
+    scope.signal,
+  );
+  const sibling = channel.requestPermission("write", { filePath: "sibling.txt" });
+  scope.abort();
+  expect(frames).toHaveLength(3);
+  expect(frames[2]).toEqual({ type: "control_cancel_request", request_id: frames[0]!.request_id });
+  await expect(worker).resolves.toEqual({
+    behavior: "deny",
+    message: "permission request cancelled",
+  });
+  channel.handleResponse({
+    request_id: frames[0]!.request_id,
+    subtype: "success",
+    response: { behavior: "deny", interrupt: true },
+  });
+  channel.handleResponse({
+    request_id: frames[1]!.request_id,
+    subtype: "success",
+    response: { behavior: "allow" },
+  });
+  await expect(sibling).resolves.toEqual({ behavior: "allow" });
+});
 
 it("routes permission asks through can_use_tool and executes on allow", async () => {
   const calls: Record<string, unknown>[] = [];
@@ -275,7 +315,7 @@ it.each([
   expect(result?.message.content[0].is_error).toBe(true);
 });
 
-it("interrupts a parked approval, ignores its late allow, and approves the next turn", async () => {
+it("interrupts a parked approval and keeps its late allow and replayed interrupt out of the next turn", async () => {
   const calls: Record<string, unknown>[] = [];
   let call = 0;
   const caller: ModelCaller = async function* () {
@@ -320,11 +360,15 @@ it("interrupts a parked approval, ignores its late allow, and approves the next 
         response: { subtype: "success", request_id: requestId, response: { behavior: "allow" } },
       });
     approve(first.request_id);
+    h.send({ type: "control_request", request_id: "cancel", request: { subtype: "interrupt" } });
     h.send({ type: "control_request", request_id: "barrier", request: { subtype: "initialize" } });
     await vi.waitFor(() =>
       expect(h.frames().some((frame) => frame.response?.request_id === "barrier")).toBe(true),
     );
     expect(calls).toEqual([]);
+    const cancelReplies = h.frames().filter((frame) => frame.response?.request_id === "cancel");
+    expect(cancelReplies).toHaveLength(2);
+    expect(cancelReplies[1]).toEqual(cancelReplies[0]);
     approve(second.request_id);
     h.input.end();
     await h.run;
@@ -335,7 +379,7 @@ it("interrupts a parked approval, ignores its late allow, and approves the next 
         .filter((frame) => frame.type === "result")
         .map((frame) => frame.is_error),
     ).toEqual([true, false]);
-    expect(process.exitCode).toBe(0);
+    expect(process.exitCode ?? 0).toBe(0);
   } finally {
     h.input.end();
     await h.run;

@@ -6,17 +6,38 @@
 // history accumulation, status transitions, and the tool surface.
 // ============================================================
 
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Mock the model caller: yields one text chunk then done (no tool calls).
+const modelState = vi.hoisted(() => ({ started: undefined as (() => void) | undefined })); // Mock the model caller: yields one text chunk then done (no tool calls).
 vi.mock("../llm-adapter.js", () => ({
   createModelCaller: () =>
-    async function* () {
+    async function* (
+      messages: Message[],
+      _tools: unknown,
+      _prompt: string,
+      _config: unknown,
+      signal?: AbortSignal,
+    ) {
+      const latest = messages.at(-1);
+      if (JSON.stringify(latest?.content).includes("EXHAUST")) {
+        yield { type: "text_delta", delta: "partial team report" };
+        modelState.started?.();
+        if (!signal) throw new Error("team worker abort signal is required");
+        await new Promise<never>((_resolve, reject) => {
+          const abort = () => reject(new DOMException("The operation was aborted", "AbortError"));
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+        });
+      }
       yield { type: "text_delta", delta: "agent reply" };
       yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop" };
     },
 }));
 
+import { restoreSessionRuntime, saveSessionRuntime } from "../session-runtime.js";
 import {
   createAgents,
   getAgent,
@@ -33,7 +54,7 @@ import {
   TaskStopTool,
   TeamCreateTool,
 } from "../tools/breadth/team.js";
-import type { ModelConfig, ToolContext } from "../types.js";
+import type { Message, ModelConfig, SubAgentProgress, ToolContext } from "../types.js";
 
 const modelConfig: ModelConfig = { provider: "deepseek", model: "deepseek-chat", apiKey: "k" };
 
@@ -55,7 +76,11 @@ function runContext(): TeamRunContext {
   };
 }
 
-beforeEach(() => resetTeams());
+beforeEach(() => {
+  resetTeams();
+  vi.unstubAllEnvs();
+  modelState.started = undefined;
+});
 
 describe("team manager state", () => {
   it("creates named agents with valid roles", () => {
@@ -118,6 +143,94 @@ describe("runAgentTurn", () => {
     expect(userTexts).toEqual(["first", "second"]);
   });
 
+  it("keeps budget exhaustion local and resumes the same team member after a snapshot restore", async () => {
+    createAgents("team-sess", [
+      { role: "general", name: "w" },
+      { role: "general", name: "sibling" },
+    ]);
+    const parent = new AbortController();
+    const progress: SubAgentProgress[] = [];
+    const context: TeamRunContext = {
+      ...runContext(),
+      parentSignal: parent.signal,
+      onProgress: (event) => progress.push(event),
+    };
+    await runAgentTurn(context, "w", "first");
+    progress.length = 0;
+    vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "200");
+    vi.stubEnv("CCR_AGENT_PROGRESS_INTERVAL_MS", "10");
+    vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+    let targetStarted = false;
+    modelState.started = () => {
+      targetStarted = true;
+    };
+    const guard = setTimeout(() => parent.abort("Team budget test guard"), 1000);
+    const [exhausted, sibling] = await Promise.all([
+      runAgentTurn(context, "w", "EXHAUST"),
+      runAgentTurn(context, "sibling", "continue normally"),
+    ]).finally(() => clearTimeout(guard));
+    expect(targetStarted).toBe(true);
+    expect(exhausted).toMatchObject({
+      timedOut: true,
+      budgetExhausted: true,
+      budgetMs: 200,
+    });
+    expect(exhausted.error).toContain("time budget exhausted");
+    expect(sibling.error).toBeUndefined();
+    expect(parent.signal.aborted).toBe(false);
+    expect(getAgent("team-sess", "sibling")?.status).toBe("done");
+    expect(getAgent("team-sess", "w")).toMatchObject({ status: "stopped" });
+    expect(getAgent("team-sess", "w")?.error).toContain("time budget exhausted");
+    const targetProgress = progress.filter((event) => event.subagentName === "w");
+    expect(targetProgress[0]).toMatchObject({
+      phase: "started",
+      agentId: "w",
+      resumed: true,
+      budgetMs: 200,
+    });
+    expect(targetProgress.some((event) => event.phase === "progress")).toBe(true);
+    expect(targetProgress.at(-1)).toMatchObject({
+      phase: "done",
+      reason: "budget_exhausted",
+      budgetExhausted: true,
+    });
+
+    const savedMessages = getAgent("team-sess", "w")?.messages.length;
+    const savedProgress = progress.length;
+    vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() - 1));
+    const noBudget = await runAgentTurn(context, "w", "NO_BUDGET");
+    expect(noBudget.error).toContain("no invocation budget remains");
+    expect(noBudget).toMatchObject({ timedOut: true, budgetExhausted: true, budgetMs: 0 });
+    expect(getAgent("team-sess", "w")?.messages.length).toBe(savedMessages);
+    expect(progress.length).toBe(savedProgress);
+
+    const snapshotRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-team-budget-"));
+    try {
+      saveSessionRuntime(snapshotRoot, "team-sess");
+      resetTeams();
+      restoreSessionRuntime(snapshotRoot, "team-sess");
+      expect(getAgent("team-sess", "w")).toMatchObject({ status: "stopped" });
+      expect(getAgent("team-sess", "w")?.error).toContain("time budget exhausted");
+      expect(getAgent("team-sess", "w")?.messages.length).toBe(savedMessages);
+      expect(getAgent("team-sess", "sibling")?.status).toBe("done");
+
+      vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "2000");
+      vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 10000));
+      const recovered = await runAgentTurn(context, "w", "FINISH");
+      expect(recovered.error).toBeUndefined();
+      expect(recovered.output).toBe("agent reply");
+      expect(getAgent("team-sess", "w")?.status).toBe("done");
+      const users = getAgent("team-sess", "w")
+        ?.messages.filter((message) => message.role === "user")
+        .map((message) => JSON.stringify(message.content));
+      expect(users).toEqual(
+        ["first", "EXHAUST", "FINISH"].map((text) => JSON.stringify([{ type: "text", text }])),
+      );
+    } finally {
+      fs.rmSync(snapshotRoot, { recursive: true, force: true });
+    }
+  });
+
   it("errors for an unknown agent", async () => {
     const r = await runAgentTurn(runContext(), "ghost", "hi");
     expect(r.error).toContain("No agent");
@@ -156,6 +269,28 @@ describe("team tools", () => {
     await new Promise((res) => setTimeout(res, 20));
     const got = await TaskGetTool.call({ agent_id: "bg" }, ctx());
     expect(got.content).toContain("agent reply");
+  });
+
+  it("send_message exposes budget exhaustion without aborting the parent", async () => {
+    await TeamCreateTool.call({ agents: [{ role: "general", name: "bounded" }] }, ctx());
+    const parent = new AbortController();
+    vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "200");
+    vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+    const guard = setTimeout(() => parent.abort("Team tool budget test guard"), 1000);
+    const result = await SendMessageTool.call(
+      { agent_id: "bounded", message: "EXHAUST" },
+      { ...ctx(), abortSignal: parent.signal },
+    ).finally(() => clearTimeout(guard));
+    expect(result.error).toContain("time budget exhausted");
+    expect(result.metadata).toMatchObject({
+      agentId: "bounded",
+      incomplete: true,
+      timedOut: true,
+      budgetExhausted: true,
+      budgetMs: 200,
+    });
+    expect(parent.signal.aborted).toBe(false);
+    expect(getAgent("team-sess", "bounded")?.status).toBe("stopped");
   });
 
   it("send_message errors for unknown agent", async () => {

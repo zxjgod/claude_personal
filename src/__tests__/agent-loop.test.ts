@@ -3,16 +3,21 @@
 // ============================================================
 
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { agentLoop } from "../agent-loop.js";
+import { anthropicCaller } from "../anthropic-adapter.js";
+import { createModelCaller } from "../llm-adapter.js";
+import { describeModelError, type ModelErrorDiagnostic } from "../model-error-diagnostics.js";
+import { WriteTool } from "../tools/core/write.js";
 import { createJob, settleJob } from "../tools/job-store.js";
 import { drainNotifications, resetNotifications } from "../tools/notifications.js";
 import { buildTool } from "../tools/registry.js";
 import { SPILL_DIR } from "../tools/truncation.js";
-import type { Message, ModelCaller, ModelConfig, StreamEvent, Tool } from "../types.js";
+import type { LoopEvent, Message, ModelCaller, ModelConfig, StreamEvent, Tool } from "../types.js";
 
 function makeMockCaller(responses: StreamEvent[][]): ModelCaller {
   let callIndex = 0;
@@ -44,6 +49,201 @@ const testConfig: ModelConfig = {
 };
 
 describe("agentLoop", () => {
+  it.each([
+    "socket failure",
+    "premature EOF",
+    "open socket after message_stop",
+  ])("settles a real Anthropic stream after %s", async (mode) => {
+    let requests = 0;
+    const opening =
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"fixture","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}\n\n';
+    const server = http.createServer((request, response) => {
+      requests++;
+      if (requests === 1 && mode !== "open socket after message_stop") {
+        if (mode === "socket failure") request.socket.destroy();
+        else {
+          response.writeHead(200, { "content-type": "text/event-stream" });
+          response.end(opening);
+        }
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const complete = `${[
+        opening.trimEnd(),
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered"}}',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}',
+        'event: message_stop\ndata: {"type":"message_stop"}',
+        "",
+      ].join("\n\n")}`;
+      if (mode === "open socket after message_stop") response.write(complete);
+      else response.end(complete);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const retries: Array<{ attempt: number; error: { name: string; category: string } }> = [];
+    try {
+      const address = server.address() as { port: number };
+      const result = await drain(
+        agentLoop(
+          messages("recover the connection"),
+          [],
+          anthropicCaller,
+          {
+            provider: "anthropic",
+            model: "fixture",
+            apiKey: "fixture-unused",
+            baseURL: `http://127.0.0.1:${address.port}`,
+          },
+          {
+            systemPrompt: "s",
+            maxTurns: 2,
+            speculation: false,
+            abortSignal: AbortSignal.timeout(6000),
+            onModelRetry: (info) => retries.push(info),
+          },
+        ),
+      );
+      expect(result.terminal.reason).toBe("completed");
+      if (mode === "open socket after message_stop") {
+        expect(requests).toBe(1);
+        expect(retries).toEqual([]);
+      } else {
+        expect(requests).toBe(2);
+        expect(retries).toHaveLength(1);
+        expect(retries[0]).toMatchObject({
+          attempt: 1,
+          error:
+            mode === "socket failure"
+              ? {
+                  message: "Connection error.",
+                  category: "reset",
+                  cause: { name: "TypeError", cause: { code: "UND_ERR_SOCKET" } },
+                }
+              : { code: "ERR_MODEL_STREAM_INCOMPLETE", category: "connection" },
+        });
+      }
+      expect(
+        result.events.some((event) => event.type === "text_delta" && event.delta === "recovered"),
+      ).toBe(true);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 10000);
+
+  it.each([
+    "clean EOF",
+    "socket reset",
+  ])("recovers a truncated OpenAI-compatible stream after %s", async (mode) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-incomplete-model-stream-"));
+    const confirmed = path.join(root, "confirmed.txt");
+    const unconfirmed = path.join(root, "unconfirmed.txt");
+    const requests: string[] = [];
+    let socketToClose: http.ServerResponse | undefined;
+    const server = http.createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      requests.push(body);
+      const attempt = requests.length;
+      const delta =
+        attempt <= 2
+          ? {
+              content: attempt === 2 ? "Discard this incomplete response." : undefined,
+              tool_calls: [
+                {
+                  index: 0,
+                  type: "function",
+                  id: attempt === 1 ? "confirmed-write" : "unconfirmed-write",
+                  function: {
+                    name: "write",
+                    arguments: JSON.stringify({
+                      filePath: attempt === 1 ? confirmed : unconfirmed,
+                      content: "saved",
+                    }),
+                  },
+                },
+              ],
+            }
+          : { content: "Recovered with the original write intact." };
+      const frame = (delta: unknown, finish_reason: string | null) =>
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(frame(delta, null));
+      // A proxy can close cleanly after valid SSE data without sending a terminal chunk.
+      if (mode === "socket reset" && attempt <= 2) {
+        socketToClose = response;
+        if (attempt === 1) response.write(frame({}, "tool_calls"));
+      } else {
+        response.end(attempt === 2 ? "" : frame({}, attempt === 1 ? "tool_calls" : "stop"));
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const config: ModelConfig = {
+        provider: "custom",
+        model: "fixture",
+        apiKey: "fixture-unused",
+        baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+      };
+      const history = messages("Save the confirmed file and finish.");
+      const retries: ModelErrorDiagnostic[] = [];
+      const result = await drain(
+        agentLoop(history, [WriteTool], createModelCaller(config), config, {
+          systemPrompt: "",
+          maxTurns: 3,
+          onModelRetry: (info) => retries.push(info.error),
+          toolContext: {
+            workspaceRoot: root,
+            sessionId: path.basename(root),
+            permissionMode: "acceptEdits",
+          },
+        }),
+        (event) => {
+          if (
+            (event.type === "tool_use" && event.id === "confirmed-write") ||
+            (event.type === "text_delta" && event.delta === "Discard this incomplete response.")
+          ) {
+            socketToClose?.destroy();
+            socketToClose = undefined;
+          }
+        },
+      );
+      expect(
+        result.terminal.reason,
+        JSON.stringify({
+          requests: requests.length,
+          error: describeModelError(result.terminal.error),
+        }),
+      ).toBe("completed");
+      expect(requests).toHaveLength(3);
+      expect(fs.readFileSync(confirmed, "utf8")).toBe("saved");
+      expect(fs.existsSync(unconfirmed)).toBe(false);
+      expect(retries).toHaveLength(1);
+      expect(retries[0]).toMatchObject(
+        mode === "socket reset"
+          ? { category: "reset", code: "ERR_STREAM_PREMATURE_CLOSE" }
+          : { code: "ERR_MODEL_STREAM_INCOMPLETE" },
+      );
+      expect(result.events.find((event) => event.type === "usage")?.usageIncomplete).toBe(true);
+      expect(requests.at(-1)).toContain("confirmed-write");
+      expect(requests.at(-1)).not.toContain("unconfirmed-write");
+      expect(
+        result.events.some(
+          (event) => event.type === "tool_use" && event.id === "unconfirmed-write",
+        ),
+      ).toBe(false);
+      expect(history.at(-1)).toMatchObject({
+        role: "assistant",
+        content: "Recovered with the original write intact.",
+      });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 15000);
+
   it("does not apply an implicit turn limit to a main task", async () => {
     let callCount = 0;
     const readTool: Tool = {
@@ -1499,11 +1699,12 @@ function messages(text: string): Message[] {
 // ============================================================
 
 /** Drain the loop, returning both the yielded events and the typed terminal. */
-async function drain(gen: ReturnType<typeof agentLoop>) {
+async function drain(gen: ReturnType<typeof agentLoop>, observe?: (event: LoopEvent) => void) {
   const events: any[] = [];
   let res = await gen.next();
   while (!res.done) {
     events.push(res.value);
+    observe?.(res.value);
     res = await gen.next();
   }
   return { events, terminal: res.value };

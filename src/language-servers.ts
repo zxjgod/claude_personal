@@ -36,34 +36,71 @@ export interface LanguageServerConfig {
   extensionToLanguage: Record<string, string>;
   initializationOptions?: unknown;
 }
-function configurations(root: string): Record<string, LanguageServerConfig> {
-  const layers: Record<string, LanguageServerConfig>[] = [];
-  for (const file of [
-    path.join(userConfigRoot(), "lsp.json"),
-    path.join(root, ".claude", "lsp.json"),
-  ]) {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function serverDefinitions(raw: string): unknown {
+  const value: unknown = JSON.parse(raw);
+  return isRecord(value) ? (value.lspServers ?? value) : undefined;
+}
+
+function configurations(root: string) {
+  const servers = new Map<string, { config: LanguageServerConfig; pluginOwner?: string }>();
+  const add = (definitions: unknown, pluginDir?: string, pluginOwner?: string) => {
+    if (!isRecord(definitions)) return;
+    const expand = (value: string) =>
+      pluginDir ? value.replaceAll(/\$\{(?:CCR|CLAUDE)_PLUGIN_ROOT\}/g, () => pluginDir) : value;
+    for (const [name, value] of Object.entries(definitions)) {
+      if (!isRecord(value)) continue;
+      const { command, args, extensionToLanguage, initializationOptions } = value;
+      if (
+        typeof command !== "string" ||
+        !command.trim() ||
+        (args !== undefined &&
+          (!Array.isArray(args) || args.some((arg) => typeof arg !== "string"))) ||
+        !isRecord(extensionToLanguage) ||
+        Object.values(extensionToLanguage).some(
+          (language) => typeof language !== "string" || !language,
+        )
+      )
+        continue;
+      // User/project definitions share names. Independent packages keep their own.
+      servers.set(JSON.stringify([pluginDir, name]), {
+        config: {
+          command: expand(command),
+          args: args?.map(expand),
+          extensionToLanguage: extensionToLanguage as Record<string, string>,
+          initializationOptions,
+        },
+        pluginOwner,
+      });
+    }
+  };
+  const project = path.join(root, ".claude", "lsp.json");
+  for (const file of [path.join(userConfigRoot(), "lsp.json"), project]) {
     try {
       const raw = fs.readFileSync(file, "utf8");
-      if (file === path.join(root, ".claude", "lsp.json") && !isExecutableConfigTrusted(file, raw))
-        continue;
-      const value = JSON.parse(raw);
-      layers.push(value.lspServers ?? value);
+      if (file === project && !isExecutableConfigTrusted(file, raw)) continue;
+      add(serverDefinitions(raw));
     } catch {
       /* optional */
     }
   }
   for (const dir of pluginDirs(root)) {
     const manifest = readManifest(dir);
-    if (manifest?.lspServers && typeof manifest.lspServers === "object")
-      layers.push(manifest.lspServers as Record<string, LanguageServerConfig>);
-    else if (typeof manifest?.lspServers === "string")
-      try {
-        layers.push(JSON.parse(fs.readFileSync(path.resolve(dir, manifest.lspServers), "utf8")));
-      } catch {
-        /* isolated */
-      }
+    const declared = manifest?.lspServers;
+    try {
+      const definitions =
+        typeof declared === "string"
+          ? serverDefinitions(fs.readFileSync(path.resolve(dir, declared), "utf8"))
+          : declared;
+      add(definitions, dir, manifest?.name.toLowerCase());
+    } catch {
+      /* isolated */
+    }
   }
-  return Object.assign({}, ...layers);
+  return servers;
 }
 export class LanguageServer {
   private process: ChildProcessWithoutNullStreams | undefined;
@@ -84,6 +121,7 @@ export class LanguageServer {
   constructor(
     private root: string,
     private config: LanguageServerConfig,
+    readonly pluginOwner?: string,
   ) {}
   async start(): Promise<void> {
     if (this.initialized) return this.initialized;
@@ -252,9 +290,29 @@ export class LanguageServer {
     });
   }
 }
-const clients = new Map<string, LanguageServer>();
+const clients = new Map<string, Map<string, LanguageServer>>();
+export async function disposePluginLanguageServers(
+  root: string,
+  pluginName?: string,
+): Promise<void> {
+  const workspace = clients.get(root);
+  if (!workspace) return;
+  const owner = pluginName?.toLowerCase();
+  const closing: Promise<void>[] = [];
+  for (const [key, server] of workspace) {
+    if (server.pluginOwner === undefined || (owner !== undefined && server.pluginOwner !== owner))
+      continue;
+    workspace.delete(key);
+    closing.push(server.dispose());
+  }
+  if (!workspace.size) clients.delete(root);
+  await Promise.all(closing);
+}
+
 export async function disposeLanguageServers(): Promise<void> {
-  const closing = [...clients.values()].map((server) => server.dispose());
+  const closing = [...clients.values()].flatMap((workspace) =>
+    [...workspace.values()].map((server) => server.dispose()),
+  );
   clients.clear();
   await Promise.all(closing);
 }
@@ -269,17 +327,32 @@ export async function languageServerFor(
   const resolution = resolveAllowedWorkspaceFile(file, root);
   if (!resolution.ok) throw new Error(resolution.error);
   const extension = path.extname(file);
-  for (const [name, config] of Object.entries(configurations(root))) {
-    const language = config.extensionToLanguage?.[extension];
-    if (!language || typeof config.command !== "string") continue;
-    const key = `${root}\0${name}\0${JSON.stringify(config)}`;
-    let server = clients.get(key);
+  const active = new Map(
+    [...configurations(root)].map(([name, entry]) => [
+      `${name}\0${JSON.stringify(entry.config)}`,
+      entry,
+    ]),
+  );
+  const workspace = clients.get(root) ?? new Map<string, LanguageServer>();
+  const closing: Promise<void>[] = [];
+  for (const [key, server] of workspace) {
+    if (active.has(key)) continue;
+    workspace.delete(key);
+    closing.push(server.dispose());
+  }
+  for (const [key, { config, pluginOwner }] of active) {
+    const language = config.extensionToLanguage[extension];
+    if (!language) continue;
+    let server = workspace.get(key);
     if (!server) {
-      server = new LanguageServer(root, config);
-      clients.set(key, server);
+      server = new LanguageServer(root, config, pluginOwner);
+      workspace.set(key, server);
+      clients.set(root, workspace);
     }
-    await server.open(resolution.path, language);
+    await Promise.all([server.open(resolution.path, language), ...closing]);
     return { server, language, file: resolution.path };
   }
+  if (!workspace.size) clients.delete(root);
+  await Promise.all(closing);
   return undefined;
 }

@@ -13,7 +13,7 @@ import * as fs from "node:fs";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { recordChange } from "../../change-tracker.js";
-import { shadowBeforeWrite } from "../../checkpoint.js";
+import { withCheckpointedFileEdit } from "../../checkpoint.js";
 import {
   getLspClient,
   filterByFile as lspFilterByFile,
@@ -150,108 +150,109 @@ export const NotebookEditTool: Tool = buildTool({
 
     const mode = input.mode ?? "replace";
     try {
-      const statBefore = statMtimeMs(filePath);
-      const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
-      if (!gate.ok) return { content: "", error: gate.reason! };
+      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+        const statBefore = statMtimeMs(filePath);
+        const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
+        if (!gate.ok) return { content: "", error: gate.reason! };
 
-      const raw = fs.readFileSync(filePath, "utf-8");
-      let nb: Notebook;
-      try {
-        nb = JSON.parse(raw);
-      } catch {
-        return { content: "", error: "File is not valid JSON / .ipynb" };
-      }
-      if (!Array.isArray(nb.cells)) {
-        return { content: "", error: "Notebook has no cells array" };
-      }
+        const raw = fs.readFileSync(filePath, "utf-8");
+        let nb: Notebook;
+        try {
+          nb = JSON.parse(raw);
+        } catch {
+          return { content: "", error: "File is not valid JSON / .ipynb" };
+        }
+        if (!Array.isArray(nb.cells)) {
+          return { content: "", error: "Notebook has no cells array" };
+        }
 
-      // Addressing: official addresses a cell by its content `id`; this project
-      // historically used a 0-based index. Both are accepted; an explicit index
-      // wins when both are present (same rule as official-parameter aliases).
-      const explicitIndex = input.cellIndex ?? -1;
-      const cellId = input.cellId ?? "";
-      const hasIndex = input.cellIndex !== undefined;
-      let idx = explicitIndex;
-      let addressedBy = `cell ${explicitIndex}`;
-      if (!hasIndex) {
-        if (cellId.length > 0) {
-          const found = indexOfCellId(nb, cellId);
-          if (found === -1) {
+        // Addressing: official addresses a cell by its content `id`; this project
+        // historically used a 0-based index. Both are accepted; an explicit index
+        // wins when both are present (same rule as official-parameter aliases).
+        const explicitIndex = input.cellIndex ?? -1;
+        const cellId = input.cellId ?? "";
+        const hasIndex = input.cellIndex !== undefined;
+        let idx = explicitIndex;
+        let addressedBy = `cell ${explicitIndex}`;
+        if (!hasIndex) {
+          if (cellId.length > 0) {
+            const found = indexOfCellId(nb, cellId);
+            if (found === -1) {
+              return {
+                content: "",
+                error:
+                  `cell_id "${cellId}" not found in ${input.filePath}. ` +
+                  `Notebooks saved before nbformat 4.5 carry no cell ids; use cellIndex for those.`,
+              };
+            }
+            idx = found;
+            addressedBy = `cell_id "${cellId}"`;
+          } else if (mode === "insert") {
+            // Official: with no cell_id, an inserted cell goes at the BEGINNING.
+            idx = -1;
+            addressedBy = "the start of the notebook";
+          } else {
+            return { content: "", error: "one of cellIndex or cellId is required" };
+          }
+        }
+
+        if (mode === "delete") {
+          if (idx < 0 || idx >= nb.cells.length) {
             return {
               content: "",
-              error:
-                `cell_id "${cellId}" not found in ${input.filePath}. ` +
-                `Notebooks saved before nbformat 4.5 carry no cell ids; use cellIndex for those.`,
+              error: `cellIndex ${idx} out of range (0..${nb.cells.length - 1})`,
             };
           }
-          idx = found;
-          addressedBy = `cell_id "${cellId}"`;
+          nb.cells.splice(idx, 1);
         } else if (mode === "insert") {
-          // Official: with no cell_id, an inserted cell goes at the BEGINNING.
-          idx = -1;
-          addressedBy = "the start of the notebook";
+          if (typeof input.source !== "string") {
+            return { content: "", error: "insert requires source" };
+          }
+          const newCell: NotebookCell = {
+            cell_type: input.cellType ?? "code",
+            source: toSourceLines(input.source),
+            metadata: {},
+            // Mint an id so the new cell is addressable by `cell_id` on the next
+            // call, and so the notebook stays valid nbformat 4.5+.
+            id: nextCellId(nb),
+          };
+          if (newCell.cell_type === "code") {
+            newCell.outputs = [];
+            newCell.execution_count = null;
+          }
+          // Insert AFTER idx; idx = -1 prepends.
+          const at = Math.max(0, Math.min(nb.cells.length, idx + 1));
+          nb.cells.splice(at, 0, newCell);
         } else {
-          return { content: "", error: "one of cellIndex or cellId is required" };
+          // replace
+          if (idx < 0 || idx >= nb.cells.length) {
+            return {
+              content: "",
+              error: `cellIndex ${idx} out of range (0..${nb.cells.length - 1})`,
+            };
+          }
+          if (typeof input.source !== "string") {
+            return { content: "", error: "replace requires source" };
+          }
+          nb.cells[idx].source = toSourceLines(input.source);
+          if (nb.cells[idx].cell_type === "code") {
+            nb.cells[idx].outputs = [];
+            nb.cells[idx].execution_count = null;
+          }
         }
-      }
 
-      if (mode === "delete") {
-        if (idx < 0 || idx >= nb.cells.length) {
-          return {
-            content: "",
-            error: `cellIndex ${idx} out of range (0..${nb.cells.length - 1})`,
-          };
-        }
-        nb.cells.splice(idx, 1);
-      } else if (mode === "insert") {
-        if (typeof input.source !== "string") {
-          return { content: "", error: "insert requires source" };
-        }
-        const newCell: NotebookCell = {
-          cell_type: input.cellType ?? "code",
-          source: toSourceLines(input.source),
-          metadata: {},
-          // Mint an id so the new cell is addressable by `cell_id` on the next
-          // call, and so the notebook stays valid nbformat 4.5+.
-          id: nextCellId(nb),
+        const out = JSON.stringify(nb, null, 1) + "\n";
+        write(out);
+        const after = statMtimeMs(filePath);
+        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
+
+        const rel = relForDisplay(filePath, context.workspaceRoot);
+        recordChange(context.sessionId, rel, "modified", `notebook ${mode}`);
+
+        return {
+          content: `Notebook ${mode} applied to ${input.filePath} (${addressedBy}). Now ${nb.cells.length} cells.`,
         };
-        if (newCell.cell_type === "code") {
-          newCell.outputs = [];
-          newCell.execution_count = null;
-        }
-        // Insert AFTER idx; idx = -1 prepends.
-        const at = Math.max(0, Math.min(nb.cells.length, idx + 1));
-        nb.cells.splice(at, 0, newCell);
-      } else {
-        // replace
-        if (idx < 0 || idx >= nb.cells.length) {
-          return {
-            content: "",
-            error: `cellIndex ${idx} out of range (0..${nb.cells.length - 1})`,
-          };
-        }
-        if (typeof input.source !== "string") {
-          return { content: "", error: "replace requires source" };
-        }
-        nb.cells[idx].source = toSourceLines(input.source);
-        if (nb.cells[idx].cell_type === "code") {
-          nb.cells[idx].outputs = [];
-          nb.cells[idx].execution_count = null;
-        }
-      }
-
-      const out = JSON.stringify(nb, null, 1) + "\n";
-      shadowBeforeWrite(context.sessionId, filePath); // P0-3: shadow for rewind
-      fs.writeFileSync(filePath, out, "utf-8");
-      const after = statMtimeMs(filePath);
-      if (after !== undefined) refreshRead(context.sessionId, filePath, after);
-
-      const rel = relForDisplay(filePath, context.workspaceRoot);
-      recordChange(context.sessionId, rel, "modified", `notebook ${mode}`);
-
-      return {
-        content: `Notebook ${mode} applied to ${input.filePath} (${addressedBy}). Now ${nb.cells.length} cells.`,
-      };
+      });
     } catch (error) {
       const errno = error as NodeJS.ErrnoException;
       if (errno.code === "ENOENT") {

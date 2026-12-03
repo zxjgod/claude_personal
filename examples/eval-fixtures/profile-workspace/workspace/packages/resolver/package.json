@@ -1,0 +1,6 @@
+{
+  "name": "@deployment/config-resolver",
+  "private": true,
+  "exports": "./index.mjs",
+  "dependencies": { "@deployment/config-schema": "*" }
+}

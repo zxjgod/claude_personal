@@ -33,6 +33,7 @@ npm-debug.log*
 **/.claude/sessions/
 **/.claude/session-runtime/
 **/.claude/workflow-runs/
+**/.claude/workflow-owners/
 **/.claude/memory/
 **/.claude/history/
 **/.claude/checkpoints/

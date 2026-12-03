@@ -16,7 +16,7 @@ export async function check(root, { quantity, currency, label }) {
         const order = Object.freeze({ status, quantity: count, currency: code });
         assert.equal(
           eligible(order),
-          status === "paid" && (!quantity || count > 0) && (!currency || code === "CNY"),
+          status === "paid" && (!quantity || count > 0) && (!currency || code === currency),
           JSON.stringify(order),
         );
       }

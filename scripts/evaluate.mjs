@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import dotenv from "dotenv";
 import { resolveProviderConfig } from "../dist/llm-adapter.js";
 import { query } from "../dist/sdk.js";
-import { runEvaluation, writeEvaluation } from "./evaluation.mjs";
+import { externalCommandEnvironment, runEvaluation, writeEvaluation } from "./evaluation.mjs";
 
 const suitePath = process.argv[2];
 if (!suitePath)
@@ -27,6 +27,7 @@ const report = await runEvaluation(suite, {
   suiteDirectory: dirname(resolve(suitePath)),
   repeat: Number(flag("repeat") ?? 1),
   cliExecutable: flag("command"),
+  env: externalCommandEnvironment(flag("command"), config),
   model: config.model,
   provider: config.provider,
   query,

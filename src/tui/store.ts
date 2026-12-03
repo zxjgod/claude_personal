@@ -9,6 +9,7 @@
 // testable. Components read snapshots via useSyncExternalStore.
 // ============================================================
 
+import { addAbortListener } from "node:events";
 import type { LoopScope } from "../loop-runtime.js";
 import type { LoopConfig, LoopProfile } from "../loop-settings.js";
 import type { PermissionMode, TodoDisplayItem, ToolExecutionResult } from "./../types.js";
@@ -868,14 +869,19 @@ export class TuiStore {
       subtitle?: string;
       description?: string;
       onAmend?: (feedback: string) => void;
+      signal?: AbortSignal;
     },
   ): Promise<"yes" | "always" | "no"> {
     // Every string but `diff` is model/MCP-authored (the tool name, the
     // command, the file path) and is rendered verbatim in the dialog, so it is
     // sanitized here — one chokepoint for both renderers. `diff` stays as-is:
     // it is already sanitized per line by renderDiffLine, which then colors it.
+    const signal = presentation?.signal;
+    if (signal?.aborted) return Promise.resolve("no");
     return new Promise((resolve) => {
-      this.openOverlay({
+      const listener =
+        signal && addAbortListener(signal, () => this.cancelPermissionOverlay(overlay));
+      const overlay: Extract<Overlay, { kind: "permission" }> = {
         kind: "permission",
         header: sanitizeTerminalText(header),
         detail: detail && sanitizeTerminalText(detail),
@@ -886,10 +892,12 @@ export class TuiStore {
         description: presentation?.description && sanitizeTerminalText(presentation.description),
         onAmend: presentation?.onAmend,
         resolve: (choice) => {
-          this.set({ overlay: null });
+          listener?.[Symbol.dispose]();
           resolve(choice);
         },
-      });
+      };
+      this.openOverlay(overlay);
+      if (signal?.aborted) this.cancelPermissionOverlay(overlay);
     });
   }
 
@@ -1070,6 +1078,7 @@ export class TuiStore {
    * viewer. Any overlay therefore exits review mode first.
    */
   private overlayQueue: Overlay[] = [];
+  private overlaySource?: Overlay;
 
   private openOverlay(overlay: Overlay): void {
     if (this.state.overlay?.kind === "loopMenu" && overlay.kind !== "loopMenu")
@@ -1084,6 +1093,8 @@ export class TuiStore {
       resolve: (answer: unknown) => {
         if (settled || this.state.overlay !== visible) return;
         settled = true;
+        this.overlaySource = undefined;
+        if (overlay.kind === "permission") this.set({ overlay: null });
         (overlay.resolve as (value: unknown) => void)(answer);
         const next = this.overlayQueue.shift();
         if (next) this.openOverlay(next);
@@ -1095,7 +1106,20 @@ export class TuiStore {
         if (!settled && this.state.overlay === visible) amend(feedback);
       };
     }
+    this.overlaySource = overlay;
     this.set({ overlay: visible, reviewing: false, showHelp: false });
+  }
+
+  private cancelPermissionOverlay(overlay: Extract<Overlay, { kind: "permission" }>): void {
+    const active = this.state.overlay;
+    if (this.overlaySource === overlay && active?.kind === "permission") {
+      active.resolve("no");
+      return;
+    }
+    const index = this.overlayQueue.indexOf(overlay);
+    if (index < 0) return;
+    this.overlayQueue.splice(index, 1);
+    overlay.resolve("no");
   }
 
   /** Cancel all waiting interactions on interruption/turn teardown. */

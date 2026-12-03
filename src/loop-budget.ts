@@ -112,7 +112,13 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
           sawDone = true;
           const input = providerPromptTokens(event.usage, config.provider);
           const output = event.usage.output_tokens;
-          if (Number.isFinite(input) && input >= 0 && Number.isFinite(output) && output >= 0) {
+          if (
+            !event.usageIncomplete &&
+            Number.isFinite(input) &&
+            input >= 0 &&
+            Number.isFinite(output) &&
+            output >= 0
+          ) {
             record.inputTokens += input;
             record.outputTokens += output;
             if (prices)

@@ -7,9 +7,16 @@
 //   - error-recovery.ts: model error handling and retry strategies
 // ============================================================
 
+import { randomUUID } from "node:crypto";
 import { autoCompact, latestUserText } from "./auto-compact.js";
 import { beginUserTurn } from "./checkpoint.js";
-import { CollapseStore, prepareCheapLayers } from "./context-pipeline.js";
+import {
+  CollapseStore,
+  collectToolResultArchives,
+  MAX_TOOL_RESULT_ARCHIVES,
+  prepareCheapLayers,
+  TOOL_RESULT_ARCHIVE_MARKER,
+} from "./context-pipeline.js";
 import { getEffortStrategy, withEffortInstruction } from "./effort.js";
 import {
   handleModelError,
@@ -38,6 +45,7 @@ import {
 } from "./scoped-execution.js";
 import { predictReads, SpeculationCache } from "./speculation.js";
 import { StreamingToolExecutor } from "./streaming-tool-executor.js";
+import { annotateSubagentRecovery } from "./subagent-store.js";
 import { estimateTokens, providerPromptTokens } from "./token-estimator.js";
 import {
   backfillMissingToolResults,
@@ -46,6 +54,8 @@ import {
 } from "./tool-executor.js";
 import { visibleTools } from "./tools/registry.js";
 import { startToolSummary } from "./tools/summary.js";
+import { formatToolResultArchives, spillToolResultPreview } from "./tools/truncation.js";
+import { canonicalToolKey } from "./tools/utils/official-names.js";
 import type {
   AskUserFn,
   AssistantMessage,
@@ -60,7 +70,9 @@ import type {
   ToolCall,
   ToolContext,
   ToolExecutionResult,
+  ToolResultArchive,
 } from "./types.js";
+import { isUnknownToolOutcome, UNKNOWN_TOOL_OUTCOME } from "./types.js";
 import { isInterrupt } from "./utils/cancellation.js";
 import { activeWorkspace } from "./worktrees.js";
 
@@ -211,6 +223,7 @@ export async function* agentLoop(
   // so parallel sub-agent loops cannot cross-contaminate (see scoped-execution).
   const skillSession = toolContext?.sessionId ?? "default";
   const skillScope = toolContext?.skillScopeId;
+  let toolResultPreviews: WeakMap<Message, Message> | undefined;
   const safeCallModel: ModelCaller = async function* (...args) {
     try {
       const root = toolContext?.workspaceRoot ?? process.cwd();
@@ -218,6 +231,20 @@ export async function* agentLoop(
       if (active !== root)
         args[2] += `\n\n[ACTIVE WORKSPACE]\nWorking directory: ${active}\nResolve all file and shell operations inside this worktree. Session storage remains at its original location.`;
       args[3] = activeSkillModel(skillSession, args[3], skillScope);
+      const archiveEntries = collectToolResultArchives(args[0]);
+      if (toolResultPreviews || archiveEntries.length)
+        args[0] = args[0].flatMap((message) =>
+          message.role === "system" && message.content === TOOL_RESULT_ARCHIVE_MARKER
+            ? []
+            : [toolResultPreviews?.get(message) ?? message],
+        );
+      if (archiveEntries.length && args[1].some((tool) => tool.name === "read")) {
+        const catalog = formatToolResultArchives(archiveEntries, active);
+        if (catalog)
+          args[2] += `\n\nUse Read with offset and limit to inspect an archived tool result when needed.\n[ARCHIVED TOOL RESULTS]\n${catalog}`;
+      }
+      if (toolContext?.sessionId)
+        args[0] = annotateSubagentRecovery(active, toolContext.sessionId, args[0]);
       yield* callModel(...args);
     } catch (error) {
       yield {
@@ -563,7 +590,11 @@ export async function* agentLoop(
 
             case "done": {
               usage = event.usage;
-              lastTurnOutput = event.usage.output_tokens;
+              lastTurnOutput = event.usageIncomplete
+                ? estimateTokens([
+                    { role: "assistant", content: textBuffer, tool_calls: toolCalls },
+                  ])
+                : usage.output_tokens;
               modelFinishReason = event.finish_reason;
               thinkingBlocks = event.thinking;
               // Provider-aware baseline (Top10 #3): Anthropic's input_tokens
@@ -577,8 +608,10 @@ export async function* agentLoop(
               state = {
                 ...state,
                 totalTokens: state.totalTokens + usage.input_tokens + usage.output_tokens,
-                usageBaseline: { promptTokens, messageCount: windowAtCall },
-                budget: recordOutput(state.budget, usage.output_tokens),
+                usageBaseline: event.usageIncomplete
+                  ? undefined
+                  : { promptTokens, messageCount: windowAtCall },
+                budget: recordOutput(state.budget, lastTurnOutput),
                 // Top10 follow-up E4: a SUCCESSFUL call proves the provider is
                 // serving us again — clear the rate-limit/transient budgets so
                 // they can't accumulate across a long session and abort on the
@@ -588,7 +621,11 @@ export async function* agentLoop(
                 rateLimitRetries: 0,
                 transientRetries: 0,
               };
-              yield { type: "usage", usage: event.usage };
+              yield {
+                type: "usage",
+                usage: event.usage,
+                ...(event.usageIncomplete && { usageIncomplete: true }),
+              };
               streamEnded = true;
               break;
             }
@@ -619,6 +656,7 @@ export async function* agentLoop(
                         : state.transientRetries + 1,
                     max:
                       notice.kind === "rate_limit" ? MAX_RATE_LIMIT_RETRIES : MAX_TRANSIENT_RETRIES,
+                    error: notice.error,
                   });
                 },
                 // Top10 follow-up E1: the backoff sleep must observe the turn
@@ -642,6 +680,65 @@ export async function* agentLoop(
               }
               if (recovery === "compact_and_retry") {
                 state = { ...state, contextLengthRetries: state.contextLengthRetries + 1 };
+                if (
+                  toolContext?.sessionId &&
+                  toolContext.workspaceRoot &&
+                  advertisedTools.some((tool) => tool.name === "read")
+                ) {
+                  const workspaceRoot = activeWorkspace(
+                    toolContext.sessionId,
+                    toolContext.workspaceRoot,
+                  );
+                  const previews = toolResultPreviews ?? new WeakMap<Message, Message>();
+                  const recorded = collectToolResultArchives(messages);
+                  const archives: ToolResultArchive[] = [];
+                  let changed = 0;
+                  for (const message of messages) {
+                    if (
+                      message.role !== "tool" ||
+                      previews.has(message) ||
+                      isUnknownToolOutcome(message)
+                    )
+                      continue;
+                    const toolName = message.name ?? "tool";
+                    const archived = spillToolResultPreview(message.content, {
+                      workspaceRoot,
+                      sessionId: toolContext.sessionId,
+                      toolName,
+                      maxChars: 2048,
+                    });
+                    if (!archived) continue;
+                    previews.set(message, { ...message, content: archived.preview });
+                    if (
+                      !recorded.some(
+                        (entry) =>
+                          entry.toolCallId === message.tool_call_id && entry.path === archived.path,
+                      )
+                    )
+                      archives.push({
+                        toolCallId: message.tool_call_id,
+                        toolName,
+                        path: archived.path,
+                      });
+                    changed++;
+                  }
+                  if (changed > 0) {
+                    toolResultPreviews = previews;
+                    if (archives.length)
+                      messages.push({
+                        role: "system",
+                        content: TOOL_RESULT_ARCHIVE_MARKER,
+                        toolResultArchives: archives.slice(-MAX_TOOL_RESULT_ARCHIVES),
+                      });
+                    yield {
+                      type: "compacted",
+                      summary: `Previewed ${changed} oversized tool result(s) after context overflow`,
+                    };
+                    nextAction = "retry";
+                    streamEnded = true;
+                    break;
+                  }
+                }
                 try {
                   const messagesBefore = messages.length;
                   let compacted: Message[] | undefined;
@@ -1067,12 +1164,29 @@ export async function* agentLoop(
 
       // === STEP 5: Execute tool calls ===
       const toolResults: ToolExecutionResult[] = new Array(toolCalls.length);
-      const resultMessage = (call: ToolCall, content: string, failed?: boolean): Message => ({
-        role: "tool",
-        tool_call_id: call.id,
-        name: call.function.name,
-        content: failed ? `<tool_use_error>${content}</tool_use_error>` : content,
-      });
+      const delegationInvocations = new Map<ToolCall, string>();
+      if (options.saveToolBatchProgress) {
+        for (const call of toolCalls) {
+          const name = canonicalToolKey(call.function.name);
+          if (name === "agent" || name === "task") delegationInvocations.set(call, randomUUID());
+        }
+      }
+      const resultMessage = (
+        call: ToolCall,
+        content: string,
+        failed?: boolean,
+        outcomeUnknown?: true,
+      ): Message => {
+        const toolInvocationId = outcomeUnknown ? delegationInvocations.get(call) : undefined;
+        return {
+          role: "tool",
+          tool_call_id: call.id,
+          name: call.function.name,
+          content: failed ? `<tool_use_error>${content}</tool_use_error>` : content,
+          ...(outcomeUnknown && { outcomeUnknown }),
+          ...(toolInvocationId && { toolInvocationId }),
+        };
+      };
       const saveBatchProgress = () =>
         options.saveToolBatchProgress?.([
           ...messages,
@@ -1080,11 +1194,7 @@ export async function* agentLoop(
             const result = toolResults[index];
             return result
               ? resultMessage(call, result.formatted, result.isError)
-              : resultMessage(
-                  call,
-                  "No result was saved before this session stopped. The outcome is unknown. Inspect current state before retrying this operation.",
-                  true,
-                );
+              : resultMessage(call, UNKNOWN_TOOL_OUTCOME, true, true);
           }),
         ]);
       try {
@@ -1100,6 +1210,7 @@ export async function* agentLoop(
           readFiles,
           streamExecutor,
           effort.toolConcurrency,
+          delegationInvocations,
         )) {
           toolResults[done.index] = done.result;
           if (options.saveToolBatchProgress) await saveBatchProgress();

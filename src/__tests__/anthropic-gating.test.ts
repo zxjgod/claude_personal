@@ -33,13 +33,13 @@ import { makePdf } from "./fixtures/pdf.js";
 
 const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
 
-/** A minimal stream mock: no events, an empty final message. */
+/** A minimal stream mock with an empty final message. */
 function mockStream() {
   return {
     controller: { abort: vi.fn() },
     on: () => {},
     async *[Symbol.asyncIterator]() {
-      /* no stream events */
+      yield { type: "message_stop" };
     },
     finalMessage: async () => ({
       content: [],

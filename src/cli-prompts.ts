@@ -63,7 +63,7 @@ export interface UserPrompters {
  */
 export function createUserPrompters(deps: {
   isInteractive: boolean;
-  askQuestion: (prompt: string) => Promise<string | null>;
+  askQuestion: (prompt: string, signal?: AbortSignal) => Promise<string | null>;
 }): UserPrompters {
   const { isInteractive, askQuestion } = deps;
   const alwaysAllow = loadPersistentAlwaysAllow();
@@ -72,7 +72,9 @@ export function createUserPrompters(deps: {
   // agent's approver forwards here (run_in_background, team members).
   let pendingPromptCount = 0;
 
-  const askUserImpl: AskUserFn = async (tool, input, riskHint) => {
+  const askUserImpl: AskUserFn = async (tool, input, riskHint, requestContext) => {
+    const signal = requestContext?.signal ?? requestContext?.toolContext?.abortSignal;
+    if (signal?.aborted) return false;
     const key = permissionKey(tool.name, input);
     // Already approved as "always" for this tool+target this session.
     if (alwaysAllow.has(key)) return true;
@@ -89,7 +91,9 @@ export function createUserPrompters(deps: {
         header: `${tool.name[0]!.toUpperCase()}${tool.name.slice(1)} request`,
         detail,
         riskHint,
+        signal,
       });
+      if (signal?.aborted) return false;
       if (choice === "always") {
         alwaysAllow.add(key);
         savePersistentAlwaysAllow(alwaysAllow);
@@ -110,9 +114,9 @@ export function createUserPrompters(deps: {
     }
 
     renderPermissionPrompt(tool.name, input, riskHint);
-    const raw = await askQuestion("     > ");
+    const raw = await askQuestion("     > ", signal);
     // EOF while awaiting a permission decision → treat as deny (safe default).
-    if (raw === null) return false;
+    if (raw === null || signal?.aborted) return false;
     const answer = raw.trim().toLowerCase();
 
     if (answer === "a" || answer === "always") {
@@ -135,9 +139,9 @@ export function createUserPrompters(deps: {
     return answer === "y" || answer === "yes";
   };
 
-  const askUser: AskUserFn = (tool, input, riskHint) => {
+  const askUser: AskUserFn = (tool, input, riskHint, requestContext) => {
     pendingPromptCount++;
-    const run = promptChain.then(() => askUserImpl(tool, input, riskHint));
+    const run = promptChain.then(() => askUserImpl(tool, input, riskHint, requestContext));
     promptChain = run.catch(() => {});
     return run.finally(() => {
       pendingPromptCount--;

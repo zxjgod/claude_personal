@@ -25,7 +25,7 @@ it.skipIf(!hasPython)(
         windowsHide: true,
       },
     );
-    expect(stderr).toMatch(/Ran 24 tests/);
+    expect(stderr).toMatch(/Ran 28 tests/);
     expect(stderr).toContain("OK");
   },
   60000,
@@ -97,10 +97,18 @@ async def main():
         await asyncio.wait_for(cancelled.wait(),2)
         await client.set_model("fixture-next")
         await client.set_permission_mode("default")
-        await client.query("WRITE_NEXT")
+        await client.query([{"type":"text","text":"WRITE_NEXT"},
+                            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"cG5n"}}])
         second=[m async for m in client.receive_response()][-1]
         assert not second["is_error"],second
         assert first["session_id"]==second["session_id"]
+        await client.query([{"type":"image","source":{"type":"url","url":"invalid-image-uri"}}])
+        tail=[m async for m in client.receive_messages() if m["type"]=="result"]
+        assert len(tail)==1,tail
+        failure=tail[0]
+        assert failure["error_scope"]=="session" and failure["is_error"],failure
+        assert failure["session_id"]==second["session_id"] and "input_id" not in failure,failure
+        assert any("Invalid stream-json image source" in error for error in failure["errors"]),failure
     async with CCRClient(cli=os.environ["CLI_PATH"],resume=second["session_id"]) as resumed:
         await resumed.query("RESUMED_CHECK")
         third=[m async for m in resumed.receive_response()][-1]
@@ -139,8 +147,10 @@ asyncio.run(asyncio.wait_for(main(),35))
       expect(fs.existsSync(original)).toBe(false);
       expect(fs.readFileSync(approved, "utf8")).toBe("approved by Python");
       expect(requests.some((request) => request.model === "fixture-next")).toBe(true);
+      expect(JSON.stringify(requests)).not.toContain("invalid-image-uri");
       const restored = requests.at(-1);
       expect(JSON.stringify(restored?.messages)).toContain("WRITE_NEXT");
+      expect(JSON.stringify(restored?.messages)).toContain("data:image/png;base64,cG5n");
       expect(JSON.stringify(restored?.messages)).toContain("approved write complete");
     } finally {
       server.closeAllConnections();

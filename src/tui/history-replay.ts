@@ -16,33 +16,14 @@
 // ============================================================
 
 import { displayLoopInput } from "../loop-runtime.js";
-import type { Message, ToolExecutionResult } from "./../types.js";
+import { isSyntheticUserMessage, type Message, type ToolExecutionResult } from "./../types.js";
 import type { TranscriptItem } from "./store.js";
 import { truncateVisual } from "./terminal-width.js";
 
 /** Transcript item without the store-assigned numeric id. */
 export type ReplayItem = Omit<TranscriptItem, "id">;
 
-/**
- * Identify runtime-injected `role: "user"` messages (tool-result image
- * attachments, continuation nudges, stop-hook feedback, goal evaluator
- * prompts, and background notifications) so UI history replay and `/rewind`
- * treat only human-authored prompts as user turns.
- */
-export function isSyntheticUserMessage(message: Message): boolean {
-  if (message.role !== "user") return false;
-  if (message.synthetic) return true;
-  if (message.checkpoint) return false;
-  const first = message.content[0];
-  return (
-    first?.type === "text" &&
-    (first.text === "Attached image(s) from the tool result above:" ||
-      first.text.startsWith("[GOAL EVALUATOR]\n") ||
-      first.text.startsWith(
-        "Your previous response was interrupted by a transient network error right after the text above.",
-      ))
-  );
-}
+export { isSyntheticUserMessage } from "../types.js";
 
 /** Pull the display detail (filePath/command/…) out of a tool_call's args. */
 function argDetail(argsJson: string): string {

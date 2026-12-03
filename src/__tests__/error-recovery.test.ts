@@ -8,9 +8,12 @@ import {
   handleModelError,
   isContextLengthError,
   isFallbackableModelError,
+  type RetryNotice,
   retryAfterMsFrom,
   sleep,
 } from "../error-recovery.js";
+
+import { describeModelError, isTransientConnectionError } from "../model-error-diagnostics.js";
 
 function state(overrides: Partial<Parameters<typeof handleModelError>[1]> = {}) {
   return {
@@ -91,7 +94,60 @@ describe("sleep abortability (E1)", () => {
   });
 });
 
+describe("model connection diagnostics", () => {
+  it("preserves nested network causes without headers, stacks, URLs or credentials", () => {
+    const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    const error = Object.assign(new Error("Connection error."), {
+      name: "APIConnectionError",
+      cause,
+      headers: { authorization: "secret" },
+    });
+    const diagnostic = describeModelError(error);
+    expect(diagnostic).toMatchObject({
+      name: "APIConnectionError",
+      category: "reset",
+      cause: { code: "ECONNRESET", category: "reset" },
+    });
+    expect(isTransientConnectionError(error)).toBe(true);
+    expect(JSON.stringify(diagnostic)).not.toContain("secret");
+    expect(diagnostic).not.toHaveProperty("headers");
+    const sensitive = describeModelError(
+      new Error("fetch https://user:pass@example.com/?api_key=secret failed"),
+    );
+    expect(JSON.stringify(sensitive)).not.toContain("user:pass");
+    expect(JSON.stringify(sensitive)).not.toContain("secret");
+  });
+
+  it("does not classify user aborts or certificate failures as transient", () => {
+    expect(isTransientConnectionError(new DOMException("Aborted", "AbortError"))).toBe(false);
+    expect(
+      isTransientConnectionError(
+        Object.assign(new Error("Connection error."), {
+          name: "APIConnectionError",
+          cause: Object.assign(new Error("certificate expired"), { code: "CERT_EXPIRED" }),
+        }),
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("handleModelError budgets", () => {
+  it("retries Anthropic APIConnectionError and emits an auditable retry notice", async () => {
+    const error = Object.assign(new Error("Connection error."), {
+      name: "APIConnectionError",
+      cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+    });
+    const notices: RetryNotice[] = [];
+    expect(await handleModelError(error, state(), (notice) => notices.push(notice))).toBe(
+      "retry_transient",
+    );
+    expect(notices[0]).toMatchObject({
+      kind: "transient",
+      error: { name: "APIConnectionError", category: "reset" },
+    });
+    expect(await handleModelError(error, state({ transientRetries: 3 }))).toBe("abort");
+  }, 5000);
+
   it("retries 5xx as transient (was: abort → burned the fallback chain, E2)", async () => {
     const notices: number[] = [];
     const r = await handleModelError(

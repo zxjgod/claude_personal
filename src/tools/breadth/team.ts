@@ -15,10 +15,13 @@ import {
   createAgents,
   deleteAgent,
   getAgent,
+  inspectTeamAgent,
   listAgents,
-  runAgentTurn,
+  requestRemoteTeamStop,
+  startAgentTurn,
   stopAgent,
   type TeamRunContext,
+  teamTurnHeldElsewhere,
 } from "../../team.js";
 import type { Tool, ToolContext, ToolResult } from "../../types.js";
 import { buildTool } from "../registry.js";
@@ -134,19 +137,30 @@ export const SendMessageTool: Tool = buildTool({
     const ctx = runCtx(context, input.background === true);
     if ("error" in ctx) return { content: "", error: ctx.error };
 
-    if (input.background === true) {
-      void runAgentTurn(ctx, agentId, message).catch(() => {});
+    const turn = startAgentTurn(ctx, agentId, message);
+    if (input.background === true && turn instanceof Promise) {
+      void turn.catch(() => {});
       return {
         content: `Sent to "${agentId}" in background. Use task_get ${agentId} to check progress.`,
       };
     }
 
-    const result = await runAgentTurn(ctx, agentId, message);
+    const result = await turn;
     if (result.error) {
       return {
         content: result.output,
         error: `Agent "${agentId}" failed: ${result.error}`,
-        metadata: { incomplete: true },
+        metadata: {
+          incomplete: true,
+          agentId,
+          ...(result.budgetExhausted
+            ? {
+                timedOut: true,
+                budgetExhausted: true,
+                budgetMs: result.budgetMs,
+              }
+            : {}),
+        },
       };
     }
     const header = `[${agentId}] replied (${result.toolCalls} tool call(s)):\n\n`;
@@ -208,7 +222,7 @@ export const TaskGetTool: Tool = buildTool({
   isReadOnly: true,
   isConcurrencySafe: true,
   async call(input, context): Promise<ToolResult> {
-    const agent = getAgent(context.sessionId, input.agent_id);
+    const agent = inspectTeamAgent(context.sessionId, input.agent_id);
     if (!agent) return { content: "", error: `No agent "${input.agent_id}"` };
     const head = `[${agent.id}] role=${agent.role} status=${agent.status} toolCalls=${agent.toolCalls}`;
     const err = agent.error ? `\nError: ${agent.error}` : "";
@@ -228,12 +242,19 @@ export const TaskStopTool: Tool = buildTool({
   description: "Stop a team agent (abort if running)",
   promptDescription:
     "Stop an agent by id. If it's running, its current turn is aborted; the agent " +
-    "is marked stopped. Its history is preserved.",
+    "is marked stopped. Its history is preserved. For a turn in another process, " +
+    "this requests cancellation and the owning process finishes saving the stop.",
   schema: TaskStopSchema,
   isReadOnly: false,
   requiresApproval: false,
   isConcurrencySafe: false,
   async call(input, context): Promise<ToolResult> {
+    try {
+      if (requestRemoteTeamStop(context.sessionId, input.agent_id))
+        return { content: `Stop requested for agent "${input.agent_id}".` };
+    } catch (error) {
+      return { content: "", error: error instanceof Error ? error.message : String(error) };
+    }
     const ok = stopAgent(context.sessionId, input.agent_id);
     if (!ok) return { content: "", error: `No agent "${input.agent_id}"` };
     return { content: `Agent "${input.agent_id}" stopped.` };
@@ -256,6 +277,11 @@ export const TeamDeleteTool: Tool = buildTool({
   requiresApproval: false,
   isConcurrencySafe: false,
   async call(input, context): Promise<ToolResult> {
+    if (teamTurnHeldElsewhere(context.sessionId, input.agent_id))
+      return {
+        content: "",
+        error: `Agent "${input.agent_id}" is running in another process. Stop it before deleting it.`,
+      };
     const ok = deleteAgent(context.sessionId, input.agent_id);
     if (!ok) return { content: "", error: `No agent "${input.agent_id}"` };
     return { content: `Agent "${input.agent_id}" deleted.` };

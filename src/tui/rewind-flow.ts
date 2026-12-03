@@ -1,6 +1,7 @@
 import { summarizeConversationRange } from "../auto-compact.js";
 import {
   forkCheckpoints,
+  latestCheckpointTurn,
   listTurns,
   previewRestore,
   resetCheckpoints,
@@ -96,7 +97,7 @@ export async function applyRewindChoice(
   } else if (action === "code") {
     if (turn === null || !previewRestore(sessionId, turn).available)
       throw new Error("No file checkpoint is available for this message.");
-    const result = restoreToTurn(sessionId, turn);
+    const result = restoreToTurn(sessionId, turn, latestCheckpointTurn(messages, sessionId));
     if (result.failures?.length)
       throw new Error(
         result.failures.map((failure) => `${failure.path}: ${failure.error}`).join("; "),
@@ -119,17 +120,18 @@ export async function applyRewindChoice(
         ? { ...message, checkpoint: { sessionId: newId, turn: checkpointTurn } }
         : message;
     });
-    forkCheckpoints(sessionId, newId);
     try {
-      if (action === "both") {
-        if (turn === null || !previewRestore(newId, turn).available)
-          throw new Error("No file checkpoint is available for this message.");
-        const result = restoreToTurn(newId, turn);
-        if (result.failures?.length)
-          throw new Error(
-            result.failures.map((failure) => `${failure.path}: ${failure.error}`).join("; "),
-          );
-      }
+      const result = forkCheckpoints(
+        sessionId,
+        newId,
+        action === "both" && turn !== null
+          ? { turn, visibleThrough: latestCheckpointTurn(messages, sessionId) }
+          : undefined,
+      );
+      if (result?.failures?.length)
+        throw new Error(
+          result.failures.map((failure) => `${failure.path}: ${failure.error}`).join("; "),
+        );
       await context.persistence.save(newId, next);
       if (!(await context.resumeSession(newId)))
         throw new Error(

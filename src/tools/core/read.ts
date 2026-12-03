@@ -45,8 +45,8 @@ export const ReadTool: Tool = buildTool({
   schema: ReadSchema,
   isReadOnly: true,
   isConcurrencySafe: true,
-  // M30: never spill a Read result — its line window is already bounded by
-  // offset/limit, and spilling would loop "Read → spill file → Read the spill".
+  // Keep normal reads intact. After context overflow an archived result can
+  // be opened again with a smaller offset/limit window.
   maxResultSizeChars: Number.POSITIVE_INFINITY,
   getPath: (input) => input.filePath,
 

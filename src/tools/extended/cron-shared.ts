@@ -22,9 +22,17 @@ import {
   cancelScheduledInputs,
   enqueueScheduledInput,
   matchesScheduleScope,
+  type PendingScheduledInput,
+  SCHEDULE_INPUT_RETENTION_MS,
   type ScheduleScope,
   scheduleWorkspaceKey,
 } from "./schedule-scope.js";
+
+interface DurableCronFiring {
+  sessionId: string;
+  minute: number;
+  queuedAt: number;
+}
 
 export interface ScheduledJob extends ScheduleScope {
   id: string;
@@ -41,14 +49,33 @@ export interface ScheduledJob extends ScheduleScope {
   createdAtMs: number;
   /** Last minute (epoch minutes) this job fired; dedups within the minute. */
   lastFiredMinute?: number;
-  /**
-   * Review fix ("durable 一次性任务交付前即被删除"): a durable one-shot that
-   * came due is marked here instead of being deleted; the record (and its
-   * prompt) survives on disk until the queued input is actually DELIVERED,
-   * so a crash between "collected" and "delivered" replays instead of losing
-   * the execution. Cleared by completeDeliveredCronJob at delivery.
-   */
+  /** Legacy one-shot marker from a scheduler without a durable session queue. */
   pendingDelivery?: boolean;
+  /** Firings recorded before they are handed to a durable session queue. */
+  pendingFirings?: DurableCronFiring[];
+}
+
+function isDurableRecurringJob(job: ScheduledJob): boolean {
+  return job.durable && job.recurring && !job.cron.startsWith("+");
+}
+
+function relativeDelayElapsed(job: ScheduledJob): boolean {
+  // A wall-clock jump must not stretch or shrink a running relative delay.
+  return Number(process.hrtime.bigint() - job.createdAt) / 1e9 >= Number(job.cron.slice(1));
+}
+
+function cronInput(job: ScheduledJob): PendingScheduledInput {
+  const relative = job.cron.startsWith("+");
+  return {
+    registry: "cron",
+    source: relative ? "wakeup" : "cron",
+    jobId: job.id,
+    workspaceRoot: job.workspaceRoot,
+    prompt: relative
+      ? `[Sleep elapsed (${job.cron}s)] ${job.prompt}`
+      : `[Scheduled job ${job.id}] ${job.prompt}`,
+    label: `定时任务 ${job.id} 触发`,
+  };
 }
 
 /** Cap on live scheduled jobs — a runaway creator must not grow this forever. */
@@ -256,11 +283,25 @@ export function registerScheduledJob(input: {
     createdAt: process.hrtime.bigint(),
     createdAtMs: Date.now(),
   };
-  JOBS.set(job.id, job);
   // Locked persist with a disk merge first: two processes registering durable
   // jobs used to full-rewrite from their own in-memory registry and the later
   // writer silently dropped the other's job (review fix "跨进程全量重写抹任务").
-  if (job.durable && job.workspaceRoot) persistDurableJobs(job.workspaceRoot);
+  if (job.durable && job.workspaceRoot) {
+    const root = job.workspaceRoot;
+    return withFileLock(durablePath(root), () => {
+      syncDurableFromDisk(root, true);
+      if (JOBS.size >= MAX_SCHEDULED_JOBS) return null;
+      JOBS.set(job.id, job);
+      try {
+        persistDurableJobsLocked(root);
+      } catch (error) {
+        deleteJobEntry(job);
+        throw error;
+      }
+      return job;
+    });
+  }
+  JOBS.set(job.id, job);
   return job;
 }
 
@@ -277,10 +318,26 @@ export function getScheduledJob(id: string, scope?: ScheduleScope): ScheduledJob
 /** Remove a job. Returns true if it existed. */
 export function removeScheduledJob(id: string, scope?: ScheduleScope): boolean {
   const job = getScheduledJob(id, scope);
+  if (job?.durable && job.workspaceRoot) {
+    const root = job.workspaceRoot;
+    return withFileLock(durablePath(root), () => {
+      syncDurableFromDisk(root, true);
+      const current = getScheduledJob(id, { workspaceRoot: root });
+      if (!current) return false;
+      deleteJobEntry(current);
+      try {
+        persistDurableJobsLocked(root);
+      } catch (error) {
+        JOBS.set(`${scheduleWorkspaceKey(root)}:${id}`, current);
+        throw error;
+      }
+      cancelScheduledInputs("cron", id, { workspaceRoot: root });
+      return true;
+    });
+  }
   const cancelled = cancelScheduledInputs("cron", id, scope) > 0;
   if (!job) return cancelled;
   deleteJobEntry(job);
-  if (job.durable && job.workspaceRoot) persistDurableJobs(job.workspaceRoot);
   return true;
 }
 
@@ -296,23 +353,20 @@ export function removeScheduledJob(id: string, scope?: ScheduleScope): boolean {
 export function collectDueCronJobs(
   now: Date,
   scope?: ScheduleScope,
+  skipDurableJobs = false,
 ): Array<{ job: ScheduledJob; prompt: string }> {
   const due: Array<{ job: ScheduledJob; prompt: string }> = [];
   const minuteMarker = Math.floor(now.getTime() / 60_000);
   const tryFire = (job: ScheduledJob): void => {
+    if (skipDurableJobs && job.durable && job.workspaceRoot) return;
     if (scope?.sessionId && !job.durable && !job.sessionId) return;
     if (!matchesScheduleScope(job, scope)) return;
     if (scope?.workspaceRoot && !job.workspaceRoot)
       job.workspaceRoot = path.resolve(scope.workspaceRoot);
-    if (job.pendingDelivery) return; // already collected, awaiting delivery
+    if (job.pendingDelivery || job.pendingFirings?.length) return;
     if (job.cron.startsWith("+")) {
-      // Monotonic elapsed (review fix "校时后提前/延后触发"): createdAt is an
-      // hrtime sample, so a wall-clock jump (NTP, manual) cannot stretch or
-      // shrink the delay the user asked for.
-      const delaySec = Number(job.cron.slice(1));
-      const elapsedSec = Number(process.hrtime.bigint() - job.createdAt) / 1e9;
-      if (elapsedSec >= delaySec) {
-        due.push({ job, prompt: `[Sleep elapsed (${job.cron}s)] ${job.prompt}` });
+      if (relativeDelayElapsed(job)) {
+        due.push({ job, prompt: cronInput(job).prompt });
         markOneShotFired(job); // relative delays are always one-shot
       }
       return;
@@ -320,7 +374,7 @@ export function collectDueCronJobs(
     if (job.lastFiredMinute === minuteMarker) return;
     if (cronMatches(now, job.cron)) {
       job.lastFiredMinute = minuteMarker;
-      due.push({ job, prompt: `[Scheduled job ${job.id}] ${job.prompt}` });
+      due.push({ job, prompt: cronInput(job).prompt });
       if (!job.recurring) markOneShotFired(job);
     }
   };
@@ -333,6 +387,7 @@ export function collectDueCronJobs(
   const durableRoots = new Map<string, string>();
   for (const job of JOBS.values()) {
     if (!job.durable || !job.workspaceRoot || !matchesScheduleScope(job, scope)) continue;
+    if (skipDurableJobs) continue;
     durableRoots.set(scheduleWorkspaceKey(job.workspaceRoot), job.workspaceRoot);
   }
   const handled = new Set<ScheduledJob>();
@@ -380,6 +435,13 @@ function markOneShotFired(job: ScheduledJob): void {
   deleteJobEntry(job);
 }
 
+/** Hosts without session storage can still deliver pending records from the old format. */
+export function replayLegacyCronInputs(scope: ScheduleScope): void {
+  for (const job of listScheduledJobs(scope)) {
+    if (job.pendingDelivery && !job.pendingFirings?.length) enqueueScheduledInput(cronInput(job));
+  }
+}
+
 /**
  * Delivery completion (review fix): the durable one-shot's queued input was
  * actually handed to a host — NOW it is safe to forget the job. The delete
@@ -389,7 +451,7 @@ function markOneShotFired(job: ScheduledJob): void {
  */
 export function completeDeliveredCronJob(jobId: string, workspaceRoot?: string): boolean {
   const job = getScheduledJob(jobId, workspaceRoot ? { workspaceRoot } : undefined);
-  if (!job || !job.durable || !job.pendingDelivery) return false;
+  if (!job?.durable || !job.pendingDelivery || job.pendingFirings?.length) return false;
   const root =
     job.workspaceRoot ??
     (typeof workspaceRoot === "string" ? path.resolve(workspaceRoot) : undefined);
@@ -399,18 +461,17 @@ export function completeDeliveredCronJob(jobId: string, workspaceRoot?: string):
   }
   ensureDurableJobsLoaded(root);
   try {
-    withFileLock(durablePath(root), () => {
-      syncDurableFromDisk(root);
-      deleteJobEntry(job);
-      persistDurableJobsLocked(root);
+    return withFileLock(durablePath(root), () => {
+      syncDurableFromDisk(root, true);
+      const current = getScheduledJob(jobId, { workspaceRoot: root });
+      if (!current?.pendingDelivery || current.pendingFirings?.length) return false;
+      persistDurableJobsLocked(root, undefined, new Set([current]));
+      deleteJobEntry(current);
+      return true;
     });
   } catch {
-    // Lock failure: retire in memory; the next persist/load pass drops the
-    // stale disk copy (pendingDelivery replays at worst — never a loss).
-    deleteJobEntry(job);
-    persistDurableJobs(root);
+    return false;
   }
-  return true;
 }
 
 // --- durable persistence -----------------------------------------------------
@@ -429,6 +490,7 @@ interface DurableJobRecord {
   lastFiredMinute?: number;
   /** Durable one-shot collected but not yet delivered (see ScheduledJob). */
   pendingDelivery?: boolean;
+  pendingFirings?: DurableCronFiring[];
 }
 
 function durablePath(root: string): string {
@@ -437,21 +499,33 @@ function durablePath(root: string): string {
 
 /** Write the durable set for `root` from the in-memory registry. MUST run
  *  under the scheduled_tasks.json lock (call persistDurableJobs). */
-function persistDurableJobsLocked(root: string): void {
+type FiringState = Pick<ScheduledJob, "lastFiredMinute" | "pendingFirings">;
+
+function persistDurableJobsLocked(
+  root: string,
+  updates?: Map<ScheduledJob, FiringState>,
+  retired?: Set<ScheduledJob>,
+): void {
   for (const job of JOBS.values()) {
     if (job.durable && !job.workspaceRoot) job.workspaceRoot = path.resolve(root);
   }
   const jobs: DurableJobRecord[] = [...JOBS.values()]
-    .filter((j) => j.durable && matchesScheduleScope(j, { workspaceRoot: root }))
-    .map((j) => ({
-      id: j.id,
-      cron: j.cron,
-      prompt: j.prompt,
-      recurring: j.recurring,
-      createdAtMs: j.createdAtMs,
-      lastFiredMinute: j.lastFiredMinute,
-      ...(j.pendingDelivery ? { pendingDelivery: true } : {}),
-    }));
+    .filter(
+      (j) => j.durable && !retired?.has(j) && matchesScheduleScope(j, { workspaceRoot: root }),
+    )
+    .map((j) => {
+      const firing = updates?.get(j) ?? j;
+      return {
+        id: j.id,
+        cron: j.cron,
+        prompt: j.prompt,
+        recurring: j.recurring,
+        createdAtMs: j.createdAtMs,
+        lastFiredMinute: firing.lastFiredMinute,
+        ...(firing.pendingFirings?.length ? { pendingFirings: firing.pendingFirings } : {}),
+        ...(j.pendingDelivery ? { pendingDelivery: true } : {}),
+      };
+    });
   const dir = path.dirname(durablePath(root));
   fs.mkdirSync(dir, { recursive: true });
   const file = durablePath(root);
@@ -460,21 +534,132 @@ function persistDurableJobsLocked(root: string): void {
   renameSyncWithRetry(tmp, file);
 }
 
+function readDurableFirings(value: unknown): DurableCronFiring[] {
+  return Array.isArray(value)
+    ? value.filter(
+        (entry): entry is DurableCronFiring =>
+          typeof entry?.sessionId === "string" &&
+          /^[a-zA-Z0-9_-]+$/.test(entry.sessionId) &&
+          Number.isSafeInteger(entry.minute) &&
+          Number.isFinite(entry.queuedAt),
+      )
+    : [];
+}
+
+function publishDurableFirings(
+  root: string,
+  updates: Map<ScheduledJob, FiringState>,
+  retired: Set<ScheduledJob>,
+): void {
+  if (!updates.size && !retired.size) return;
+  persistDurableJobsLocked(root, updates, retired);
+  for (const [job, state] of updates) Object.assign(job, state);
+  for (const job of retired) deleteJobEntry(job);
+}
+
+/** Record each firing and its destination in the same registry write. */
+export function collectDurableCronInputs(
+  now: Date,
+  root: string,
+  sessionId: string,
+): PendingScheduledInput[] {
+  const file = durablePath(root);
+  if (!fs.existsSync(file)) return [];
+  const current = now.getTime();
+  const minute = Math.floor(current / 60_000);
+  return withFileLock(file, () => {
+    syncDurableFromDisk(root, true);
+    const updates = new Map<ScheduledJob, FiringState>();
+    const retired = new Set<ScheduledJob>();
+    const due: PendingScheduledInput[] = [];
+    for (const job of listScheduledJobs({ workspaceRoot: root })) {
+      if (!job.durable || !job.workspaceRoot) continue;
+      const recurring = isDurableRecurringJob(job);
+      const previous = job.pendingFirings ?? [];
+      const pendingFirings = previous.filter(
+        (item) => item.queuedAt >= current - SCHEDULE_INPUT_RETENTION_MS,
+      );
+      if (!recurring && previous.length && !pendingFirings.length) {
+        retired.add(job);
+        continue;
+      }
+      const legacy = !recurring && job.pendingDelivery === true;
+      const fire =
+        (recurring || !previous.length) &&
+        (legacy ||
+          (job.cron.startsWith("+")
+            ? relativeDelayElapsed(job)
+            : (job.lastFiredMinute === undefined || minute > job.lastFiredMinute) &&
+              cronMatches(now, job.cron)));
+      const firedMinute = legacy ? (job.lastFiredMinute ?? minute) : minute;
+      if (fire) pendingFirings.push({ sessionId, minute: firedMinute, queuedAt: current });
+      if (fire || pendingFirings.length !== previous.length)
+        updates.set(job, {
+          pendingFirings,
+          lastFiredMinute: fire ? firedMinute : job.lastFiredMinute,
+        });
+      for (const item of pendingFirings) {
+        if (item.sessionId !== sessionId) continue;
+        due.push({
+          ...cronInput(job),
+          sessionId,
+          dueKey: recurring ? String(item.minute) : undefined,
+          queuedAt: item.queuedAt,
+        });
+      }
+    }
+    publishDurableFirings(root, updates, retired);
+    return due.sort((left, right) => (left.queuedAt ?? 0) - (right.queuedAt ?? 0));
+  });
+}
+
+/** Retire only the firings that have already reached their session queue. */
+export function acknowledgeDurableCronInputs(root: string, inputs: PendingScheduledInput[]): void {
+  const cron = inputs.filter(({ registry, sessionId }) => registry === "cron" && sessionId);
+  if (!cron.length || !fs.existsSync(durablePath(root))) return;
+  withFileLock(durablePath(root), () => {
+    syncDurableFromDisk(root, true);
+    const updates = new Map<ScheduledJob, FiringState>();
+    const retired = new Set<ScheduledJob>();
+    for (const job of listScheduledJobs({ workspaceRoot: root })) {
+      if (!job.durable || !job.pendingFirings?.length) continue;
+      const recurring = isDurableRecurringJob(job);
+      const pendingFirings = job.pendingFirings.filter(
+        (item) =>
+          !cron.some(
+            (input) =>
+              input.jobId === job.id &&
+              input.dueKey === (recurring ? String(item.minute) : undefined) &&
+              input.sessionId === item.sessionId,
+          ),
+      );
+      if (pendingFirings.length === job.pendingFirings.length) continue;
+      if (!recurring && !pendingFirings.length) retired.add(job);
+      else updates.set(job, { lastFiredMinute: job.lastFiredMinute, pendingFirings });
+    }
+    publishDurableFirings(root, updates, retired);
+  });
+}
+
 /**
  * Merge the on-disk durable set into memory (call under the lock). Entries
  * another process added appear here; entries it deleted leave memory; minute
  * markers take the fresher value. This is what makes concurrent terminals
  * converge instead of overwriting each other (review fix).
  */
-function syncDurableFromDisk(root: string): void {
+function syncDurableFromDisk(root: string, strict = false): void {
   let records: DurableJobRecord[] = [];
   try {
     const parsed = JSON.parse(fs.readFileSync(durablePath(root), "utf8")) as { jobs?: unknown };
     if (Array.isArray(parsed.jobs)) records = parsed.jobs as DurableJobRecord[];
-  } catch {
+    else if (strict) throw new Error("Invalid durable cron registry");
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return; // unreadable disk state — keep memory as-is
   }
-  const diskById = new Map(records.map((record) => [record.id, record]));
+  const diskById = new Map(
+    records.filter((record) => typeof record?.id === "string").map((record) => [record.id, record]),
+  );
   const wsKey = scheduleWorkspaceKey(root);
   // Drop durable jobs for this root that another process removed.
   for (const job of [...JOBS.values()]) {
@@ -484,6 +669,8 @@ function syncDurableFromDisk(root: string): void {
       !diskById.has(job.id)
     ) {
       deleteJobEntry(job);
+      // Scope without a session clears legacy inputs only. A durable session
+      // queue may already own an acknowledged one-shot's input.
       cancelScheduledInputs("cron", job.id, { workspaceRoot: root });
     }
   }
@@ -492,7 +679,7 @@ function syncDurableFromDisk(root: string): void {
   // loadDurableJobs stores `<workspaceKey>:<id>` (review fix: the mismatch
   // re-adopted an already-loaded job under a second key, and a persist then
   // wrote the same job twice).
-  for (const record of records) {
+  for (const record of diskById.values()) {
     const existing = JOBS.get(record.id) ?? JOBS.get(`${wsKey}:${record.id}`);
     if (existing) {
       if (typeof record.lastFiredMinute === "number")
@@ -500,6 +687,7 @@ function syncDurableFromDisk(root: string): void {
       // OR, not assign: a pendingDelivery marking from THIS process must not
       // be erased by the stale on-disk copy still saying false.
       if (record.pendingDelivery === true) existing.pendingDelivery = true;
+      existing.pendingFirings = readDurableFirings(record.pendingFirings);
       continue;
     }
     if (
@@ -522,6 +710,7 @@ function syncDurableFromDisk(root: string): void {
       lastFiredMinute:
         typeof record.lastFiredMinute === "number" ? record.lastFiredMinute : undefined,
       pendingDelivery: record.pendingDelivery === true || undefined,
+      pendingFirings: readDurableFirings(record.pendingFirings),
     });
   }
 }
@@ -589,20 +778,8 @@ export function loadDurableJobs(root: string): { loaded: number; skipped: number
       lastFiredMinute:
         typeof record.lastFiredMinute === "number" ? record.lastFiredMinute : undefined,
       pendingDelivery: record.pendingDelivery === true || undefined,
+      pendingFirings: readDurableFirings(record.pendingFirings),
     });
-    // A one-shot marked pending-delivery never reached a host before the
-    // process ended — re-enqueue its prompt so the run replays after restart
-    // instead of vanishing (review fix "collect 后、deliver 前退出即丢失").
-    if (record.pendingDelivery === true) {
-      enqueueScheduledInput({
-        registry: "cron",
-        source: "cron",
-        jobId: record.id,
-        prompt: `[Scheduled job ${record.id}] ${record.prompt}`,
-        label: `定时任务 ${record.id} 补投递`,
-        workspaceRoot: path.resolve(root),
-      });
-    }
     loaded++;
   }
   return { loaded, skipped };

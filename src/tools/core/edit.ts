@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import chalk from "chalk";
 import { z } from "zod";
 import { recordChange } from "../../change-tracker.js";
-import { shadowBeforeWrite } from "../../checkpoint.js";
+import { withCheckpointedFileEdit } from "../../checkpoint.js";
 import { checkDangerousPattern, isBlockedPath } from "../../permissions.js";
 import { checkReadBeforeEdit, refreshRead } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
@@ -73,98 +73,99 @@ export const EditTool: Tool = buildTool({
     }
 
     try {
-      const statBefore = statMtimeMs(filePath);
-      const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
-      if (!gate.ok) {
-        return { content: "", error: gate.reason! };
-      }
+      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+        const statBefore = statMtimeMs(filePath);
+        const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
+        if (!gate.ok) {
+          return { content: "", error: gate.reason! };
+        }
 
-      const content = fs.readFileSync(filePath, "utf-8");
-      // CRLF tolerance: Read output strips `\r`, so the model sends LF-only
-      // search text; retry with the pair upconverted when the exact match
-      // misses inside a CRLF file (see crlfTolerantPair).
-      const { oldStr, newStr } = crlfTolerantPair(content, input.old_string, input.new_string);
-      const replaceAll = input.replace_all === true;
+        const content = fs.readFileSync(filePath, "utf-8");
+        // CRLF tolerance: Read output strips `\r`, so the model sends LF-only
+        // search text; retry with the pair upconverted when the exact match
+        // misses inside a CRLF file (see crlfTolerantPair).
+        const { oldStr, newStr } = crlfTolerantPair(content, input.old_string, input.new_string);
+        const replaceAll = input.replace_all === true;
 
-      // A no-op edit still rewrites the file and refreshes the read tracker —
-      // refuse it instead of corrupting freshness bookkeeping.
-      if (oldStr === newStr || input.old_string === input.new_string) {
+        // A no-op edit still rewrites the file and refreshes the read tracker —
+        // refuse it instead of corrupting freshness bookkeeping.
+        if (oldStr === newStr || input.old_string === input.new_string) {
+          return {
+            content: "",
+            error: "old_string and new_string are identical — nothing to change.",
+          };
+        }
+
+        // Count occurrences
+        let count = 0;
+        let pos = content.indexOf(oldStr, 0);
+        while (pos !== -1) {
+          count++;
+          // `|| 1` guards an empty old_string, which would otherwise loop forever
+          // (indexOf("", pos) === pos, and pos += 0 never advances). Mirrors the
+          // multi_edit guard; the schema's .min(1) rejects it earlier in practice.
+          pos += oldStr.length || 1;
+          pos = content.indexOf(oldStr, pos);
+        }
+
+        if (count === 0) {
+          return {
+            content: "",
+            error:
+              `old_string not found in file. Tip: re-read the file to ensure ` +
+              `exact whitespace and indentation match.`,
+          };
+        }
+
+        if (count > 1 && !replaceAll) {
+          return {
+            content: "",
+            error:
+              `Found ${count} matches for old_string. Provide more surrounding ` +
+              `context lines to make the match unique, or set replace_all: true.`,
+          };
+        }
+
+        // Replace via index-based splicing instead of String.replace, which
+        // would interpret special patterns ($&, $1, $`, $') in new_string and
+        // silently corrupt the content.
+        // Offset of the first match. The count>1 && !replaceAll case already
+        // returned above, so this is the only match when replaceAll is false —
+        // and it seeds the display line numbers below either way.
+        const idx = content.indexOf(oldStr);
+        let newContent: string;
+        if (replaceAll) {
+          newContent = spliceAll(content, oldStr, newStr);
+        } else {
+          newContent = content.slice(0, idx) + newStr + content.slice(idx + oldStr.length);
+        }
+        write(newContent);
+        invalidateToolWritableScopes(context); // M3: listing cache
+
+        // Keep the read tracker current so chained edits don't trip the gate.
+        const after = statMtimeMs(filePath);
+        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
+
+        // Generate a simple diff
+        const diff = generateSimpleDiff(oldStr, newStr);
+        // Display-only companion carrying absolute file line numbers for the TUI
+        // gutter. Kept out of `content` so the model-facing result is unchanged.
+        const startLine = content.slice(0, idx).split("\n").length;
+        const diffLines = diffDisplayLines(oldStr, newStr, startLine);
+        const summary = replaceAll
+          ? `Edit applied to ${input.filePath} (${count} occurrence${count > 1 ? "s" : ""}):`
+          : `Edit applied to ${input.filePath}:`;
+        recordChange(
+          context.sessionId,
+          relForDisplay(filePath, context.workspaceRoot),
+          "modified",
+          diff,
+        );
         return {
-          content: "",
-          error: "old_string and new_string are identical — nothing to change.",
+          content: `${summary}\n${diff}`,
+          metadata: { fileSize: Buffer.byteLength(newContent, "utf-8"), diffLines },
         };
-      }
-
-      // Count occurrences
-      let count = 0;
-      let pos = content.indexOf(oldStr, 0);
-      while (pos !== -1) {
-        count++;
-        // `|| 1` guards an empty old_string, which would otherwise loop forever
-        // (indexOf("", pos) === pos, and pos += 0 never advances). Mirrors the
-        // multi_edit guard; the schema's .min(1) rejects it earlier in practice.
-        pos += oldStr.length || 1;
-        pos = content.indexOf(oldStr, pos);
-      }
-
-      if (count === 0) {
-        return {
-          content: "",
-          error:
-            `old_string not found in file. Tip: re-read the file to ensure ` +
-            `exact whitespace and indentation match.`,
-        };
-      }
-
-      if (count > 1 && !replaceAll) {
-        return {
-          content: "",
-          error:
-            `Found ${count} matches for old_string. Provide more surrounding ` +
-            `context lines to make the match unique, or set replace_all: true.`,
-        };
-      }
-
-      // Replace via index-based splicing instead of String.replace, which
-      // would interpret special patterns ($&, $1, $`, $') in new_string and
-      // silently corrupt the content.
-      // Offset of the first match. The count>1 && !replaceAll case already
-      // returned above, so this is the only match when replaceAll is false —
-      // and it seeds the display line numbers below either way.
-      const idx = content.indexOf(oldStr);
-      let newContent: string;
-      if (replaceAll) {
-        newContent = spliceAll(content, oldStr, newStr);
-      } else {
-        newContent = content.slice(0, idx) + newStr + content.slice(idx + oldStr.length);
-      }
-      shadowBeforeWrite(context.sessionId, filePath); // P0-3: shadow for rewind
-      fs.writeFileSync(filePath, newContent, "utf-8");
-      invalidateToolWritableScopes(context); // M3: listing cache
-
-      // Keep the read tracker current so chained edits don't trip the gate.
-      const after = statMtimeMs(filePath);
-      if (after !== undefined) refreshRead(context.sessionId, filePath, after);
-
-      // Generate a simple diff
-      const diff = generateSimpleDiff(oldStr, newStr);
-      // Display-only companion carrying absolute file line numbers for the TUI
-      // gutter. Kept out of `content` so the model-facing result is unchanged.
-      const startLine = content.slice(0, idx).split("\n").length;
-      const diffLines = diffDisplayLines(oldStr, newStr, startLine);
-      const summary = replaceAll
-        ? `Edit applied to ${input.filePath} (${count} occurrence${count > 1 ? "s" : ""}):`
-        : `Edit applied to ${input.filePath}:`;
-      recordChange(
-        context.sessionId,
-        relForDisplay(filePath, context.workspaceRoot),
-        "modified",
-        diff,
-      );
-      return {
-        content: `${summary}\n${diff}`,
-        metadata: { fileSize: Buffer.byteLength(newContent, "utf-8"), diffLines },
-      };
+      });
     } catch (error) {
       const errno = error as NodeJS.ErrnoException;
       if (errno.code === "ENOENT") {
@@ -278,83 +279,84 @@ export const MultiEditTool: Tool = buildTool({
     }
 
     try {
-      const statBefore = statMtimeMs(filePath);
-      const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
-      if (!gate.ok) {
-        return { content: "", error: gate.reason! };
-      }
-
-      const original = fs.readFileSync(filePath, "utf-8");
-      let working = original;
-
-      // Apply edits in memory; bail out before writing if any fails.
-      for (let i = 0; i < input.edits.length; i++) {
-        const edit = input.edits[i];
-
-        if (typeof edit.old_string !== "string" || typeof edit.new_string !== "string") {
-          return {
-            content: "",
-            error: `Edit #${i + 1}: old_string and new_string are required.`,
-          };
+      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+        const statBefore = statMtimeMs(filePath);
+        const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
+        if (!gate.ok) {
+          return { content: "", error: gate.reason! };
         }
 
-        // CRLF tolerance per edit, evaluated against the CURRENT working text
-        // (previous edits may have introduced or removed CRLF regions).
-        const { oldStr, newStr } = crlfTolerantPair(working, edit.old_string, edit.new_string);
-        const replace_all = edit.replace_all;
+        const original = fs.readFileSync(filePath, "utf-8");
+        let working = original;
 
-        let count = 0;
-        let pos = working.indexOf(oldStr, 0);
-        while (pos !== -1) {
-          count++;
-          pos += oldStr.length || 1;
-          pos = working.indexOf(oldStr, pos);
+        // Apply edits in memory; bail out before writing if any fails.
+        for (let i = 0; i < input.edits.length; i++) {
+          const edit = input.edits[i];
+
+          if (typeof edit.old_string !== "string" || typeof edit.new_string !== "string") {
+            return {
+              content: "",
+              error: `Edit #${i + 1}: old_string and new_string are required.`,
+            };
+          }
+
+          // CRLF tolerance per edit, evaluated against the CURRENT working text
+          // (previous edits may have introduced or removed CRLF regions).
+          const { oldStr, newStr } = crlfTolerantPair(working, edit.old_string, edit.new_string);
+          const replace_all = edit.replace_all;
+
+          let count = 0;
+          let pos = working.indexOf(oldStr, 0);
+          while (pos !== -1) {
+            count++;
+            pos += oldStr.length || 1;
+            pos = working.indexOf(oldStr, pos);
+          }
+
+          if (count === 0) {
+            return {
+              content: "",
+              error:
+                `Edit #${i + 1}: old_string not found (after previous edits applied). ` +
+                `No changes were written.`,
+            };
+          }
+          if (count > 1 && replace_all !== true) {
+            return {
+              content: "",
+              error:
+                `Edit #${i + 1}: found ${count} matches. Add context to make it unique, ` +
+                `or set replace_all: true. No changes were written.`,
+            };
+          }
+
+          if (replace_all === true) {
+            working = spliceAll(working, oldStr, newStr);
+          } else {
+            const idx = working.indexOf(oldStr);
+            working = working.slice(0, idx) + newStr + working.slice(idx + oldStr.length);
+          }
         }
 
-        if (count === 0) {
-          return {
-            content: "",
-            error:
-              `Edit #${i + 1}: old_string not found (after previous edits applied). ` +
-              `No changes were written.`,
-          };
-        }
-        if (count > 1 && replace_all !== true) {
-          return {
-            content: "",
-            error:
-              `Edit #${i + 1}: found ${count} matches. Add context to make it unique, ` +
-              `or set replace_all: true. No changes were written.`,
-          };
-        }
+        // All edits succeeded — commit once.
+        write(working);
+        invalidateToolWritableScopes(context); // M3: listing cache
 
-        if (replace_all === true) {
-          working = spliceAll(working, oldStr, newStr);
-        } else {
-          const idx = working.indexOf(oldStr);
-          working = working.slice(0, idx) + newStr + working.slice(idx + oldStr.length);
-        }
-      }
+        const after = statMtimeMs(filePath);
+        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
 
-      // All edits succeeded — commit once.
-      shadowBeforeWrite(context.sessionId, filePath); // P0-3: shadow for rewind
-      fs.writeFileSync(filePath, working, "utf-8");
-      invalidateToolWritableScopes(context); // M3: listing cache
+        recordChange(
+          context.sessionId,
+          relForDisplay(filePath, context.workspaceRoot),
+          "modified",
+          `${input.edits.length} edits`,
+        );
 
-      const after = statMtimeMs(filePath);
-      if (after !== undefined) refreshRead(context.sessionId, filePath, after);
-
-      recordChange(
-        context.sessionId,
-        relForDisplay(filePath, context.workspaceRoot),
-        "modified",
-        `${input.edits.length} edits`,
-      );
-
-      return {
-        content: `Applied ${input.edits.length} edits to ${input.filePath} atomically.`,
-        metadata: { fileSize: Buffer.byteLength(working, "utf-8") },
-      };
+        return {
+          content: `Applied ${input.edits.length} edits to ${input.filePath} atomically.`,
+          metadata: { fileSize: Buffer.byteLength(working, "utf-8") },
+        };
+      });
     } catch (error) {
       const errno = error as NodeJS.ErrnoException;
       if (errno.code === "ENOENT") {

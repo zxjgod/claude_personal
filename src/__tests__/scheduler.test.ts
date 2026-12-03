@@ -13,6 +13,7 @@ import {
   registerScheduledJob,
   resetScheduledJobs,
 } from "../tools/extended/cron-shared.js";
+import { bindSessionInputStorage } from "../tools/extended/schedule-scope.js";
 import {
   cancelAllWakeupJobs,
   listWakeupJobs,
@@ -194,6 +195,34 @@ describe("startScheduler", () => {
     expect(host.parkedNotices).toHaveLength(1);
     expect(host.parkedNotices[0]?.prompt).toContain("parked one");
   });
+
+  it("retries a failed queue save before handing a scheduled input to the host", () => {
+    const host = makeHost({ busy: false });
+    const saveQueue = vi.fn().mockImplementationOnce(() => {
+      throw new Error("simulated lock failure");
+    });
+    host.displayError = vi.fn();
+    bindSessionInputStorage("sched-test", {
+      saveQueue,
+      claim: () => ({ key: "fixture", release() {} }),
+    });
+    try {
+      scheduleWakeup(0, "retry the save", "test", { workspaceRoot: dir, sessionId: "sched-test" });
+      stop = startScheduler(host);
+      vi.advanceTimersByTime(1100);
+      expect(host.displayError).toHaveBeenCalledWith(
+        "Scheduled queue save: simulated lock failure",
+      );
+      expect(host.delivered).toEqual([]);
+
+      vi.advanceTimersByTime(1100);
+      expect(saveQueue).toHaveBeenCalledTimes(2);
+      expect(host.delivered).toEqual(["[Scheduled wakeup] retry the save"]);
+    } finally {
+      bindSessionInputStorage("sched-test");
+    }
+  });
+
   it("cancels a due wakeup already parked while the session is busy", () => {
     const busy = { busy: true };
     const host = makeHost(busy);

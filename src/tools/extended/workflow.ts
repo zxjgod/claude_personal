@@ -53,12 +53,21 @@ const WorkflowSchema = z.strictObject({
   resumeFromRunId: z
     .string()
     .optional()
-    .describe("Reuse completed unchanged worker calls from a previous run of this session"),
+    .describe("Continue the latest saved checkpoint in the recovery history of this run ID"),
   retryUnconfirmed: z
     .boolean()
     .optional()
     .describe(
-      "Retry work with unknown outcomes from resumeFromRunId. Set only after inspecting and reconciling prior effects.",
+      "Retry workers with unknown outcomes in the latest checkpoint. Set only after inspecting and reconciling prior effects.",
+    ),
+  reconcileUnconfirmed: z
+    .strictObject({
+      checkpointId: z.string().min(1),
+      reports: z.record(z.string().min(1), z.string().min(1)),
+    })
+    .optional()
+    .describe(
+      "Save caller-confirmed worker reports without re-running those invocations. Use the inspected checkpoint ID and map invocation IDs to verified report text. Requires resumeFromRunId.",
     ),
   // Official: "Ignored — set the workflow title in the script's `meta` block."
   // Accepted and discarded so an official-shaped call passes the strict parse.
@@ -95,7 +104,7 @@ function readPlanFromDisk(
 export const WorkflowTool: Tool = buildTool({
   name: "workflow",
   description: "Run a fan-out orchestration of worker sub-agents",
-  promptDescription: `Run a multi-agent orchestration by submitting a JSON PLAN that fans out worker sub-agents, then synthesizes their reports. The plan is data, not code — no script is evaluated.\n\nParameters: plan (required unless scriptPath is given, JSON plan text), scriptPath (optional, read the plan from a workspace file instead), args (optional input recorded with the run), resumeFromRunId (optional, reuse a previous run's completed workers). If resume reports an unconfirmed worker, inspect its effects before retrying with retryUnconfirmed: true.\n\n${WORKFLOW_DSL_DOC}`,
+  promptDescription: `Run a multi-agent orchestration by submitting a JSON PLAN that fans out worker sub-agents, then synthesizes their reports. The plan is data, not code — no script is evaluated.\n\nParameters: plan (required unless scriptPath is given, JSON plan text), scriptPath (optional, read the plan from a workspace file instead), args (optional input recorded with the run), resumeFromRunId (optional, continue the latest checkpoint in that run's recovery history). Completed worker calls with unchanged inputs are reused. Inspect the effects of any unconfirmed worker. Use reconcileUnconfirmed: { checkpointId, reports: { [invocationId]: verifiedReport } } to reuse explicitly confirmed outcomes, or retryUnconfirmed: true to retry remaining unknown work.\n\n${WORKFLOW_DSL_DOC}`,
   schema: WorkflowSchema,
   isReadOnly: false, // spawns sub-agent loops (model calls)
   isConcurrencySafe: false, // each workflow is a heavyweight unit; serialize
@@ -139,6 +148,7 @@ export const WorkflowTool: Tool = buildTool({
       args: input.args,
       resumeFromRunId: input.resumeFromRunId,
       retryUnconfirmed: input.retryUnconfirmed,
+      reconcileUnconfirmed: input.reconcileUnconfirmed,
     });
 
     const header =
@@ -151,7 +161,19 @@ export const WorkflowTool: Tool = buildTool({
     return {
       content: header,
       error: record.status === "failed" ? "Workflow failed" : undefined,
-      metadata: { durationMs: (record.finishedAt ?? Date.now()) - record.startedAt },
+      metadata: {
+        durationMs: (record.finishedAt ?? Date.now()) - record.startedAt,
+        ...(record.checkpointId && { checkpointId: record.checkpointId }),
+        ...(record.unconfirmedWorkers?.length && { unconfirmedWorkers: record.unconfirmedWorkers }),
+        ...(record.budgetExhausted
+          ? {
+              incomplete: true,
+              timedOut: true,
+              budgetExhausted: true,
+              budgetMs: record.budgetMs,
+            }
+          : {}),
+      },
     };
   },
 });

@@ -12,7 +12,9 @@
 // `claude code终端操作界面/`.
 // ============================================================
 
+import { addAbortListener } from "node:events";
 import chalk from "chalk";
+import type { ReplInput } from "../cli-input.js";
 import { formatCommandMenuRow } from "./command-menu-layout.js";
 import { t } from "./i18n.js";
 import {
@@ -29,7 +31,7 @@ export interface CommandInfo {
 }
 
 export interface RawInputReader {
-  readInput(): Promise<string | null>;
+  readInput(): Promise<ReplInput | null>;
   askQuestion(prompt: string): Promise<string | null>;
   isClosed(): boolean;
   close(): void;
@@ -39,7 +41,7 @@ export interface RawInputReader {
    * reader may be servicing a permission/question prompt whose promise must
    * not be answered with the injected line.
    */
-  inject(line: string): void;
+  inject(line: ReplInput): void;
 }
 
 // --- Key parsing ---
@@ -276,8 +278,8 @@ export function createRawInputReader(opts: {
   let closed = false;
   // Scheduler injection (M41): lines waiting for the next readInput, plus the
   // active input-box's cleanup so an idle widget can be committed externally.
-  const injected: string[] = [];
-  let activeWidgetCleanup: ((committed: string | null) => void) | null = null;
+  const injected: ReplInput[] = [];
+  let activeWidgetCleanup: ((committed: ReplInput | null) => void) | null = null;
   let activeQuestionCleanup: ((result: string | null) => void) | null = null;
 
   const renderWidget = (
@@ -311,13 +313,13 @@ export function createRawInputReader(opts: {
     return readLineRaw(prompt);
   };
 
-  const readInput = async (): Promise<string | null> => {
+  const readInput = async (): Promise<ReplInput | null> => {
     if (injected.length > 0) return injected.shift() ?? null;
     return readWidget();
   };
 
   /** Commit the idle input box with an injected line (scheduler delivery). */
-  const inject = (line: string): void => {
+  const inject = (line: ReplInput): void => {
     if (!line) return;
     if (activeWidgetCleanup) {
       const commit = activeWidgetCleanup;
@@ -333,7 +335,7 @@ export function createRawInputReader(opts: {
   };
 
   // Raw read with the full input-box widget + autocomplete.
-  const readWidget = (): Promise<string | null> => {
+  const readWidget = (): Promise<ReplInput | null> => {
     return new Promise((resolve) => {
       if (closed) return resolve(null);
       const region = new Region(output);
@@ -359,7 +361,7 @@ export function createRawInputReader(opts: {
       // has resolved the promise, the remaining keys must be dropped.
       let finished = false;
 
-      const cleanup = (committed: string | null) => {
+      const cleanup = (committed: ReplInput | null) => {
         if (finished) return;
         finished = true;
         if (activeWidgetCleanup === cleanup) activeWidgetCleanup = null;
@@ -370,7 +372,9 @@ export function createRawInputReader(opts: {
         region.clear();
         if (committed !== null) {
           // Echo the committed line into scrollback.
-          output.write(`${chalk.dim(">")} ${committed}\n`);
+          output.write(
+            `${chalk.dim(">")} ${typeof committed === "string" ? committed : committed.prompt}\n`,
+          );
         }
         resolve(committed);
       };
@@ -575,9 +579,11 @@ export function promptPermissionMenu(opts: {
   header: string;
   detail?: string;
   riskHint?: string;
+  signal?: AbortSignal;
   input?: NodeJS.ReadStream;
   output?: NodeJS.WriteStream;
 }): Promise<PermissionChoice> {
+  if (opts.signal?.aborted) return Promise.resolve("no");
   const input = opts.input ?? process.stdin;
   const output = opts.output ?? process.stdout;
   // This is the consent screen — the worst spoofing target. detail is the
@@ -644,6 +650,7 @@ export function promptPermissionMenu(opts: {
     const finish = (choice: PermissionChoice) => {
       if (finished) return;
       finished = true;
+      listener?.[Symbol.dispose]();
       input.off("data", onData);
       if (input.isTTY) input.setRawMode(false);
       input.pause();
@@ -670,6 +677,7 @@ export function promptPermissionMenu(opts: {
       }
     };
 
+    const listener = opts.signal && addAbortListener(opts.signal, () => finish("no"));
     input.resume();
     if (input.isTTY) input.setRawMode(true);
     input.on("data", onData);

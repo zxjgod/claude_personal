@@ -156,6 +156,8 @@ function normalizeServerConfig(server: MCPServerConfig): MCPServerConfig {
 
 export interface MCPLoadOptions {
   namespace?: string;
+  /** Plugin identity for reloading its connections. Empty for a manifestless directory. */
+  pluginOwner?: string;
   /** Require explicit approval before connecting servers from a project file. */
   requireTrust?: boolean;
   confirm?: (descriptions: string[]) => Promise<boolean>;
@@ -276,6 +278,7 @@ interface ServerEntry {
   tools: Tool[];
   /** Latest refresh started on this exact connection instance. */
   refreshGeneration: number;
+  pluginOwner?: string;
 }
 
 // --- MCP Manager ---
@@ -425,6 +428,7 @@ export class MCPManager {
       await this.connectServer(
         options.namespace ? `${options.namespace}__${name}` : name,
         serverConfig,
+        options.pluginOwner,
       );
     }
   }
@@ -438,7 +442,11 @@ export class MCPManager {
    * on this instead of reading the console log (review fix "agent 作用域 MCP
    * 连接失败仍返回 ready").
    */
-  async connectServer(name: string, config: MCPServerConfig): Promise<boolean> {
+  async connectServer(
+    name: string,
+    config: MCPServerConfig,
+    pluginOwner?: string,
+  ): Promise<boolean> {
     // Inline/agent-scoped callers do not pass through loadConfig(); apply the
     // same transport inference here before validation and trust diagnostics.
     config = normalizeServerConfig(config);
@@ -562,6 +570,7 @@ export class MCPManager {
         transport: activeTransport,
         tools: mcpTools,
         refreshGeneration: 0,
+        pluginOwner,
       });
       // S2: subscribe to the server's toolsListChanged notification so a
       // server that adds/removes tools mid-session is reflected without a
@@ -1083,9 +1092,21 @@ export class MCPManager {
     );
   }
 
-  /**
-   * Disconnect a single server by name
-   */
+  /** Remove only connections owned by the selected plugin, or all plugin connections. */
+  async disconnectPluginServers(pluginName?: string): Promise<void> {
+    const owner = pluginName?.toLowerCase();
+    await Promise.all(
+      [...this.servers]
+        .filter(
+          ([, server]) =>
+            server.pluginOwner !== undefined &&
+            (owner === undefined || server.pluginOwner === owner),
+        )
+        .map(([name]) => this.disconnectServer(name)),
+    );
+  }
+
+  /** Disconnect a single server by name */
   async disconnectServer(name: string): Promise<void> {
     // Exact key, not a `mcp__${name}__` prefix scan: with a namespaced server
     // ("plug__srv") the prefix form also matched "plug" and wiped definitions
@@ -1141,10 +1162,9 @@ export type ElicitationHandler = (request: ElicitationRequest) => Promise<Elicit
  */
 export type McpConfigScope = "project" | "plugin" | "user" | "explicit";
 
-export interface DiscoveredMcpConfig {
-  path: string;
-  scope: McpConfigScope;
-}
+export type DiscoveredMcpConfig =
+  | { path: string; scope: Exclude<McpConfigScope, "plugin"> }
+  | { path: string; scope: "plugin"; pluginDir: string };
 
 /**
  * Find CCR configuration files. The project `.mcp.json` is only read under
@@ -1154,7 +1174,10 @@ export interface DiscoveredMcpConfig {
  * string-comparing paths (the old string comparison mismatched the discovery
  * location and silently disabled the project trust gate — Top10 #1).
  */
-export function discoverMCPConfigs(workspaceRoot: string): DiscoveredMcpConfig[] {
+export function discoverMCPConfigs(
+  workspaceRoot: string,
+  selectedPluginDirs?: string[],
+): DiscoveredMcpConfig[] {
   const configs: DiscoveredMcpConfig[] = [];
   if (process.argv.includes("--safe-mode") || process.argv.includes("--bare")) return configs;
   const strict = process.argv.includes("--strict-mcp-config");
@@ -1179,17 +1202,18 @@ export function discoverMCPConfigs(workspaceRoot: string): DiscoveredMcpConfig[]
   if (fs.existsSync(projectConfig)) {
     configs.push({ path: projectConfig, scope: "project" });
   }
-  for (const dir of pluginDirs(workspaceRoot)) {
+  for (const dir of selectedPluginDirs ?? pluginDirs(workspaceRoot)) {
     const manifest = readManifest(dir);
     const declared =
       manifest?.mcp ?? (typeof manifest?.mcpServers === "string" ? manifest.mcpServers : undefined);
-    if (declared) configs.push({ path: path.resolve(dir, declared), scope: "plugin" });
+    if (declared)
+      configs.push({ path: path.resolve(dir, declared), scope: "plugin", pluginDir: dir });
     const standard = path.join(dir, ".mcp.json");
-    if (fs.existsSync(standard)) configs.push({ path: standard, scope: "plugin" });
+    if (fs.existsSync(standard)) configs.push({ path: standard, scope: "plugin", pluginDir: dir });
     const file = path.join(dir, "mcp.json");
-    if (fs.existsSync(file)) configs.push({ path: file, scope: "plugin" });
+    if (fs.existsSync(file)) configs.push({ path: file, scope: "plugin", pluginDir: dir });
     const nested = ccrPath(dir, "mcp.json");
-    if (fs.existsSync(nested)) configs.push({ path: nested, scope: "plugin" });
+    if (fs.existsSync(nested)) configs.push({ path: nested, scope: "plugin", pluginDir: dir });
   }
 
   return [...new Map(configs.map((entry) => [entry.path, entry])).values()];

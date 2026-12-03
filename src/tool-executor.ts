@@ -666,6 +666,7 @@ export async function* executeToolCalls(
   readFiles?: Set<string>,
   streamExecutor?: StreamingToolExecutor,
   concurrency?: number,
+  delegationInvocations?: ReadonlyMap<ToolCall, string>,
 ): AsyncGenerator<IndexedResult> {
   const batches = partitionToolCalls(toolCalls, tools);
 
@@ -681,10 +682,11 @@ export async function* executeToolCalls(
       promoteSpeculativeRead(early, context.sessionId);
       return early;
     }
+    const toolInvocationId = delegationInvocations?.get(call);
     return executeSingleTool(
       call,
       tools,
-      context,
+      toolInvocationId ? { ...context, toolInvocationId } : context,
       askUser,
       hooks,
       specCache,

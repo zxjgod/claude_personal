@@ -24,8 +24,18 @@ export interface StructuredTask {
 
 // Session-scoped task registry
 const TASK_REGISTRY = new Map<string, Map<string, StructuredTask>>();
+const TASK_ID_ALLOCATORS = new Map<string, (minimum: number) => number>();
+
+export function bindTaskIdAllocator(
+  sessionId: string,
+  allocate: (minimum: number) => number,
+): void {
+  TASK_ID_ALLOCATORS.set(sessionId, allocate);
+}
+
 export function restoreStructuredTasks(sessionId: string, values: unknown[]): void {
   const tasks = getTaskMap(sessionId);
+  tasks.clear();
   for (const value of values) {
     if (!value || typeof value !== "object") continue;
     const entry = value as Partial<StructuredTask>;
@@ -39,6 +49,7 @@ export function restoreStructuredTasks(sessionId: string, values: unknown[]): vo
       id: entry.id,
       subject: entry.subject,
       description: entry.description ?? "",
+      activeForm: entry.activeForm,
       status: entry.status === "in_progress" ? "pending" : entry.status!,
       blocks: Array.isArray(entry.blocks)
         ? entry.blocks.filter((id) => typeof id === "string")
@@ -52,7 +63,8 @@ export function restoreStructuredTasks(sessionId: string, values: unknown[]): vo
       updatedAt: process.hrtime.bigint(),
     };
     tasks.set(task.id, task);
-    taskIdCounter = Math.max(taskIdCounter, Number(task.id) || 0);
+    const sequence = Number(task.id);
+    if (Number.isSafeInteger(sequence)) taskIdCounter = Math.max(taskIdCounter, sequence);
   }
 }
 
@@ -62,8 +74,10 @@ let taskIdCounter = 0;
  * True when adding the edge blockerId→blockedId would close a dependency
  * cycle (blockedId already transitively blocks blockerId).
  */
+type TaskDependencies = Pick<StructuredTask, "blocks" | "blockedBy">;
+
 function wouldCreateCycle(
-  tasks: Map<string, StructuredTask>,
+  tasks: ReadonlyMap<string, TaskDependencies>,
   blockerId: string,
   blockedId: string,
 ): boolean {
@@ -80,8 +94,34 @@ function wouldCreateCycle(
   return false;
 }
 
-function nextTaskId(): string {
-  taskIdCounter += 1;
+function addDependency(
+  tasks: ReadonlyMap<string, TaskDependencies>,
+  blockerId: string,
+  blockedId: string,
+): void {
+  if (blockerId === blockedId) return;
+  const blocker = tasks.get(blockerId);
+  const blocked = tasks.get(blockedId);
+  if (!blocker || !blocked || wouldCreateCycle(tasks, blockerId, blockedId)) return;
+  if (!blocker.blocks.includes(blockedId)) blocker.blocks.push(blockedId);
+  if (!blocked.blockedBy.includes(blockerId)) blocked.blockedBy.push(blockerId);
+}
+
+/** Rebuild both directions after merging separately edited task records. */
+export function reconcileTaskDependencies<T extends TaskDependencies & { id: string }>(
+  tasks: T[],
+): T[] {
+  const graph = new Map(
+    tasks.map((task) => [task.id, { ...task, blocks: [] as string[], blockedBy: [] as string[] }]),
+  );
+  for (const task of tasks)
+    for (const blocked of task.blocks) addDependency(graph, task.id, blocked);
+  return [...graph.values()];
+}
+
+function nextTaskId(sessionId: string): string {
+  const allocate = TASK_ID_ALLOCATORS.get(sessionId);
+  taskIdCounter = allocate ? allocate(taskIdCounter) : taskIdCounter + 1;
   return `${taskIdCounter}`;
 }
 
@@ -109,7 +149,7 @@ export function createTask(
 ): StructuredTask {
   const now = process.hrtime.bigint();
   const task: StructuredTask = {
-    id: nextTaskId(),
+    id: nextTaskId(sessionId),
     subject,
     description,
     activeForm,
@@ -196,17 +236,8 @@ export function updateTask(
   // blocks/blockedBy stay consistent; unknown targets and self-references are
   // ignored, and an edge that would create a dependency cycle is skipped.
   const tasks = getTaskMap(sessionId);
-  const addEdge = (blockerId: string, blockedId: string): void => {
-    if (blockerId === blockedId) return;
-    const blocker = tasks.get(blockerId);
-    const blocked = tasks.get(blockedId);
-    if (!blocker || !blocked) return;
-    if (wouldCreateCycle(tasks, blockerId, blockedId)) return;
-    if (!blocker.blocks.includes(blockedId)) blocker.blocks.push(blockedId);
-    if (!blocked.blockedBy.includes(blockerId)) blocked.blockedBy.push(blockerId);
-  };
-  for (const id of updates.addBlocks ?? []) addEdge(taskId, id);
-  for (const id of updates.addBlockedBy ?? []) addEdge(id, taskId);
+  for (const id of updates.addBlocks ?? []) addDependency(tasks, taskId, id);
+  for (const id of updates.addBlockedBy ?? []) addDependency(tasks, id, taskId);
 
   task.updatedAt = process.hrtime.bigint();
   return task;
@@ -217,6 +248,7 @@ export function updateTask(
  */
 export function clearTasks(sessionId: string): void {
   TASK_REGISTRY.delete(sessionId);
+  TASK_ID_ALLOCATORS.delete(sessionId);
 }
 
 /**

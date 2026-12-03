@@ -14,12 +14,15 @@ import {
   setHookLifecycleSink,
 } from "./hook-events.js";
 import { configBudget, withModelBudget } from "./model-budget.js";
+import { describeModelError } from "./model-error-diagnostics.js";
 import { type ModelPricing, modelPricing } from "./model-metadata.js";
 import { checkPermission } from "./permissions.js";
 import { generatePromptSuggestion } from "./prompt-suggestions.js";
-import type { TaskState } from "./session-memory.js";
+import { SessionHistoryChangedError, type TaskState } from "./session-memory.js";
+import { MAX_IMAGE_BYTES } from "./tools/utils/file.js";
 import type {
   AskUserFn,
+  ContentBlock,
   HookRunner,
   Message,
   ModelCaller,
@@ -27,6 +30,48 @@ import type {
   Tool,
   ToolContext,
 } from "./types.js";
+
+type HeadlessPrompt = string | ContentBlock[];
+
+function parseStreamPrompt(content: unknown): HeadlessPrompt {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content))
+    throw new Error("Expected a user message with text or image content");
+  const blocks = content.map((entry: unknown): ContentBlock => {
+    const block = entry as {
+      type?: unknown;
+      text?: unknown;
+      source?: { type?: unknown; media_type?: unknown; data?: unknown; url?: unknown };
+    } | null;
+    if (block?.type === "text" && typeof block.text === "string")
+      return { type: "text", text: block.text };
+    if (block?.type !== "image") throw new Error("Invalid stream-json user content block");
+    const { type, media_type, data, url } = block.source ?? {};
+    if (
+      type === "base64" &&
+      typeof media_type === "string" &&
+      /^image\/[\w.+-]+$/.test(media_type) &&
+      typeof data === "string" &&
+      data.length % 4 !== 1 &&
+      (!data.endsWith("=") || data.length % 4 === 0) &&
+      Buffer.byteLength(data, "base64") <= MAX_IMAGE_BYTES &&
+      /^[A-Za-z0-9+/]+={0,2}$/.test(data)
+    )
+      return { type: "image", source: { type, media_type, data } };
+    if (type === "url" && typeof url === "string" && /^https?:\/\//i.test(url) && URL.canParse(url))
+      return {
+        type: "image",
+        source: { type, url, media_type: typeof media_type === "string" ? media_type : "image/*" },
+      };
+    throw new Error(
+      "Invalid stream-json image source (expected base64 image up to 5 MiB or HTTP(S) URL)",
+    );
+  });
+  // Preserve the existing wire behavior for callers sending text-only blocks.
+  return blocks.every((block) => block.type === "text")
+    ? blocks.map((block) => block.text).join("\n")
+    : blocks;
+}
 
 /**
  * Route hook lifecycle events into the stream-json output.
@@ -50,7 +95,7 @@ export function installHookEventStream(
 export async function* headlessInputs(
   args: ReturnType<typeof parseCliArgs>,
   input: NodeJS.ReadableStream,
-): AsyncGenerator<string> {
+): AsyncGenerator<HeadlessPrompt> {
   if (args.inputFormat === "stream-json" && (input as { isTTY?: boolean }).isTTY)
     throw new Error(
       "stream-json input requires a pipe or file; interactive terminal input is unsupported",
@@ -69,14 +114,7 @@ export async function* headlessInputs(
         };
         if (value.type && value.type !== "user")
           throw new Error(`Unsupported input message: ${value.type}`);
-        const content = value.message?.content ?? value.prompt ?? value.content;
-        if (typeof content === "string") yield content;
-        else if (Array.isArray(content))
-          yield content
-            .filter((block) => block?.type === "text")
-            .map((block) => block.text)
-            .join("\n");
-        else throw new Error("Expected a user message with text content");
+        yield parseStreamPrompt(value.message?.content ?? value.prompt ?? value.content);
       }
     } finally {
       lines.close();
@@ -184,12 +222,12 @@ async function* streamJsonPrompts(
   input: NodeJS.ReadableStream,
   control: HeadlessControlChannel,
   shutdownSignal: AbortSignal,
-): AsyncGenerator<{ prompt: string; inputId?: string }> {
+): AsyncGenerator<{ prompt: HeadlessPrompt; inputId?: string }> {
   if ((input as { isTTY?: boolean }).isTTY)
     throw new Error(
       "stream-json input requires a pipe or file; interactive terminal input is unsupported",
     );
-  const queue: Array<{ prompt: string; inputId?: string }> = [];
+  const queue: Array<{ prompt: HeadlessPrompt; inputId?: string }> = [];
   const inputIds = new Set<string>();
   if (args.prompt) queue.push({ prompt: args.prompt });
   let closed = false;
@@ -241,17 +279,9 @@ async function* streamJsonPrompts(
           if (inputIds.has(inputId)) throw new Error("Duplicate stream-json input_id");
           inputIds.add(inputId);
         }
-        const content = value?.message?.content ?? value?.prompt ?? value?.content;
-        const prompt =
-          typeof content === "string"
-            ? content
-            : Array.isArray(content)
-              ? content
-                  .filter((block) => block?.type === "text")
-                  .map((block) => block.text)
-                  .join("\n")
-              : undefined;
-        if (prompt === undefined) throw new Error("Expected a user message with text content");
+        const prompt = parseStreamPrompt(
+          value?.message?.content ?? value?.prompt ?? value?.content,
+        );
         queue.push({ prompt, inputId });
         notify();
       }
@@ -293,6 +323,7 @@ export async function runHeadless(deps: {
   context: ToolContext;
   hooks?: HookRunner;
   systemPrompt: string;
+  assertCurrentHistory?(): Promise<void>;
   save(messages: Message[], taskState: TaskState): Promise<void>;
 }): Promise<void> {
   const { args, context } = deps;
@@ -304,6 +335,7 @@ export async function runHeadless(deps: {
     try {
       await deps.save(messages, taskState);
     } catch (error) {
+      if (error instanceof SessionHistoryChangedError) throw error;
       // A storage failure should still leave a machine-readable turn result.
       console.error(`headless: session save failed (continuing): ${String(error)}`);
     }
@@ -382,6 +414,92 @@ export async function runHeadless(deps: {
       uuid: randomUUID(),
     });
   const budgetCaller = withModelBudget(deps.callModel);
+  let modelAttemptSequence = 0;
+  const observedCaller: ModelCaller = async function* (messages, tools, prompt, config, signal) {
+    const enabled = streamJson && args.includePartialMessages;
+    const attempt = ++modelAttemptSequence;
+    let eventCount = 0;
+    let lastActivity = 0;
+    let outcome = "stream_closed";
+    let modelError: ReturnType<typeof describeModelError> | undefined;
+    if (enabled)
+      json({
+        type: "system",
+        subtype: "model_attempt_started",
+        session_id: context.sessionId,
+        provider: config.provider,
+        model: config.model,
+        attempt,
+        uuid: randomUUID(),
+      });
+    try {
+      for await (const event of budgetCaller(messages, tools, prompt, config, signal)) {
+        eventCount++;
+        if (event.type === "error") {
+          outcome = "error";
+          modelError = describeModelError(event.error);
+        }
+        if (event.type === "done") outcome = `done:${event.finish_reason ?? "unknown"}`;
+        const now = Date.now();
+        if (enabled && (event.type === "done" || eventCount === 1 || now - lastActivity >= 1000)) {
+          json({
+            type: "system",
+            subtype: "model_attempt_activity",
+            session_id: context.sessionId,
+            attempt,
+            event_type: event.type,
+            event_count: eventCount,
+            uuid: randomUUID(),
+          });
+          lastActivity = now;
+        }
+        yield event;
+      }
+    } catch (error) {
+      outcome = "error";
+      modelError = describeModelError(error);
+      throw error;
+    } finally {
+      if (enabled)
+        json({
+          type: "system",
+          subtype: "model_attempt_finished",
+          session_id: context.sessionId,
+          attempt,
+          event_count: eventCount,
+          outcome,
+          error: modelError,
+          uuid: randomUUID(),
+        });
+    }
+  };
+  const existingSubAgentProgress = context.onSubAgentProgress;
+  if (streamJson && args.includePartialMessages) {
+    context.onSubAgentProgress = (progress) => {
+      try {
+        existingSubAgentProgress?.(progress);
+      } catch {
+        // The headless progress frame is independent of other observers.
+      }
+      json({
+        type: "system",
+        subtype: "subagent_progress",
+        session_id: context.sessionId,
+        agent_id: progress.agentId,
+        subagent_name: progress.subagentName,
+        phase: progress.phase,
+        resumed: progress.resumed,
+        elapsed_ms: progress.elapsedMs,
+        budget_ms: progress.budgetMs,
+        budget_exhausted: progress.budgetExhausted,
+        isolation_enforced: progress.isolationEnforced,
+        reason: progress.reason,
+        tool_name: progress.toolName,
+        result_count: progress.results?.length,
+        uuid: randomUUID(),
+      });
+    };
+  }
   // Control channel exists for every bidirectional stream-json session (interrupt,
   // set_model, set_permission_mode, initialize). can_use_tool approval frames
   // only flow when the peer opted in via --permission-prompt-tool stdio —
@@ -414,7 +532,14 @@ export async function runHeadless(deps: {
   const askUser: AskUserFn =
     control && args.permissionPromptTool === "stdio"
       ? async (tool, input, riskHint, requestContext) => {
-          const decision = await control.requestPermission(tool.name, input, riskHint);
+          const approvalSignal = requestContext?.signal ?? requestContext?.toolContext?.abortSignal;
+          const decision = await control.requestPermission(
+            tool.name,
+            input,
+            riskHint,
+            approvalSignal,
+          );
+          if (approvalSignal?.aborted) return false;
           if (decision.behavior !== "allow") {
             if (decision.interrupt) turnAbort?.abort("permission denied with interrupt");
             return false;
@@ -471,11 +596,16 @@ export async function runHeadless(deps: {
       ? streamJsonPrompts(args, deps.input, control, shutdown.signal)
       : headlessInputs(args, deps.input);
     for await (const input of prompts) {
-      const { prompt, inputId } = typeof input === "string" ? { prompt: input } : input;
+      await deps.assertCurrentHistory?.();
+      const { prompt, inputId } =
+        typeof input === "string" || Array.isArray(input) ? { prompt: input } : input;
       const started = Date.now();
       turnAbort = new AbortController();
       context.abortSignal = turnAbort.signal;
-      const message: Message = { role: "user", content: [{ type: "text", text: prompt }] };
+      const message: Message = {
+        role: "user",
+        content: typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt,
+      };
       beginUserTurn(context.sessionId, message);
       deps.messages.push(message);
       await saveSession("waiting_for_model");
@@ -488,6 +618,7 @@ export async function runHeadless(deps: {
           uuid: randomUUID(),
         });
       let text = "";
+      let committedTextLength = 0;
       let error: string | undefined;
       // A cancelled turn (control interrupt / abort) is a clean stop, not a
       // process failure: it still reports an is_error result frame, but must
@@ -496,10 +627,11 @@ export async function runHeadless(deps: {
       // sticky code 1 misreports every later successful turn too.
       let interrupted = false;
       let turns = 0;
+      let usageIncomplete = false;
       const usage = { input_tokens: 0, output_tokens: 0 };
       const systemPrompt = `${args.systemPrompt ?? deps.systemPrompt}${args.appendSystemPrompt ? `\n\n${args.appendSystemPrompt}` : ""}${args.jsonSchema ? `\n\nReturn the final answer as JSON satisfying this schema: ${args.jsonSchema}` : ""}`;
       try {
-        const loop = agentLoop(deps.messages, deps.tools, budgetCaller, deps.config, {
+        const loop = agentLoop(deps.messages, deps.tools, observedCaller, deps.config, {
           systemPrompt,
           maxTurns: args.maxTurns,
           abortSignal: turnAbort.signal,
@@ -509,6 +641,20 @@ export async function runHeadless(deps: {
           saveToolBatchProgress: args.noSessionPersistence
             ? undefined
             : (messages) => saveSession("waiting_for_tool", messages),
+          onModelRetry: (info) => {
+            if (streamJson && args.includePartialMessages)
+              json({
+                type: "system",
+                subtype: "model_retry",
+                session_id: context.sessionId,
+                kind: info.kind,
+                retry_attempt: info.attempt,
+                max_retries: info.max,
+                delay_ms: info.delayMs,
+                error: info.error,
+                uuid: randomUUID(),
+              });
+          },
         });
         while (true) {
           const step = await loop.next();
@@ -535,6 +681,21 @@ export async function runHeadless(deps: {
                 uuid: randomUUID(),
               });
           }
+          if (event.type === "model_retry") {
+            if (event.continuation) {
+              committedTextLength = text.length;
+            } else if (text.length > committedTextLength) {
+              const discardedChars = text.length - committedTextLength;
+              text = text.slice(0, committedTextLength);
+              if (streamJson && args.includePartialMessages)
+                json({
+                  type: "stream_event",
+                  event: { type: "model_attempt_discarded", discarded_chars: discardedChars },
+                  session_id: context.sessionId,
+                  uuid: randomUUID(),
+                });
+            }
+          }
           if (event.type === "error") error = String(event.error);
           // The assistant/tool-result batch is complete at this boundary.
           // Persist it before a new model request can leave the turn in flight.
@@ -546,6 +707,8 @@ export async function runHeadless(deps: {
             if (event.finishReason !== "end_turn") error = event.message || event.finishReason;
           }
           if (event.type === "usage") {
+            committedTextLength = text.length;
+            usageIncomplete ||= event.usageIncomplete === true;
             if (price)
               estimatedCost +=
                 (event.usage.input_tokens * price.input +
@@ -613,8 +776,15 @@ export async function runHeadless(deps: {
         duration_ms: Date.now() - started,
         num_turns: turns,
         usage,
+        ...(usageIncomplete && { usage_incomplete: true }),
         ...(sessionGoal(context.sessionId) && { goal_state: sessionGoal(context.sessionId) }),
-        total_cost_usd: args.maxBudgetUsd ? spent() : price ? estimatedCost : null,
+        total_cost_usd: usageIncomplete
+          ? null
+          : args.maxBudgetUsd
+            ? spent()
+            : price
+              ? estimatedCost
+              : null,
         uuid: randomUUID(),
       };
       if (args.outputFormat === "stream-json")
@@ -631,7 +801,7 @@ export async function runHeadless(deps: {
       // reading frames in order still sees the turn complete first.
       if (streamJson && args.promptSuggestions && !error) {
         const suggestion = await generatePromptSuggestion({
-          callModel: budgetCaller,
+          callModel: observedCaller,
           config: deps.config,
           messages: deps.messages,
           finalText: text,

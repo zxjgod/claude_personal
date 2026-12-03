@@ -229,19 +229,24 @@ describe("checkpoint persistence (C8)", () => {
     const t1 = beginUserTurn("sess-prune");
     shadowBeforeWrite("sess-prune", file);
     fs.writeFileSync(file, "v1");
+    const index = path.join(bucketDir("sess-prune"), "state.json");
+    const previous = JSON.parse(fs.readFileSync(index, "utf8"));
+    delete previous.allocatedThrough;
+    fs.writeFileSync(index, JSON.stringify(previous));
+    __clearCheckpointMemoryForTests();
     const t2 = beginUserTurn("sess-prune");
+    expect(t2).toBe(t1 + 1);
     shadowBeforeWrite("sess-prune", file);
     fs.writeFileSync(file, "v2");
 
     restoreToTurn("sess-prune", t2);
-    const state = JSON.parse(
-      fs.readFileSync(path.join(bucketDir("sess-prune"), "state.json"), "utf-8"),
-    );
-    // Turn t2 (>= target) is gone from the index; t1 survives. The counter
-    // rolled back to target-1 so the next boundary REUSES t2.
+    const state = JSON.parse(fs.readFileSync(index, "utf8"));
+    // The live boundary rolls back; the next turn gets a fresh id after restart.
     expect(state.turns[String(t2)]).toBeUndefined();
     expect(state.turns[String(t1)]).toBeDefined();
     expect(state.currentTurn).toBe(t2 - 1);
+    __clearCheckpointMemoryForTests();
+    expect(beginUserTurn("sess-prune")).toBeGreaterThan(t2);
   });
 
   it("resetCheckpoints removes the on-disk bucket", () => {

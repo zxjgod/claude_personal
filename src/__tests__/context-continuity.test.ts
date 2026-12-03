@@ -158,9 +158,14 @@ it("uses the original task to choose an actual file operation after forced compr
   }
 });
 
-it("keeps recent human corrections and earlier constraints in order across lossy compactions", async () => {
+it("keeps recent corrections, images and earlier constraints in order across lossy compactions", async () => {
   const history = toolHistory();
   const original = history[0];
+  if (original.role !== "user") throw new Error("Expected original user request");
+  original.content.push({
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: "cG5n" },
+  });
   const correction: Message = {
     role: "user",
     content: [{ type: "text", text: "Use truncation for the amount calculation instead." }],
@@ -175,7 +180,53 @@ it("keeps recent human corrections and earlier constraints in order across lossy
   assertToolPairs(second);
 });
 
-it("does not copy older attachments, oversized requests or user messages already in the tail", async () => {
+it.each([
+  false,
+  true,
+])("keeps older input for an unresolved batch across compactions, initially in tail=%s", async (inTail) => {
+  const history = toolHistory();
+  const original = history[0];
+  if (original.role !== "user") throw new Error("Expected the original user request");
+  original.content.push({
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: "cG5n" },
+  });
+  const batch = history.splice(1, 3);
+  const result = batch[2];
+  if (result.role !== "tool") throw new Error("Expected the pending tool result");
+  result.outcomeUnknown = true;
+  history.splice(
+    inTail ? history.length : 1,
+    0,
+    {
+      role: "user",
+      content: [{ type: "text", text: "Attached image(s) from the tool result above:" }],
+    },
+    ...batch,
+  );
+  const recent = [
+    "List changed exports",
+    "Summarize the module layout",
+    "Use truncation for the cents calculation",
+  ].map(
+    (text): Message => ({
+      role: "user",
+      content: [{ type: "text", text }],
+    }),
+  );
+  history.push(...recent);
+  const first = await autoCompact(history, lossySummary, config);
+  const second = await autoCompact([...first, ...toolHistory().slice(1)], lossySummary, config);
+  for (const snapshot of [first, second]) {
+    expect(snapshot.filter((message) => message === original)).toHaveLength(1);
+    expect(snapshot.indexOf(original)).toBeLessThan(snapshot.indexOf(result));
+    expect(snapshot.filter((message) => message === result)).toHaveLength(1);
+    expect(snapshot).toContain(recent.at(-1));
+    assertToolPairs(snapshot);
+  }
+});
+
+it("keeps the text of a recent request with an oversized attachment without copying its image", async () => {
   const history = toolHistory();
   const user = (text: string): Message => ({ role: "user", content: [{ type: "text", text }] });
   const older = user("Earlier request already summarized");
@@ -183,7 +234,11 @@ it("does not copy older attachments, oversized requests or user messages already
   const image: Message = {
     role: "user",
     content: [
-      { type: "image", source: { type: "base64", media_type: "image/png", data: "fixture" } },
+      { type: "text", text: "Preserve the public export list." },
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: "AAAA".repeat(2 * 1024 * 1024) },
+      },
     ],
   };
   const latest = user("One last detail");
@@ -191,7 +246,10 @@ it("does not copy older attachments, oversized requests or user messages already
   history.splice(3, 1);
   history.push(latest);
   const result = await autoCompact(history, lossySummary, config);
-  expect(result.filter((message) => message.role === "user")).toEqual([latest]);
+  expect(result.filter((message) => message.role === "user")).toEqual([
+    user("Preserve the public export list."),
+    latest,
+  ]);
   assertToolPairs(result);
 });
 

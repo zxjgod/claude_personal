@@ -5,7 +5,641 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
+import { PersistenceManager } from "../persistence.js";
 import { query, type SDKMessage } from "../sdk.js";
+import type { ContentBlock, Message } from "../types.js";
+
+it("stops an already resumed CLI after another process rewinds its conversation", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-rewind-"));
+  const persistence = new PersistenceManager(root);
+  const sessionId = persistence.generateId();
+  const retained: Message[] = [
+    { role: "user", content: [{ type: "text", text: "retained requirement" }] },
+    { role: "assistant", content: "acknowledged" },
+  ];
+  const original: Message[] = [
+    ...retained,
+    { role: "user", content: [{ type: "text", text: "discarded requirement" }] },
+    { role: "assistant", content: "discarded plan" },
+  ];
+  const requests: string[] = [];
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    requests.push(JSON.stringify(JSON.parse(body).messages));
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "continued" }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 1 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  let releasePrompt!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    releasePrompt = resolve;
+  });
+  async function* input() {
+    await ready;
+    yield "stale continuation";
+  }
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const options = {
+    cwd: root,
+    cliModule: path.resolve("src/cli.ts"),
+    resume: sessionId,
+    signal: AbortSignal.timeout(40000),
+    env: {
+      NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+      WORKSPACE_ROOT: root,
+      LLM_API_KEY: "fixture-unused",
+      LLM_PROVIDER: "custom",
+      LLM_MODEL: "fixture",
+      LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+      CCR_USER_CONFIG_DIR: path.join(root, "user"),
+      CCR_AUTO_MEMORY_EXTRACT: "0",
+    },
+  };
+  await persistence.save(sessionId, original);
+  const stale = query({ prompt: input(), options });
+  try {
+    let frame = await stale.next();
+    while (!frame.done && frame.value.subtype !== "init") frame = await stale.next();
+    expect(frame.value).toMatchObject({ type: "system", subtype: "init", session_id: sessionId });
+    await persistence.rewriteHistory(sessionId, original, retained);
+    releasePrompt();
+    const results: SDKMessage[] = [];
+    for await (const message of stale) if (message.type === "result") results.push(message);
+    expect(results).toMatchObject([
+      { error_scope: "session", is_error: true, errors: [expect.stringContaining("Resume")] },
+    ]);
+    expect(requests).toEqual([]);
+    expect((await persistence.load(sessionId))?.messages).toEqual(retained);
+
+    const resumed: SDKMessage[] = [];
+    for await (const message of query({ prompt: "continue after rewind", options }))
+      if (message.type === "result") resumed.push(message);
+    expect(resumed).toMatchObject([
+      { session_id: sessionId, is_error: false, result: "continued" },
+    ]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain("retained requirement");
+    expect(requests[0]).toContain("continue after rewind");
+    expect(requests[0]).not.toContain("discarded");
+  } finally {
+    releasePrompt();
+    await stale.return(undefined);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 50000);
+
+it.each([
+  false,
+  true,
+])("resumes both writers' turns after concurrent saves (both compact = %s)", async (bothCompact) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-concurrent-compaction-"));
+  const persistence = new PersistenceManager(root);
+  const sessionId = persistence.generateId();
+  let markCompactorStarted!: () => void;
+  const compactorStarted = new Promise<void>((resolve) => {
+    markCompactorStarted = resolve;
+  });
+  let releaseCompactor!: () => void;
+  const foreignSaved = new Promise<void>((resolve) => {
+    releaseCompactor = resolve;
+  });
+  const summary = "Previous modules summarized.";
+  const foreignSummary = "Foreign CLI summarized earlier modules.";
+  let restoredHistory: string | undefined;
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const messages = JSON.parse(body).messages;
+    const last = JSON.stringify(messages.at(-1));
+    const history = JSON.stringify(messages);
+    const isForeign = request.url?.startsWith("/foreign/");
+    const mainNeedsCompaction = last.includes("START_COMPACTION") && !history.includes(summary);
+    const foreignNeedsCompaction =
+      bothCompact && last.includes("FOREIGN_REQUIREMENT") && !history.includes(foreignSummary);
+    if (mainNeedsCompaction || foreignNeedsCompaction) {
+      if (mainNeedsCompaction) {
+        markCompactorStarted();
+        await foreignSaved;
+      }
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+      return;
+    }
+    if (last.includes("VERIFY_MERGED_HISTORY")) restoredHistory = JSON.stringify(messages.slice(1));
+    const text = last.includes("Summarize the conversation so far")
+      ? isForeign
+        ? foreignSummary
+        : summary
+      : last.includes("FOREIGN_REQUIREMENT")
+        ? "foreign reply"
+        : "compactor reply";
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const abort = new AbortController();
+  const options = {
+    cwd: root,
+    cliModule: path.resolve("src/cli.ts"),
+    resume: sessionId,
+    signal: AbortSignal.any([abort.signal, AbortSignal.timeout(40000)]),
+    env: {
+      NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+      WORKSPACE_ROOT: root,
+      LLM_API_KEY: "fixture-unused",
+      LLM_PROVIDER: "custom",
+      LLM_MODEL: "fixture",
+      LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+      CCR_USER_CONFIG_DIR: path.join(root, "user"),
+      CCR_AUTO_MEMORY_EXTRACT: "0",
+    },
+  };
+  async function run(prompt: string | AsyncIterable<string>, foreign = false) {
+    const selected = foreign
+      ? {
+          ...options,
+          env: {
+            ...options.env,
+            LLM_BASE_URL: options.env.LLM_BASE_URL.replace("/v1", "/foreign/v1"),
+          },
+        }
+      : options;
+    const results: SDKMessage[] = [];
+    for await (const message of query({ prompt, options: selected }))
+      if (message.type === "result") results.push(message);
+    return results;
+  }
+  async function* compactorPrompts() {
+    yield "START_COMPACTION";
+    yield "COMPACTOR_FOLLOW_UP";
+  }
+  let compactor: ReturnType<typeof run> | undefined;
+  try {
+    const seed: Message[] = Array.from({ length: 28 }, (_, index) => ({
+      role: "assistant",
+      content: `Source module ${index} inspected.`,
+    }));
+    seed.push(
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "shared-tool", type: "function", function: { name: "read", arguments: "{}" } },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "shared-tool",
+        content: "shared exports",
+      },
+    );
+    await persistence.save(sessionId, seed);
+    compactor = run(compactorPrompts());
+    const compactorExited = compactor.then(() => {
+      throw new Error("Compactor exited before the provider barrier");
+    });
+    await Promise.race([compactorStarted, compactorExited]);
+    expect(await run("FOREIGN_REQUIREMENT", true)).toMatchObject([
+      { is_error: false, result: "foreign reply", session_id: sessionId },
+    ]);
+    releaseCompactor();
+    expect(await compactor).toMatchObject([
+      { is_error: false, result: "compactor reply", session_id: sessionId },
+      { is_error: false, result: "compactor reply", session_id: sessionId },
+    ]);
+    expect(await run("VERIFY_MERGED_HISTORY")).toMatchObject([
+      { is_error: false, session_id: sessionId },
+    ]);
+    expect(restoredHistory).toContain(summary);
+    if (bothCompact) expect(restoredHistory).toContain(foreignSummary);
+    expect(restoredHistory).toContain("foreign reply");
+    expect(restoredHistory?.split("shared-tool")).toHaveLength(3);
+    expect(restoredHistory).toMatch(/START_COMPACTION.*compactor reply.*FOREIGN_REQUIREMENT/);
+  } finally {
+    releaseCompactor();
+    abort.abort();
+    await compactor?.catch(() => {});
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 50000);
+
+it("recovers completed tool results when another CLI compacts the in-progress batch", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-tool-compaction-"));
+  const persistence = new PersistenceManager(root);
+  const sessionId = persistence.generateId();
+  const outputs = [path.join(root, "first.txt"), path.join(root, "second.txt")];
+  const callIds = ["first-write", "second-write"];
+  const summary = "Earlier source inspection summarized.";
+  let allowSecond!: () => void;
+  const secondApproval = new Promise<void>((resolve) => {
+    allowSecond = resolve;
+  });
+  let markPending!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    markPending = resolve;
+  });
+  let markCompacting!: () => void;
+  const compacting = new Promise<void>((resolve) => {
+    markCompacting = resolve;
+  });
+  let releaseCompactor!: () => void;
+  const writerFinished = new Promise<void>((resolve) => {
+    releaseCompactor = resolve;
+  });
+  let recovered: Message[] | undefined;
+
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const messages: Message[] = JSON.parse(body).messages;
+    const last = JSON.stringify(messages.at(-1));
+    const history = JSON.stringify(messages);
+    if (last.includes("COMPACT_PENDING_BATCH") && !history.includes(summary)) {
+      markCompacting();
+      await writerFinished;
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+      return;
+    }
+    if (last.includes("VERIFY_COMPLETED_BATCH")) recovered = messages;
+    const start = last.includes("START_APPROVED_BATCH");
+    const delta = start
+      ? {
+          tool_calls: outputs.map((file_path, index) => ({
+            index,
+            id: callIds[index],
+            type: "function",
+            function: {
+              name: "write",
+              arguments: JSON.stringify({ file_path, content: `Output ${index + 1}` }),
+            },
+          })),
+        }
+      : {
+          content: last.includes("Summarize the conversation so far")
+            ? summary
+            : messages.at(-1)?.role === "tool"
+              ? "Both writes completed."
+              : "Continuing the session.",
+        };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: start ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const abort = new AbortController();
+  const options = {
+    cwd: root,
+    cliModule: path.resolve("src/cli.ts"),
+    resume: sessionId,
+    signal: AbortSignal.any([abort.signal, AbortSignal.timeout(45000)]),
+    env: {
+      NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+      WORKSPACE_ROOT: root,
+      LLM_API_KEY: "fixture-unused",
+      LLM_PROVIDER: "custom",
+      LLM_MODEL: "fixture",
+      LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+      CCR_USER_CONFIG_DIR: path.join(root, "user"),
+      CCR_AUTO_MEMORY_EXTRACT: "0",
+      PERMISSION_MODE: "default",
+    },
+  };
+  async function run(
+    prompt: string,
+    canUseTool?: NonNullable<Parameters<typeof query>[0]["options"]>["canUseTool"],
+  ) {
+    const results: SDKMessage[] = [];
+    for await (const frame of query({ prompt, options: { ...options, canUseTool } }))
+      if (frame.type === "result") results.push(frame);
+    return results;
+  }
+  let writer: ReturnType<typeof run> | undefined;
+  let compactor: ReturnType<typeof run> | undefined;
+  try {
+    await persistence.save(
+      sessionId,
+      Array.from({ length: 30 }, (_, index) => ({
+        role: "assistant",
+        content: `Source ${index} inspected.`,
+      })),
+    );
+    writer = run("START_APPROVED_BATCH", async (_tool, input) => {
+      if ((input.file_path ?? input.filePath) === outputs[1]) {
+        markPending();
+        await secondApproval;
+      }
+      return { behavior: "allow" };
+    });
+    await Promise.race([
+      pending,
+      writer.then(() => {
+        throw new Error("Missing write approval");
+      }),
+    ]);
+    expect(fs.existsSync(outputs[0])).toBe(true);
+    expect(fs.existsSync(outputs[1])).toBe(false);
+    compactor = run("COMPACT_PENDING_BATCH");
+    await Promise.race([
+      compacting,
+      compactor.then(() => {
+        throw new Error("Missing compaction barrier");
+      }),
+    ]);
+    allowSecond();
+    expect(await writer).toMatchObject([{ is_error: false, result: "Both writes completed." }]);
+    releaseCompactor();
+    expect(await compactor).toMatchObject([{ is_error: false }]);
+    expect(await run("VERIFY_COMPLETED_BATCH")).toMatchObject([{ is_error: false }]);
+    for (const [index, id] of callIds.entries()) {
+      const results = recovered?.filter(
+        (message) => message.role === "tool" && message.tool_call_id === id,
+      );
+      expect(results).toHaveLength(1);
+      expect(results?.[0].content).toContain(path.basename(outputs[index]));
+      expect(results?.[0].content).not.toContain("outcome is unknown");
+      expect(fs.readFileSync(outputs[index], "utf8")).toBe(`Output ${index + 1}`);
+    }
+    const recoveredText = JSON.stringify(recovered);
+    expect(recoveredText).toContain(summary);
+    expect(recoveredText).toMatch(
+      /START_APPROVED_BATCH.*second-write.*Both writes completed\..*COMPACT_PENDING_BATCH/,
+    );
+  } finally {
+    allowSecond();
+    releaseCompactor();
+    abort.abort();
+    await Promise.allSettled([writer, compactor]);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 55000);
+
+it("recovers a single oversized tool batch and reads its exact original result", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-tool-archive-"));
+  const source = path.join(root, "source.txt");
+  const required = "checkpoint from the middle of the original output";
+  fs.writeFileSync(
+    source,
+    Array.from({ length: 200 }, (_, index) =>
+      index === 99 ? required : `record ${index} ${"details ".repeat(18)}`,
+    ).join("\n"),
+  );
+  let fullOriginal = "";
+  const archives: string[] = [];
+  let overflow = 0;
+  const compactSummary = "Earlier investigation complete.";
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const { messages } = JSON.parse(body) as { messages: Message[] };
+    const latest = messages.filter((entry) => entry.role === "user").at(-1);
+    const prompt = JSON.stringify(latest?.content ?? "");
+    const compacting = prompt.includes("Compact the saved history");
+    const afterCompaction = prompt.includes("Read the archived checkpoint after compaction");
+    const summarizing = prompt.includes("Summarize the conversation so far");
+    const archiveId = afterCompaction
+      ? "catalog-archive-read"
+      : prompt.includes("Check the stored result")
+        ? "resumed-archive-read"
+        : "archive-read";
+    const result = messages.find(
+      (entry) => entry.role === "tool" && entry.tool_call_id === "original-read",
+    );
+    const recovered = messages.find(
+      (entry) => entry.role === "tool" && entry.tool_call_id === archiveId,
+    );
+    if (
+      !summarizing &&
+      ((result?.role === "tool" && result.content.length > 8000) ||
+        (compacting && !JSON.stringify(messages).includes(compactSummary)))
+    ) {
+      if (result?.role === "tool" && result.content.length > 8000) {
+        fullOriginal = result.content;
+        overflow++;
+      }
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+      return;
+    }
+    let read: { id: string; input: Record<string, unknown> } | undefined;
+    if (summarizing || compacting) {
+      // Deliberately omit any mention of the archive from the summary.
+    } else if (afterCompaction && !recovered) {
+      const recorded = messages.find(
+        (entry) => entry.role === "system" && entry.content.includes("[ARCHIVED TOOL RESULTS]"),
+      );
+      const catalog =
+        recorded?.role === "system"
+          ? (recorded.content.split("[ARCHIVED TOOL RESULTS]\n").at(-1)?.split("\n") ?? [])
+          : [];
+      const archive = catalog
+        .filter((line) => line.startsWith("{"))
+        .map((line) => JSON.parse(line))
+        .find((entry) => entry.toolCallId === "original-read")?.path;
+      if (archive) {
+        archives.push(archive);
+        read = { id: archiveId, input: { file_path: archive, offset: 100, limit: 1 } };
+      }
+    } else if (!result && !afterCompaction)
+      read = { id: "original-read", input: { file_path: source } };
+    else if (!recovered && result?.role === "tool") {
+      const archive = result.content.match(/written to (.+?); use the read tool/)?.[1];
+      if (archive) {
+        archives.push(archive);
+        fs.writeFileSync(source, "source changed after the read\n");
+        read = { id: archiveId, input: { file_path: archive, offset: 100, limit: 1 } };
+      }
+    }
+    const delta = read
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: read.id,
+              type: "function",
+              function: { name: "read", arguments: JSON.stringify(read.input) },
+            },
+          ],
+        }
+      : {
+          content: summarizing
+            ? compactSummary
+            : compacting
+              ? "history compacted"
+              : recovered?.role === "tool" && recovered.content.includes(required)
+                ? "original output recovered"
+                : "original output unavailable",
+        };
+    response.setHeader("Content-Type", "text/event-stream");
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: read ? "tool_calls" : "stop" }], usage: { prompt_tokens: 8, completion_tokens: 3 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  async function run(prompt: string, resume?: string, expected = "original output recovered") {
+    const results: SDKMessage[] = [];
+    for await (const message of query({
+      prompt,
+      options: {
+        cwd: root,
+        resume,
+        cliModule: path.resolve("src/cli.ts"),
+        signal: AbortSignal.timeout(30000),
+        env: {
+          NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+          WORKSPACE_ROOT: root,
+          LLM_PROVIDER: "custom",
+          LLM_MODEL: "fixture",
+          LLM_API_KEY: "unused",
+          LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+          CCR_USER_CONFIG_DIR: path.join(root, "user"),
+          CCR_AUTO_MEMORY_EXTRACT: "0",
+        },
+      },
+    }))
+      if (message.type === "result") results.push(message);
+    expect(results).toEqual([expect.objectContaining({ is_error: false, result: expected })]);
+    return results[0]!.session_id!;
+  }
+  try {
+    const sessionId = await run("Find the checkpoint in the source file");
+    expect(await run("Check the stored result", sessionId)).toBe(sessionId);
+    expect(overflow).toBe(2);
+    expect(archives).toEqual([expect.any(String), archives[0]]);
+    expect(fs.readFileSync(archives[0]!, "utf8")).toBe(fullOriginal);
+    expect(fs.readFileSync(source, "utf8")).toBe("source changed after the read\n");
+    const saved = await new PersistenceManager(root).load(sessionId);
+    expect(saved?.messages).toContainEqual(
+      expect.objectContaining({
+        role: "tool",
+        tool_call_id: "original-read",
+        content: fullOriginal,
+      }),
+    );
+    const persistence = new PersistenceManager(root);
+    if (!saved) throw new Error("Missing saved history");
+    await persistence.save(sessionId, [
+      ...saved.messages,
+      ...Array.from({ length: 27 }, () => ({
+        role: "assistant" as const,
+        content: "Inspected related modules",
+      })),
+    ]);
+    expect(await run("Compact the saved history", sessionId, "history compacted")).toBe(sessionId);
+    const compacted = await persistence.load(sessionId);
+    expect(compacted?.messages).not.toContainEqual(
+      expect.objectContaining({ role: "tool", tool_call_id: "original-read" }),
+    );
+    expect(await run("Read the archived checkpoint after compaction", sessionId)).toBe(sessionId);
+    expect(archives).toEqual([expect.any(String), archives[0], archives[0]]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 45000);
+
+it("resumes and compacts a saved image request through the real SDK, CLI and provider adapter", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-image-continuity-"));
+  const original = "Match the screenshot and preserve the public API.";
+  const correction = "Use the compact layout instead.";
+  const summary = "Initial investigation completed.";
+  const data =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jK84AAAAASUVORK5CYII=";
+  const expectedImage = `data:image/png;base64,${data}`;
+  const calls: string[] = [];
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const messages = JSON.stringify(JSON.parse(body).messages);
+    calls.push(messages);
+    const summarizing = messages.includes("Summarize the conversation so far");
+    const correcting = messages.includes(correction);
+    if (!summarizing && correcting && !messages.includes(summary)) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+      return;
+    }
+    const text = summarizing
+      ? summary
+      : messages.includes(expectedImage) && messages.includes(original)
+        ? "reference available"
+        : "reference missing";
+    response.setHeader("Content-Type", "text/event-stream");
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const options = {
+    cwd: root,
+    cliModule: path.resolve("src/cli.ts"),
+    signal: AbortSignal.timeout(35000),
+    env: {
+      NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+      WORKSPACE_ROOT: root,
+      LLM_API_KEY: "fixture-unused",
+      LLM_PROVIDER: "custom",
+      LLM_MODEL: "fixture",
+      LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+      CCR_USER_CONFIG_DIR: path.join(root, "user"),
+      CCR_AUTO_MEMORY_EXTRACT: "0",
+    },
+  };
+  async function result(prompt: string | ContentBlock[], resume?: string) {
+    let result: SDKMessage | undefined;
+    for await (const frame of query({ prompt, options: { ...options, resume } }))
+      if (frame.type === "result") result = frame;
+    expect(result).toMatchObject({ is_error: false, result: "reference available" });
+    if (!result?.session_id) throw new Error("Missing session ID");
+    return result.session_id;
+  }
+  try {
+    const attachment: ContentBlock = {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data },
+    };
+    const session = await result([{ type: "text", text: original }, attachment]);
+    const persistence = new PersistenceManager(root);
+    const saved = await persistence.load(session);
+    if (!saved) throw new Error("Missing first CLI snapshot");
+    saved.messages.push(
+      ...Array.from({ length: 28 }, (_, index) => ({
+        role: "assistant" as const,
+        content: `Read source module ${index} and noted its exports.`,
+      })),
+    );
+    await persistence.save(session, saved.messages);
+    expect(await result(correction, session)).toBe(session);
+    const compacted = await persistence.load(session);
+    expect(compacted?.messages.length).toBeLessThan(saved.messages.length);
+    expect(compacted?.messages.find((message) => message.role === "user")?.content).toContainEqual(
+      attachment,
+    );
+    expect(
+      calls.filter((request) => request.includes("Summarize the conversation so far")),
+    ).toHaveLength(1);
+    const retried = calls.at(-1) ?? "";
+    expect(retried).toContain(correction);
+    expect(retried).toContain(summary);
+    expect(retried.split(expectedImage)).toHaveLength(2);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 45000);
 
 it("continues after interruption and resumes the same session in a new SDK-owned CLI", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-continuity-"));
@@ -91,17 +725,28 @@ it("continues after interruption and resumes the same session in a new SDK-owned
   const secondReady = new Promise<void>((resolve) => {
     releaseSecond = resolve;
   });
+  let releaseMalformed!: () => void;
+  const malformedReady = new Promise<void>((resolve) => {
+    releaseMalformed = resolve;
+  });
   let approvalStarted!: () => void;
   const pendingApproval = new Promise<void>((resolve) => {
     approvalStarted = resolve;
   });
   let producerClosed = false;
   let firstCancelled = false;
-  async function* prompts() {
+  async function* prompts(): AsyncGenerator<string | ContentBlock[]> {
     try {
       yield "INTERRUPT_WRITE";
       await secondReady;
       yield "WRITE_NEXT";
+      await malformedReady;
+      yield [
+        {
+          type: "image",
+          source: { type: "url", url: "invalid-image-uri", media_type: "image/png" },
+        },
+      ];
     } finally {
       producerClosed = true;
     }
@@ -137,8 +782,13 @@ it("continues after interruption and resumes the same session in a new SDK-owned
   void interrupt.catch(() => {});
   try {
     const results: SDKMessage[] = [];
+    const terminalFailures: SDKMessage[] = [];
     for await (const message of stream) {
       if (message.type !== "result") continue;
+      if (message.error_scope === "session") {
+        terminalFailures.push(message);
+        continue;
+      }
       results.push(message);
       if (results.length === 1) {
         expect(message.is_error).toBe(true);
@@ -148,10 +798,19 @@ it("continues after interruption and resumes the same session in a new SDK-owned
         await stream.setPermissionMode("default");
         releaseSecond();
       }
+      if (results.length === 2) releaseMalformed();
     }
     expect(results).toHaveLength(2);
     expect(results[1].is_error).toBe(false);
     expect(results[1].session_id).toBe(results[0].session_id);
+    expect(terminalFailures).toMatchObject([
+      {
+        is_error: true,
+        session_id: results[1].session_id,
+        errors: [expect.stringContaining("Invalid stream-json image source")],
+      },
+    ]);
+    expect(terminalFailures[0]).not.toHaveProperty("input_id");
     expect(producerClosed).toBe(true);
     expect(callbacks).toBe(2);
     expect(fs.existsSync(original)).toBe(false);
@@ -170,6 +829,7 @@ it("continues after interruption and resumes the same session in a new SDK-owned
     expect(new Set(ids).size).toBe(3);
     expect(result?.result).toBe("restored file verified");
     expect(requests.some((request) => request.model === "fixture-next")).toBe(true);
+    expect(JSON.stringify(requests)).not.toContain("invalid-image-uri");
     const history = JSON.stringify(requests.at(-1)?.messages);
     expect(history).toContain("WRITE_NEXT");
     expect(history).toContain("approved write complete");
@@ -255,6 +915,7 @@ it("continues after interruption and resumes the same session in a new SDK-owned
   } finally {
     releaseQueued();
     releaseSecond();
+    releaseMalformed();
     await stream.return(undefined);
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

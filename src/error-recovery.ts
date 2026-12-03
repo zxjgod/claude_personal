@@ -5,6 +5,12 @@
 // Handles: 429 rate limits, context_length errors, timeouts, auth failures.
 // ============================================================
 
+import {
+  describeModelError,
+  isTransientConnectionError,
+  type ModelErrorDiagnostic,
+} from "./model-error-diagnostics.js";
+
 /**
  * Decision returned by handleModelError.
  * - "retry": wait then re-call the model with the same messages (429).
@@ -23,6 +29,7 @@ export interface RetryNotice {
   kind: "rate_limit" | "transient";
   /** Computed backoff (with jitter) that will be slept. */
   delayMs: number;
+  error: ModelErrorDiagnostic;
 }
 
 export interface RecoveryState {
@@ -157,6 +164,7 @@ export async function handleModelError(
   abortSignal?: AbortSignal,
 ): Promise<ModelErrorRecovery> {
   const err = error as Record<string, unknown> | null;
+  const diagnostic = describeModelError(error);
 
   // Rate limit → wait and retry (bounded).
   if (err?.status === 429) {
@@ -185,7 +193,7 @@ export async function handleModelError(
         ? Math.max(jittered, Math.round(Math.min(serverHint, SERVER_HINT_MAX_MS)))
         : jittered;
 
-    onRetry?.({ kind: "rate_limit", delayMs: finalDelay });
+    onRetry?.({ kind: "rate_limit", delayMs: finalDelay, error: diagnostic });
     await sleep(finalDelay, abortSignal);
     if (abortSignal?.aborted) return "abort";
     return "retry";
@@ -222,6 +230,7 @@ export async function handleModelError(
   const status = err?.status;
   const serverHiccup = typeof status === "number" && status >= 500; // includes 529
   if (
+    isTransientConnectionError(error) ||
     name === "TimeoutError" ||
     name === "ETIMEDOUT" ||
     err?.code === "ETIMEDOUT" ||
@@ -251,7 +260,7 @@ export async function handleModelError(
       retryAfter != null
         ? Math.round(Math.max(jittered, Math.min(retryAfter, SERVER_HINT_MAX_MS)))
         : Math.round(jittered);
-    onRetry?.({ kind: "transient", delayMs: finalDelay });
+    onRetry?.({ kind: "transient", delayMs: finalDelay, error: diagnostic });
     await sleep(finalDelay, abortSignal);
     if (abortSignal?.aborted) return "abort";
     return "retry_transient";

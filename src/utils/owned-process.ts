@@ -4,7 +4,7 @@ import { absoluteWindowsBinary } from "./windows-bin.js";
 
 const execute = promisify(execFile);
 
-function alive(pid: number): boolean {
+export function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -32,9 +32,9 @@ async function alreadyStopped(error: unknown, rootPid: number): Promise<boolean>
   if (!targets.length || targets.some((pid) => !Number.isSafeInteger(pid) || pid <= 0))
     return false;
   const deadline = Date.now() + 1000;
-  while (targets.some(alive) && Date.now() < deadline)
+  while (targets.some(processIsAlive) && Date.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 20));
-  return !targets.some(alive);
+  return !targets.some(processIsAlive);
 }
 
 /** Stop descendants while their parent is still reachable. Shell tools may

@@ -2,8 +2,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { inflateRawSync } from "node:zlib";
+import { satisfies, validRange } from "semver";
 import { userConfigRoot } from "./settings.js";
-import { withFileLock } from "./utils/file-lock.js";
+import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
 import { ccrPath } from "./workspace-config.js";
 
 export interface PluginManifest {
@@ -99,37 +100,63 @@ export function pluginHookSettings(dir: string): Record<string, unknown> {
     return {};
   }
 }
-export function listPlugins(workspaceRoot: string): PluginManifest[] {
+function workspacePlugins(workspaceRoot: string): Array<{ dir: string; manifest: PluginManifest }> {
   try {
     return fs
       .readdirSync(pluginRoot(workspaceRoot), { withFileTypes: true })
       .filter((e) => e.isDirectory() && validName(e.name))
-      .map((e) => readManifest(path.join(pluginRoot(workspaceRoot), e.name)))
-      .filter((x): x is PluginManifest => x !== null);
+      .flatMap((e) => {
+        const dir = path.join(pluginRoot(workspaceRoot), e.name);
+        const manifest = readManifest(dir);
+        return manifest ? [{ dir, manifest }] : [];
+      });
   } catch {
     return [];
   }
 }
-export function pluginDirs(workspaceRoot: string): string[] {
-  const project = listPlugins(workspaceRoot)
-    .filter((p) => !p.disabled)
-    .map((p) => path.join(pluginRoot(workspaceRoot), p.name));
+
+export function listPlugins(workspaceRoot: string): PluginManifest[] {
+  return workspacePlugins(workspaceRoot).map(({ manifest }) => manifest);
+}
+
+function enabledPlugins(
+  workspaceRoot: string,
+): Array<{ dir: string; manifest: PluginManifest | null }> {
+  // Resolve packages before any component discovery. A disabled winning
+  // manifest still shadows earlier versions of the same package.
+  const selected = new Map<string, { dir: string; manifest: PluginManifest | null }>();
+  const select = (dir: string, manifest: PluginManifest | null) => {
+    const key = manifest ? `name:${manifest.name.toLowerCase()}` : `dir:${dir}`;
+    selected.delete(key);
+    selected.set(key, { dir, manifest });
+  };
   const user = path.join(userConfigRoot(), "plugins");
-  const personal = fs.existsSync(user)
-    ? fs
-        .readdirSync(user, { withFileTypes: true })
-        .filter((item) => item.isDirectory())
-        .map((item) => path.join(user, item.name))
-        .filter((dir) => {
-          const manifest = readManifest(dir);
-          return manifest && !manifest.disabled;
-        })
-    : [];
-  const explicit: string[] = [];
-  for (let index = 0; index < process.argv.length; index++)
-    if (process.argv[index] === "--plugin-dir" && process.argv[index + 1])
-      explicit.push(path.resolve(process.argv[++index]!));
-  return [...new Set([...personal, ...project, ...explicit])];
+  try {
+    const userDirs = fs
+      .readdirSync(user, { withFileTypes: true })
+      .filter((item) => item.isDirectory())
+      .map((item) => path.join(user, item.name))
+      .sort();
+    for (const dir of userDirs) {
+      const manifest = readManifest(dir);
+      if (manifest) select(dir, manifest);
+    }
+  } catch {
+    // The user plugin directory is optional.
+  }
+  for (const { dir, manifest } of workspacePlugins(workspaceRoot)) select(dir, manifest);
+  for (let index = 0; index < process.argv.length; index++) {
+    const value = process.argv[index + 1];
+    if (process.argv[index] !== "--plugin-dir" || !value) continue;
+    const dir = path.resolve(value);
+    select(dir, readManifest(dir));
+    index++;
+  }
+  return [...selected.values()].filter(({ manifest }) => !manifest?.disabled);
+}
+
+export function pluginDirs(workspaceRoot: string): string[] {
+  return enabledPlugins(workspaceRoot).map(({ dir }) => dir);
 }
 export function pluginComponentRoots(
   dir: string,
@@ -316,16 +343,21 @@ const MAX_MARKETPLACE_BYTES = 2 * 1024 * 1024;
  * (cheap reject), then re-check while streaming because the header can lie or
  * be absent, and time the whole exchange out.
  */
-async function downloadBounded(url: string, maxBytes: number, label: string): Promise<Buffer> {
+async function downloadBounded(
+  url: string,
+  maxBytes: number,
+  label: string,
+): Promise<{ bytes: Buffer; url: string }> {
   const response = await fetch(url, { signal: AbortSignal.timeout(REMOTE_FETCH_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`${label} failed: HTTP ${response.status}`);
+  const responseUrl = response.url || url;
   const declared = Number(response.headers.get("content-length") ?? Number.NaN);
   if (Number.isFinite(declared) && declared > maxBytes)
     throw new Error(`${label} declares ${declared} bytes (cap ${maxBytes}): ${url}`);
   if (!response.body) {
     const bytes = Buffer.from(await response.arrayBuffer());
     if (bytes.length > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes: ${url}`);
-    return bytes;
+    return { bytes, url: responseUrl };
   }
   const reader = response.body.getReader();
   const chunks: Buffer[] = [];
@@ -340,7 +372,7 @@ async function downloadBounded(url: string, maxBytes: number, label: string): Pr
     }
     chunks.push(Buffer.from(value));
   }
-  return Buffer.concat(chunks);
+  return { bytes: Buffer.concat(chunks), url: responseUrl };
 }
 
 /**
@@ -357,7 +389,11 @@ export async function installRemotePlugin(
   source: string,
 ): Promise<PluginManifest> {
   if (!/^https?:\/\//i.test(source)) throw new Error("Remote plugin source must be an http(s) URL");
-  const bytes = await downloadBounded(source, MAX_PLUGIN_DOWNLOAD_BYTES, "Plugin download");
+  const { bytes, url: manifestUrl } = await downloadBounded(
+    source,
+    MAX_PLUGIN_DOWNLOAD_BYTES,
+    "Plugin download",
+  );
   // Stage under the OS temp dir: pluginRoot() may not exist yet in a fresh
   // workspace, and mkdtempSync there used to ENOENT before install's mkdir ran.
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-plugin-"));
@@ -377,23 +413,32 @@ export async function installRemotePlugin(
     } else {
       const manifest = validatePluginManifest(JSON.parse(bytes.toString("utf8")));
       fs.writeFileSync(path.join(temp, "plugin.json"), bytes);
-      for (const key of ["skills", "commands", "agents", "hooks", "mcp"] as const) {
-        const rel = manifest[key];
-        if (!rel) continue;
+      const components = new Set(
+        [
+          manifest.skills,
+          manifest.commands,
+          manifest.agents,
+          manifest.hooks,
+          manifest.mcp,
+          manifest.mcpServers,
+          manifest.lspServers,
+        ].filter((value): value is string => typeof value === "string" && value.length > 0),
+      );
+      for (const rel of components) {
         try {
           // A DIRECTORY-typed component (e.g. "skills/") can't be fetched as
           // one file — 404 lands here and the install stays manifest-only for
           // that component. Ship a zip to cover directory components.
-          const target = path.join(temp, ...rel.replace(/\\/g, "/").split("/"));
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          fs.writeFileSync(
-            target,
-            await downloadBounded(
-              new URL(rel, source).toString(),
-              MAX_PLUGIN_COMPONENT_BYTES,
-              "Plugin component download",
-            ),
+          const segments = rel.replace(/\\/g, "/").split("/");
+          const target = path.join(temp, ...segments);
+          const componentUrl = new URL(segments.map(encodeURIComponent).join("/"), manifestUrl);
+          const { bytes: component } = await downloadBounded(
+            componentUrl.href,
+            MAX_PLUGIN_COMPONENT_BYTES,
+            "Plugin component download",
           );
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, component);
         } catch {
           /* best effort — see comment above */
         }
@@ -404,9 +449,12 @@ export async function installRemotePlugin(
     fs.rmSync(temp, { recursive: true, force: true });
   }
 }
-export function removePlugin(workspaceRoot: string, name: string): void {
+export function removePlugin(workspaceRoot: string, name: string): PluginManifest | null {
   if (!validName(name)) throw new Error("Invalid plugin name");
-  fs.rmSync(path.join(pluginRoot(workspaceRoot), name), { recursive: true, force: true });
+  const dir = path.join(pluginRoot(workspaceRoot), name);
+  const manifest = readManifest(dir);
+  fs.rmSync(dir, { recursive: true, force: true });
+  return manifest;
 }
 export function setPluginDisabled(
   workspaceRoot: string,
@@ -430,40 +478,66 @@ export function setPluginDisabled(
   return m;
 }
 export function checkPluginDependencies(workspaceRoot: string): string[] {
-  const installed = new Map(listPlugins(workspaceRoot).map((p) => [p.name, p.version]));
+  const plugins = enabledPlugins(workspaceRoot)
+    .map(({ manifest }) => manifest)
+    .filter((manifest): manifest is PluginManifest => manifest !== null);
+  const versions = new Map(plugins.map((plugin) => [plugin.name.toLowerCase(), plugin.version]));
   const errors: string[] = [];
-  for (const plugin of listPlugins(workspaceRoot)) {
-    for (const [name, required] of Object.entries(plugin.dependencies ?? {})) {
-      const actual = installed.get(name);
+  for (const plugin of plugins) {
+    const dependencies: unknown = plugin.dependencies;
+    if (dependencies === undefined) continue;
+    if (!dependencies || typeof dependencies !== "object" || Array.isArray(dependencies)) {
+      errors.push(`${plugin.name} dependencies must map plugin names to version ranges`);
+      continue;
+    }
+    for (const [name, required] of Object.entries(dependencies)) {
+      if (!validName(name) || typeof required !== "string") {
+        errors.push(`${plugin.name} has an invalid dependency declaration for ${name}`);
+        continue;
+      }
+      const range = required.trim() ? validRange(required) : null;
+      if (!range) {
+        errors.push(`${plugin.name} declares an invalid version range for ${name}: ${required}`);
+        continue;
+      }
+      const actual = versions.get(name.toLowerCase());
       if (!actual) errors.push(`${plugin.name} requires ${name}@${required}`);
-      else if (/^\d+\.\d+\.x$/.test(required) && !actual.startsWith(required.slice(0, -1)))
+      else if (!satisfies(actual, range))
         errors.push(`${plugin.name} requires ${name}@${required}, found ${actual}`);
     }
   }
   return errors;
 }
+
+function marketplaceEntries(entries: unknown, indexUrl?: string): MarketplaceIndex["plugins"] {
+  if (!Array.isArray(entries)) return [];
+  const plugins: MarketplaceIndex["plugins"] = [];
+  for (const entry of entries) {
+    const source = (entry as { source?: unknown })?.source;
+    if (typeof source !== "string" || !source.trim()) continue;
+    try {
+      const resolved = new URL(source, indexUrl);
+      if (resolved.protocol !== "http:" && resolved.protocol !== "https:") continue;
+      plugins.push({ ...validatePluginManifest(entry), source: resolved.href });
+    } catch {
+      /* invalid entry — skip */
+    }
+  }
+  return plugins;
+}
+
 export function readMarketplace(workspaceRoot: string): MarketplaceIndex {
   try {
     const v = JSON.parse(fs.readFileSync(marketplacePath(workspaceRoot), "utf8"));
-    return {
-      plugins: Array.isArray(v.plugins)
-        ? v.plugins.filter((p: unknown) => {
-            try {
-              validatePluginManifest(p);
-              return true;
-            } catch {
-              return false;
-            }
-          })
-        : [],
-    };
+    return { plugins: marketplaceEntries(v.plugins) };
   } catch {
     return { plugins: [] };
   }
 }
 export function writeMarketplace(workspaceRoot: string, index: MarketplaceIndex): void {
-  fs.mkdirSync(path.dirname(marketplacePath(workspaceRoot)), { recursive: true });
-  fs.writeFileSync(marketplacePath(workspaceRoot), JSON.stringify(index, null, 2));
+  const file = marketplacePath(workspaceRoot);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  atomicWriteFile(file, JSON.stringify(index, null, 2));
 }
 
 /**
@@ -476,18 +550,15 @@ export async function addMarketplaceFromUrl(
   url: string,
 ): Promise<MarketplaceIndex> {
   if (!/^https?:\/\//i.test(url)) throw new Error("Marketplace URL must be an http(s) URL");
-  const raw = await downloadBounded(url, MAX_MARKETPLACE_BYTES, "Marketplace fetch");
-  const value = JSON.parse(raw.toString("utf8")) as { plugins?: unknown[] };
-  const plugins: MarketplaceIndex["plugins"] = [];
-  for (const entry of Array.isArray(value.plugins) ? value.plugins : []) {
-    const source = (entry as { source?: unknown })?.source;
-    if (typeof source !== "string") continue;
-    try {
-      plugins.push({ ...validatePluginManifest(entry), source });
-    } catch {
-      /* invalid entry — skip */
-    }
-  }
+  const { bytes, url: indexUrl } = await downloadBounded(
+    url,
+    MAX_MARKETPLACE_BYTES,
+    "Marketplace fetch",
+  );
+  const value = JSON.parse(bytes.toString("utf8")) as { plugins?: unknown[] } | null;
+  if (!Array.isArray(value?.plugins))
+    throw new Error("Marketplace index must contain a plugins array");
+  const plugins = marketplaceEntries(value.plugins, indexUrl);
   writeMarketplace(workspaceRoot, { plugins });
   return { plugins };
 }

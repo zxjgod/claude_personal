@@ -24,16 +24,22 @@ import {
 } from "../../loop-runtime.js";
 import { type TaskNotificationInput, takeUnseenForDisplay } from "../notifications.js";
 import {
+  acknowledgeDurableCronInputs,
   collectDueCronJobs,
+  collectDurableCronInputs,
   completeDeliveredCronJob,
   ensureDurableJobsLoaded,
   releaseSessionCronJobs,
+  replayLegacyCronInputs,
 } from "./cron-shared.js";
 import {
   enqueueScheduledInput,
+  hasScheduledInputStorage,
   type PendingScheduledInput,
   releaseSessionInputs,
+  type ScheduledInput,
   type ScheduleScope,
+  savePendingScheduledInputs,
   takeScheduledInput,
 } from "./schedule-scope.js";
 import { cancelWakeup, listWakeupJobs } from "./schedule-wakeup.js";
@@ -63,7 +69,7 @@ export interface SchedulerHost {
   /** True while an agent turn is in progress (delivery is deferred). */
   isBusy(): boolean;
   /** Deliver a scheduled prompt as synthetic user input (REPL is idle). */
-  deliver(prompt: string): void;
+  deliver(prompt: string, scheduled?: ScheduledInput): void;
   /** Surface a background completion to the user (idle UI line). */
   displayNotifications(items: TaskNotificationInput[]): void;
   /** Surface a "parked until idle" notice. Optional (no-op default). */
@@ -76,12 +82,19 @@ export interface SchedulerHost {
  * the prompts to deliver now. Mutates the cron/wakeup registries (marks
  * fired, removes one-shots) exactly like the live loop does.
  */
-export function schedulerTick(now: Date, scope?: ScheduleScope): ScheduledPrompt[] {
-  const prompts: ScheduledPrompt[] = [];
+export function schedulerTick(
+  now: Date,
+  scope?: ScheduleScope,
+  useDurableQueue = false,
+): ScheduledPrompt[] {
+  const workspaceRoot = scope?.workspaceRoot;
+  const sessionId = scope?.sessionId;
+  const durableDispatch = useDurableQueue && !!workspaceRoot && !!sessionId;
+  const prompts = durableDispatch ? collectDurableCronInputs(now, workspaceRoot, sessionId) : [];
   // Due-slot identity for recurring cron firings: two firings of the SAME job
   // in different minutes are two deliveries (see PendingScheduledInput.dueKey).
   const minuteMarker = Math.floor(now.getTime() / 60_000);
-  for (const { job, prompt } of collectDueCronJobs(now, scope)) {
+  for (const { job, prompt } of collectDueCronJobs(now, scope, durableDispatch)) {
     prompts.push({
       source: job.cron.startsWith("+") ? "wakeup" : "cron",
       registry: "cron",
@@ -90,7 +103,7 @@ export function schedulerTick(now: Date, scope?: ScheduleScope): ScheduledPrompt
       jobId: job.id,
       prompt,
       label: `定时任务 ${job.id} 触发`,
-      ...(job.cron.startsWith("+") ? {} : { dueKey: String(minuteMarker) }),
+      ...(!job.cron.startsWith("+") && job.recurring ? { dueKey: String(minuteMarker) } : {}),
     });
   }
   // Wakeups: due when the hrtime delay elapsed; fire once and remove — the
@@ -121,6 +134,8 @@ export function schedulerTick(now: Date, scope?: ScheduleScope): ScheduledPrompt
 export function startScheduler(host: SchedulerHost): () => void {
   let stopped = false;
   let lastError = "";
+  let lastDeliveryError = "";
+  let pendingQueueSession: string | undefined;
   /** Schedules that fell due mid-turn, delivered at the busy→idle flip. */
   const timer = setInterval(() => {
     if (stopped) return;
@@ -145,8 +160,27 @@ export function startScheduler(host: SchedulerHost): () => void {
       if (lastError !== message) host.displayError?.(`Loop scheduler: ${message}`);
       lastError = message;
     }
-    const prompts = schedulerTick(new Date(), { workspaceRoot: root, sessionId });
-    for (const prompt of prompts) enqueueScheduledInput(prompt);
+    let prompts: ScheduledPrompt[];
+    try {
+      const durableQueue = hasScheduledInputStorage(sessionId);
+      const scope = { workspaceRoot: root, sessionId };
+      if (!durableQueue) replayLegacyCronInputs(scope);
+      prompts = schedulerTick(new Date(), scope, durableQueue);
+      for (const prompt of prompts) enqueueScheduledInput(prompt);
+      if (pendingQueueSession !== sessionId) pendingQueueSession = undefined;
+      if (prompts.some((prompt) => prompt.sessionId === sessionId)) pendingQueueSession = sessionId;
+      if (pendingQueueSession) {
+        savePendingScheduledInputs(pendingQueueSession);
+        if (durableQueue) acknowledgeDurableCronInputs(root, prompts);
+        pendingQueueSession = undefined;
+        lastDeliveryError = "";
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (lastDeliveryError !== message) host.displayError?.(`Scheduled queue save: ${message}`);
+      lastDeliveryError = message;
+      return;
+    }
 
     if (host.isBusy()) {
       for (const p of prompts) {
@@ -157,16 +191,27 @@ export function startScheduler(host: SchedulerHost): () => void {
     // Idle: deliver parked schedules first (FIFO), even on a tick where no new
     // schedule became due. This is what closes the busy→idle delivery edge.
     while (!host.isBusy()) {
-      const next = takeScheduledInput({
-        workspaceRoot:
-          typeof host.workspaceRoot === "function" ? host.workspaceRoot() : host.workspaceRoot,
-        sessionId: typeof host.sessionId === "function" ? host.sessionId() : host.sessionId,
-      });
+      let next: ScheduledInput | undefined;
+      try {
+        next = takeScheduledInput({
+          workspaceRoot:
+            typeof host.workspaceRoot === "function" ? host.workspaceRoot() : host.workspaceRoot,
+          sessionId: typeof host.sessionId === "function" ? host.sessionId() : host.sessionId,
+        });
+        lastDeliveryError = "";
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (lastDeliveryError !== message) host.displayError?.(`Scheduled input: ${message}`);
+        lastDeliveryError = message;
+        return;
+      }
       if (!next) break;
-      host.deliver(next.prompt);
-      // Review fix ("durable 一次性交付前即被删除"): the durable one-shot's
-      // record survives until HERE — the prompt is now in a host's hands.
-      if (next.registry === "cron") completeDeliveredCronJob(next.jobId, next.workspaceRoot);
+      if (next.claim) host.deliver(next.prompt, next);
+      else host.deliver(next.prompt);
+      if (next.registry === "cron" && !next.claim)
+        completeDeliveredCronJob(next.jobId, next.workspaceRoot);
+      // The host receives the claimed input before its async turn marks itself busy.
+      if (next.claim) return;
     }
 
     // 拍板 #16: a finished background SUB-AGENT wakes the idle parent session.

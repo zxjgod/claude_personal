@@ -63,6 +63,14 @@ export class WorkflowDslError extends Error {
   }
 }
 
+/** A fatal worker budget outcome, not a recoverable per-item pipeline result. */
+export class WorkflowWorkerBudgetError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "WorkflowWorkerBudgetError";
+  }
+}
+
 /**
  * Result of evaluating one step: worker text, an array of results (from
  * `parallel` / `pipeline`), or nothing (from `log` / `phase`). Recursive
@@ -418,6 +426,7 @@ async function runStep(
               `${where}.pipeline[${i}].stages[${si}]`,
             );
           } catch (error) {
+            if (error instanceof WorkflowWorkerBudgetError) throw error;
             if (host.signal?.aborted) {
               throw new WorkflowDslError(`${where}.pipeline[${i}]: workflow aborted`);
             }

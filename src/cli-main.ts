@@ -47,7 +47,7 @@ import {
 } from "./cli-config.js";
 import { checkOrCreateEnv, maybeHandleInfoFlags } from "./cli-env.js";
 import { formatCliError } from "./cli-errors.js";
-import { createCliInputReader } from "./cli-input.js";
+import { createCliInputReader, type ReplInput } from "./cli-input.js";
 import { createResumeSession, initSession } from "./cli-session.js";
 import {
   parseBetaTokens,
@@ -88,7 +88,7 @@ import {
   registerHooksFromConfig,
   warnUnknownSettings,
 } from "./hooks-config.js";
-import { confirmProjectLspConfig } from "./language-servers.js";
+import { confirmProjectLspConfig, disposePluginLanguageServers } from "./language-servers.js";
 import { createModelCaller } from "./llm-adapter.js";
 import { disposeAllLspClients } from "./lsp.js";
 import { initMemoryApproval } from "./memory-approval.js";
@@ -480,7 +480,7 @@ async function main() {
 
   // --- Tool Setup ---
 
-  const { toolRegistry, mcpManager, tools } = await setupTools({
+  const { toolRegistry, mcpManager, tools, reloadPluginMcp } = await setupTools({
     workspaceRoot,
     verbose,
   });
@@ -559,17 +559,21 @@ async function main() {
   // run, so /cd into a workspace with untrusted allow rules strips them
   // (getPermissionPolicy) instead of prompting.
   let tuiActive = false;
+  const refreshExtensionCatalog = async (announce: boolean) => {
+    reloadWorkspaceExtensions(workspaceRoot, { preserveAgents: sessionInlineAgents, announce });
+    const { getAvailableCommands } = await import("./commands.js");
+    commandCatalog.splice(0, commandCatalog.length, ...getAvailableCommands());
+  };
   const setWorkspaceRoot = async (next: string): Promise<boolean> => {
     try {
       if (!fs.statSync(next).isDirectory()) return false;
     } catch {
       return false;
     }
+    const previousRoot = workspaceRoot;
     workspaceRoot = next;
     claudeMdContent = loadClaudeMd(next);
-    reloadWorkspaceExtensions(next, { preserveAgents: sessionInlineAgents });
-    const { getAvailableCommands } = await import("./commands.js");
-    commandCatalog.splice(0, commandCatalog.length, ...getAvailableCommands());
+    await refreshExtensionCatalog(true);
     // Review fix ("/cd 后沿用旧工作区权限策略"): every security-relevant
     // derivation must be recomputed for the NEW workspace — otherwise the new
     // workspace's deny/ask rules never apply and the OLD workspace's trusted
@@ -579,6 +583,13 @@ async function main() {
     permissionPolicy = getPermissionPolicy(next);
     initMemoryApproval(next);
     await confirmProjectAllowRules(next, { interactive: !tuiActive });
+    if (previousRoot !== next) {
+      await Promise.all([
+        disposePluginLanguageServers(previousRoot),
+        reloadPluginMcp(next),
+        reloadPluginHooks(false),
+      ]);
+    }
     // Re-gather git context in the background (best-effort; may lag a turn).
     gatherGitContext(next)
       .then((ctx) => {
@@ -843,36 +854,41 @@ async function main() {
   } catch {
     // Hooks are optional; a malformed settings.json never blocks startup.
   }
-  for (const pluginDir of customizations ? pluginDirs(workspaceRoot) : []) {
-    try {
-      // Plugin hooks get the SAME trust gate as project hooks. The confirm
-      // callback used to be null, so a plugin shipping hooks could never be
-      // trusted — silently dead config (same failure class as the inert
-      // remote-plugin manifest fixed in a9e50bc).
-      const name = path.basename(pluginDir);
-      const result = await loadHooksFromSettingsTrusted(
-        pluginDir,
-        hooks,
-        interactive ? confirmHooks(`Plugin ${name}`) : null,
-        hookCtx,
-      );
-      const standard = await loadHooksConfigTrusted(
-        pluginDir,
-        parseHooksConfig(pluginHookSettings(pluginDir)),
-        hooks,
-        interactive ? confirmHooks(`Plugin ${name}`) : null,
-        hookCtx,
-      );
-      if (result.skippedUntrusted || standard.skippedUntrusted) {
-        console.error(
-          `Warning: hooks from plugin ${name} were NOT loaded (untrusted). ` +
-            "Run interactively to review and trust them.",
+  const reloadPluginHooks = async (canPrompt: boolean) => {
+    const pluginHooks = new HookRegistry();
+    for (const pluginDir of customizations ? pluginDirs(workspaceRoot) : []) {
+      try {
+        // Plugin hooks get the SAME trust gate as project hooks. The confirm
+        // callback used to be null, so a plugin shipping hooks could never be
+        // trusted — silently dead config (same failure class as the inert
+        // remote-plugin manifest fixed in a9e50bc).
+        const name = path.basename(pluginDir);
+        const result = await loadHooksFromSettingsTrusted(
+          pluginDir,
+          pluginHooks,
+          canPrompt ? confirmHooks(`Plugin ${name}`) : null,
+          hookCtx,
         );
+        const standard = await loadHooksConfigTrusted(
+          pluginDir,
+          parseHooksConfig(pluginHookSettings(pluginDir)),
+          pluginHooks,
+          canPrompt ? confirmHooks(`Plugin ${name}`) : null,
+          hookCtx,
+        );
+        if (result.skippedUntrusted || standard.skippedUntrusted) {
+          console.error(
+            `Warning: hooks from plugin ${name} were NOT loaded (untrusted). ` +
+              "Run interactively to review and trust them.",
+          );
+        }
+      } catch {
+        /* isolated plugin */
       }
-    } catch {
-      /* isolated plugin */
     }
-  }
+    hooks.replacePluginHooks(pluginHooks);
+  };
+  await reloadPluginHooks(interactive);
   const startupHook = await hooks.runEvent("SessionStart", {
     session_id: session.id,
     workspace_root: workspaceRoot,
@@ -905,6 +921,7 @@ async function main() {
         },
         hooks,
         systemPrompt: buildTurnSystemPrompt(),
+        assertCurrentHistory: () => persistence.assertCurrentHistory(session.id),
         save: (saved, taskState) => persistence.save(session.id, saved, { taskState }),
       });
     } finally {
@@ -934,11 +951,11 @@ async function main() {
   const isInteractive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
   let rl: readline.Interface | null = null;
-  let askQuestion: (prompt: string) => Promise<string | null>;
-  let readInput: () => Promise<string | null>;
+  let askQuestion: (prompt: string, signal?: AbortSignal) => Promise<string | null>;
+  let readInput: () => Promise<ReplInput | null>;
   let closeInput: () => void;
   /** Scheduler delivery: inject a synthetic user line (idle REPL only). */
-  let injectInput: (line: string) => void;
+  let injectInput: (line: ReplInput) => void;
 
   const { getAvailableCommands } = await import("./commands.js");
   commandCatalog.splice(0, commandCatalog.length, ...getAvailableCommands());
@@ -1047,6 +1064,15 @@ async function main() {
     },
   });
 
+  const reloadPlugins = async (name?: string) => {
+    await refreshExtensionCatalog(false);
+    await Promise.all([
+      reloadPluginMcp(workspaceRoot, name),
+      reloadPluginHooks(false),
+      disposePluginLanguageServers(workspaceRoot, name),
+    ]);
+  };
+
   const makeCommandContext = () => ({
     messages,
     modelConfig,
@@ -1054,6 +1080,7 @@ async function main() {
     fastModelFactory: getFastModel,
     workspaceRoot,
     setWorkspaceRoot,
+    reloadPlugins,
     rotateSessionId: () => {
       // /sessions delete --force of the CURRENT session: the deleted id must
       // stop being the save target, or the next auto-save resurrects the file
@@ -1216,6 +1243,7 @@ async function main() {
       prefetch: prefetchMemories,
       summarizeToolBatch,
       fastModelFactory: getFastModel,
+      assertCurrentHistory: () => persistence.assertCurrentHistory(session.id),
       // Returns the save PROMISE (review fix "TUI /exit 未等待保存"): the TUI's
       // exit path awaits it before process.exit instead of racing a 50ms timer.
       onSave: (taskState, lastTerminalReason) =>
@@ -1228,6 +1256,12 @@ async function main() {
           .catch((err) => {
             console.error("Warning: TUI save failed:", formatCliError(err));
           }),
+      onScheduledTurnSave: (scheduledInputKey) =>
+        persistence.save(session.id, messages, {
+          taskState: "waiting_for_model",
+          waitForLock: true,
+          scheduledInputKey,
+        }),
     });
     // Review fix ("正常 TUI 退出不触发 SessionEnd"): every other surface
     // (headless, line REPL) fires the SessionEnd hook — the TUI path skipped

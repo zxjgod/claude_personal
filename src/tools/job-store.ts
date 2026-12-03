@@ -57,6 +57,21 @@ export interface Job {
 
 const jobs = new Map<string, Map<string, Job>>();
 const counters = new Map<string, number>();
+const idAllocators = new Map<string, (minimum: number) => number>();
+const ownedJobs = new WeakSet<Job>();
+
+export function bindJobIdAllocator(
+  sessionId: string,
+  allocate?: (minimum: number) => number,
+): void {
+  if (allocate) idAllocators.set(sessionId, allocate);
+  else idAllocators.delete(sessionId);
+}
+
+export function ownsBackgroundJob(job: Job): boolean {
+  return ownedJobs.has(job);
+}
+
 export function restoreJobs(sessionId: string, values: unknown[]): void {
   for (const value of values) {
     if (!value || typeof value !== "object") continue;
@@ -67,17 +82,16 @@ export function restoreJobs(sessionId: string, values: unknown[]): void {
       !["bash", "agent"].includes(String(entry.kind))
     )
       continue;
-    // Review fix ("同进程 /resume 覆盖仍存活的后台 job"): the snapshot was
-    // taken when the session was switched away, but in THIS process the job
-    // may still be live (holding its process tree and kill handle). The
-    // restored "interrupted" copy must not clobber it — keep the live entry.
+    // This process may have kept running the job while the session was away.
+    // Preserve its live handle and any terminal result it learned since save.
     const existing = bucket(sessionId).get(entry.id);
-    if (existing && existing.status === "running") continue;
+    if (existing && ownsBackgroundJob(existing)) continue;
     const job: Job = {
       id: entry.id,
       sessionId,
       command: entry.command,
       kind: entry.kind!,
+      loopId: entry.loopId,
       scope:
         Array.isArray(entry.scope) && entry.scope.every((part) => typeof part === "string")
           ? entry.scope
@@ -94,7 +108,7 @@ export function restoreJobs(sessionId: string, values: unknown[]): void {
         entry.status === "running"
           ? [
               String(entry.stderr ?? ""),
-              "The previous CLI no longer owns this job. It was marked interrupted and was not restarted. The saved record does not confirm the command's exit.",
+              "This CLI does not own this job. Its saved running state was marked interrupted and was not restarted. The saved record does not confirm the command's exit.",
             ]
               .filter(Boolean)
               .join("\n")
@@ -103,21 +117,32 @@ export function restoreJobs(sessionId: string, values: unknown[]): void {
       exitCode: entry.status === "running" ? null : (entry.exitCode ?? null),
       startedAt: entry.startedAt ?? Date.now(),
       endedAt: entry.endedAt ?? Date.now(),
+      killReason: entry.killReason,
       truncated: entry.truncated === true,
       settled: Promise.resolve(),
       resolveSettled: () => {},
     };
     bucket(sessionId).set(job.id, job);
-    counters.set(
-      sessionId,
-      Math.max(counters.get(sessionId) ?? 0, Number(job.id.replace("job-", "")) || 0),
-    );
+    const sequence = Number(job.id.replace(/^job-/, ""));
+    if (Number.isSafeInteger(sequence))
+      counters.set(sessionId, Math.max(counters.get(sessionId) ?? 0, sequence));
   }
 }
 
 // Bound per-session retention: a long-lived process (or many sub-agent
 // sessions) must not accumulate completed job stdout/stderr forever.
 const MAX_JOBS_PER_SESSION = 50;
+
+/** Retain running records and evict the oldest settled records first. */
+export function trimSettledJobs<T extends Pick<Job, "status">>(
+  entries: Map<string, T>,
+  limit = MAX_JOBS_PER_SESSION,
+): void {
+  for (const [id, job] of entries) {
+    if (entries.size <= limit) break;
+    if (job.status !== "running") entries.delete(id);
+  }
+}
 
 function bucket(sessionId: string): Map<string, Job> {
   let m = jobs.get(sessionId);
@@ -130,7 +155,8 @@ function bucket(sessionId: string): Map<string, Job> {
 
 /** Monotonic, human-readable job id scoped to a session (`job-1`, `job-2`, …). */
 export function nextJobId(sessionId: string): string {
-  const n = (counters.get(sessionId) ?? 0) + 1;
+  const minimum = counters.get(sessionId) ?? 0;
+  const n = idAllocators.get(sessionId)?.(minimum) ?? minimum + 1;
   counters.set(sessionId, n);
   return `job-${n}`;
 }
@@ -163,17 +189,11 @@ export function createJob(sessionId: string, entry: NewJob): Job {
     settled,
     resolveSettled,
   };
+  ownedJobs.add(job);
   const b = bucket(sessionId);
   // Drop the oldest SETTLED jobs when at the cap so memory stays bounded.
   // Running jobs are never dropped — they still hold live process trees.
-  if (b.size >= MAX_JOBS_PER_SESSION) {
-    for (const [id, existing] of b) {
-      if (existing.status !== "running") {
-        b.delete(id);
-        if (b.size < MAX_JOBS_PER_SESSION) break;
-      }
-    }
-  }
+  trimSettledJobs(b, MAX_JOBS_PER_SESSION - 1);
   b.set(job.id, job);
   return job;
 }

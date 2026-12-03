@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { expect, it } from "vitest";
 import { PersistenceManager } from "../persistence.js";
+import type { Message } from "../types.js";
 
 const roles = ["parent", "child", "grandchild"];
 const execute = promisify(execFile);
@@ -33,12 +34,18 @@ it.each([
   "repl",
   "headless-agent",
   "headless-crash",
+  "headless-no-persistence",
   "repl-resume",
-])("%s CLI exit stops owned jobs and retains their saved state", async (surface) => {
+  "headless-foreground-bash-crash",
+  ...(process.platform === "win32" ? ["headless-foreground-powershell-crash"] : []),
+])("%s CLI exit stops owned jobs and honors session persistence", async (surface) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-job-cli-exit-"));
   const headless = surface.startsWith("headless");
   const delegated = surface === "headless-agent";
-  const crash = surface === "headless-crash";
+  const foreground = surface.includes("foreground");
+  const shell = surface.includes("powershell") ? "powershell" : "bash";
+  const crash = surface.endsWith("crash");
+  const noPersistence = surface === "headless-no-persistence";
   if (surface === "repl-resume")
     await new PersistenceManager(root).save(
       "resume-target",
@@ -50,14 +57,17 @@ it.each([
       const file = path.join(root, `${role}.pid`);
       return fs.existsSync(file) ? [Number(fs.readFileSync(file, "utf8"))] : [];
     });
-  const command = [
+  const commandParts = [
     process.execPath,
     path.resolve("src/__tests__/fixtures/job-tree.mjs"),
     root,
     "parent",
-  ]
-    .map(quote)
-    .join(" ");
+  ];
+  const command =
+    shell === "powershell"
+      ? `& ${commandParts.map((value) => `'${value.replaceAll("'", "''")}'`).join(" ")}`
+      : commandParts.map(quote).join(" ");
+  let recoveredForeground: Message[] | undefined;
   const server = http.createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
@@ -68,6 +78,12 @@ it.each([
     const restoring = JSON.stringify(payload.messages[lastUser]?.content ?? "").includes(
       "inspect interrupted job",
     );
+    if (
+      JSON.stringify(payload.messages[lastUser]?.content ?? "").includes(
+        "inspect interrupted foreground",
+      )
+    )
+      recoveredForeground = payload.messages;
     if (restoring) {
       const jobResult = payload.messages
         .slice(lastUser + 1)
@@ -107,7 +123,7 @@ it.each([
         await delay(20);
     }
     const delta = hasResult
-      ? { content: "background ready" }
+      ? { content: foreground ? "foreground state retained" : "background ready" }
       : {
           tool_calls: [
             {
@@ -115,14 +131,16 @@ it.each([
               id: "start-build",
               type: "function",
               function: {
-                name: delegated && !worker ? "Agent" : "bash",
+                name: delegated && !worker ? "Agent" : shell,
                 arguments: JSON.stringify(
                   delegated && !worker
                     ? { prompt: "WORKER_BACKGROUND", subagent_type: "general" }
                     : {
                         command,
-                        description: "owned background build",
-                        run_in_background: true,
+                        description: foreground
+                          ? "owned foreground build"
+                          : "owned background build",
+                        ...(!foreground && { run_in_background: true }),
                       },
                 ),
               },
@@ -137,7 +155,15 @@ it.each([
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const argv = [
     path.resolve("src/cli.ts"),
-    ...(headless ? ["-p", "launch background", "--output-format", "stream-json"] : ["--no-tui"]),
+    ...(headless
+      ? [
+          "-p",
+          foreground ? "launch foreground" : "launch background",
+          "--output-format",
+          "stream-json",
+        ]
+      : ["--no-tui"]),
+    ...(noPersistence ? ["--no-session-persistence"] : []),
   ];
   const env = {
     ...process.env,
@@ -196,6 +222,15 @@ it.each([
   else child.stdin.write("launch background\n");
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    if (foreground) {
+      await expect.poll(() => pids().filter(alive), { timeout: 10000 }).toHaveLength(3);
+      await expect
+        .poll(() => roles.every((role) => fs.existsSync(path.join(root, `${role}.beat`))))
+        .toBe(true);
+      expect(ended).toBe(false);
+      child.kill("SIGKILL");
+      ended = true;
+    }
     const outcome = await Promise.race([
       closed.then((code) => ({ code })),
       new Promise<undefined>((resolve) => {
@@ -209,7 +244,45 @@ it.each([
     if (surface === "repl-resume") expect(stdout).toContain("Resumed session resume-t");
     expect(pids()).toHaveLength(3);
     await expect.poll(() => pids().filter(alive), { timeout: crash ? 8000 : 2000 }).toEqual([]);
+    if (foreground) {
+      const sessions = await new PersistenceManager(root).listSessions();
+      expect(sessions).toMatchObject([{ taskState: "waiting_for_tool" }]);
+      const beats = roles.map((role) => fs.readFileSync(path.join(root, `${role}.beat`), "utf8"));
+      const resumed = await execute(
+        process.execPath,
+        [
+          argv[0],
+          "-p",
+          "inspect interrupted foreground",
+          "--resume",
+          sessions[0].sessionId,
+          "--output-format",
+          "json",
+        ],
+        { env, windowsHide: true, timeout: 12000 },
+      );
+      expect(JSON.parse(resumed.stdout)).toMatchObject({
+        is_error: false,
+        result: "foreground state retained",
+      });
+      expect(recoveredForeground).toContainEqual(
+        expect.objectContaining({
+          role: "tool",
+          tool_call_id: "start-build",
+          content: expect.stringContaining("outcome is unknown"),
+        }),
+      );
+      expect(roles.map((role) => fs.readFileSync(path.join(root, `${role}.beat`), "utf8"))).toEqual(
+        beats,
+      );
+      expect(unrelated?.pid && alive(unrelated.pid)).toBe(true);
+      return;
+    }
     const runtime = path.join(root, ".claude", "session-runtime");
+    if (noPersistence) {
+      expect(fs.existsSync(runtime)).toBe(false);
+      return;
+    }
     const files = fs.readdirSync(runtime).filter((file) => file.endsWith(".json"));
     expect(files).toHaveLength(surface === "repl-resume" ? 2 : 1);
     const ownerFile = files.find((file) => file !== "resume-target.json");

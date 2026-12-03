@@ -4,6 +4,7 @@
 // stream-json` sessions.
 //   CLI → peer: control_request{can_use_tool} (only with
 //               --permission-prompt-tool stdio)
+//               control_cancel_request{request_id} when a scope withdraws its approval
 //   peer → CLI: control_request{initialize,interrupt,set_model,
 //               set_permission_mode}, control_response{can_use_tool}
 // Frames are consumed while a turn is running; permission asks
@@ -11,6 +12,7 @@
 // ============================================================
 
 import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import type { PermissionMode } from "./types.js";
 
 export type CanUseToolDecision =
@@ -36,8 +38,14 @@ const PERMISSION_MODES = new Set<string>([
   "dontAsk",
 ]);
 
+type ControlResponse = { request_id: string } & (
+  | { subtype: "success"; response: Record<string, unknown> }
+  | { subtype: "error"; error: string }
+);
+
 export class HeadlessControlChannel {
   private pending = new Map<string, (decision: CanUseToolDecision) => void>();
+  private replies = new Map<string, ControlResponse>();
   private closed = false;
 
   constructor(
@@ -47,6 +55,13 @@ export class HeadlessControlChannel {
 
   handleRequest(requestId: unknown, request: unknown): void {
     if (typeof requestId !== "string" || requestId === "") return;
+    // A retransmission receives the original reply without rerunning the handler.
+    const reply = this.replies.get(requestId) ?? this.executeRequest(requestId, request);
+    this.replies.set(requestId, reply);
+    this.emit({ type: "control_response", response: reply });
+  }
+
+  private executeRequest(requestId: string, request: unknown): ControlResponse {
     const req = request as { subtype?: unknown } | null;
     const subtype = typeof req?.subtype === "string" ? req.subtype : "";
     try {
@@ -88,19 +103,13 @@ export class HeadlessControlChannel {
         default:
           throw new Error(`Unsupported control request subtype: ${subtype || "(missing)"}`);
       }
-      this.emit({
-        type: "control_response",
-        response: { subtype: "success", request_id: requestId, response },
-      });
+      return { subtype: "success", request_id: requestId, response };
     } catch (error) {
-      this.emit({
-        type: "control_response",
-        response: {
-          subtype: "error",
-          request_id: requestId,
-          error: error instanceof Error ? error.message : String(error),
-        },
-      });
+      return {
+        subtype: "error",
+        request_id: requestId,
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 
@@ -153,12 +162,30 @@ export class HeadlessControlChannel {
     toolName: string,
     input: Record<string, unknown>,
     riskHint?: string,
+    signal?: AbortSignal,
   ): Promise<CanUseToolDecision> {
     if (this.closed)
       return Promise.resolve({ behavior: "deny", message: "permission prompt stream closed" });
+    const cancelled: CanUseToolDecision = {
+      behavior: "deny",
+      message: "permission request cancelled",
+    };
+    if (signal?.aborted) return Promise.resolve(cancelled);
     const requestId = randomUUID();
     return new Promise((resolve) => {
-      this.pending.set(requestId, resolve);
+      const listener =
+        signal &&
+        addAbortListener(signal, () => {
+          if (!this.pending.has(requestId)) return;
+          finish(cancelled);
+          this.emit({ type: "control_cancel_request", request_id: requestId });
+        });
+      const finish = (decision: CanUseToolDecision) => {
+        this.pending.delete(requestId);
+        listener?.[Symbol.dispose]();
+        resolve(decision);
+      };
+      this.pending.set(requestId, finish);
       this.emit({
         type: "control_request",
         request_id: requestId,

@@ -268,7 +268,7 @@ describe("openAICompatibleCaller", () => {
   });
 
   it("converts a legacy PDF to text and image_url PNGs before calling the provider", async () => {
-    createSpy.mockResolvedValue(makeStream([]));
+    createSpy.mockResolvedValue(makeStream([{ choices: [{ delta: {}, finish_reason: "stop" }] }]));
     const pdfMessages: Message[] = [
       {
         role: "user",
@@ -295,7 +295,7 @@ describe("openAICompatibleCaller", () => {
   });
 
   it("omits old image attachments on text-only models and still sends the follow-up", async () => {
-    createSpy.mockResolvedValue(makeStream([]));
+    createSpy.mockResolvedValue(makeStream([{ choices: [{ delta: {}, finish_reason: "stop" }] }]));
     const cfg: ModelConfig = { provider: "deepseek", model: "deepseek-chat", apiKey: "test" };
     const history: Message[] = [
       {

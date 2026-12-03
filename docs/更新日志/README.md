@@ -61,6 +61,8 @@ docs/更新日志/
 
 | 日期 | 类型 | 模块 | 主题 | commit | 关联 |
 |---|---|---|---|---|---|
+| 2026-11-23 | feature / test / evaluation | 多模块 TypeScript / 中断恢复 / 官方对照 | [订阅计费完整编码、恢复与补丁重放](20261123-subscription-billing-evaluation.md) | 工作区改动 | [测量说明](../core-evaluation.md) |
+| 2026-11-22 | feature / test / evaluation | TypeScript 工程 / SDK 中断 / 子代理恢复 | [中断草案审查后恢复原工作树并按新要求交付](20261122-interrupted-catalog-collaboration.md) | 工作区改动 | [测量说明](../core-evaluation.md) |
 | 2026-11-14 | fix / test | 上下文压缩 | [保留近期需求和更正](20261114-context-correction.md) | 工作区改动 | [测量说明](../core-evaluation.md) |
 | 2026-11-14 | fix / test | Bash / 后台进程 | [宿主强停后的后台进程监护](20261114-background-shell-supervisor.md) | 工作区改动 | [核心计划](../20261111-core-engine-plan.md) |
 | 2026-11-14 | fix / test | Workflow / 跨进程恢复 | [恢复未确认的 workflow 步骤](20261114-workflow-unconfirmed-recovery.md) | 工作区改动 | [核心计划](../20261111-core-engine-plan.md) |
@@ -140,6 +142,8 @@ docs/更新日志/
 
 ## 索引 ②：按模块（出 bug 时从这里查某子功能的历次改动）
 
+- **中断协作 / TypeScript 工程 / 需求变更**：[20261122-interrupted-catalog-collaboration](20261122-interrupted-catalog-collaboration.md)（草案结果后主动中断、双 CLI 恢复原 agent/worktree、修订整合与补丁重放）。
+- **多模块编码 / 精确金额 / 官方对照**：[20261123-subscription-billing-evaluation](20261123-subscription-billing-evaluation.md)（真实失败补丁复审、官方权限/恢复、v2 双方真实 0/4、evaluator 13 最终段审查、usage 和补丁重放）。
 - **后台归属 / 委派隔离 / 会话切换**：[20261112-background-job-ownership](20261112-background-job-ownership.md)（五入口、稳定恢复作用域、精确退出集合和旧快照保真）。
 - **SDK 强制收尾 / 进程树**：[20261112-sdk-process-tree](20261112-sdk-process-tree.md)（两端前后台命令、暂停消费者取消、输入失败、无关进程隔离及强停后恢复）。
 - **工程任务 / 构建修复 / 源码迁移**：[20261112-repository-task-evaluation](20261112-repository-task-evaluation.md)（TypeScript 工具链、完整候选补丁重放、所有 Shell 固定审批与真实 k3 两轮）。

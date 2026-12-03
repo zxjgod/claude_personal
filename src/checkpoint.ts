@@ -31,8 +31,8 @@
 // to `.claude/checkpoints/<bucket>/` — content-addressed blobs plus a
 // state.json index — so /rewind survives a process restart or /resume (it
 // used to be pure memory: kill the CLI and every checkpoint was gone). The
-// mirror is best-effort: any I/O failure degrades to the old memory-only
-// behavior, never breaking a tool write. In-memory retention is bounded
+// mirror is best-effort while the session lock is held. Editing tools take
+// that lock before checking or changing file contents. In-memory retention is bounded
 // (MAX_CHECKPOINT_MEMORY_BYTES): older turn snapshots live on disk only and
 // are re-read lazily by restoreToTurn.
 // ============================================================
@@ -43,11 +43,12 @@ import nodePath from "node:path";
 import { forgetChanges } from "./change-tracker.js";
 import { refreshRead } from "./read-tracker.js";
 import { renameSyncWithRetry } from "./utils/atomic-rename.js";
-import { withFileLock } from "./utils/file-lock.js";
+import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
 
 interface SessionCheckpoints {
-  /** 1-based index of the turn currently running (0 = none started). */
+  /** Turn owned by this process (0 = none started). */
   currentTurn: number;
+  allocatedThrough: number;
   /** path → content before the FIRST session write (null = file didn't exist). */
   originals: Map<string, string | null>;
   /** path → the 1-based turn in which the path was first modified. */
@@ -58,8 +59,8 @@ interface SessionCheckpoints {
   turnSnapshots: Map<number, Map<string, string | null | undefined>>;
   /** turn → epoch ms when the boundary was taken (menu display). */
   turnTimestamps: Map<number, number>;
-  /** path → {mtime, content} read cache (see snapshotAt; content undefined = read failed). */
-  contentCache: Map<string, { mtimeMs: number | null; content: string | null | undefined }>;
+  /** path → file metadata and content read at the last boundary. */
+  contentCache: Map<string, { signature: string; content: string | null }>;
 }
 
 const sessions = new Map<string, SessionCheckpoints>();
@@ -84,9 +85,21 @@ export function setCheckpointWorkspaceRootResolver(resolver: (() => string) | un
 interface PersistedBucket {
   version: 1;
   currentTurn: number;
+  /** Highest assigned id, including discarded turns. Older indexes omit it. */
+  allocatedThrough?: number;
+  transcriptRewind?: StagedCheckpointRewind;
   originals: Record<string, { blob: string | null; firstWriteTurn: number }>;
   turns: Record<string, { ts: number; files: Record<string, string | null> }>;
 }
+
+interface StagedCheckpointRewind {
+  revision: string;
+  turn: number;
+  phase: "prepared" | "applied";
+}
+
+const pendingRewindMessage =
+  "A session rewind is pending. Resume the session to finish the rewind.";
 
 /** Soft cap on checkpoint CONTENT bytes held in memory per process. Beyond
  *  it, older turn snapshots are dropped from memory (disk copy remains and
@@ -164,7 +177,7 @@ function readBlob(key: string, hash: string | null): string | null | undefined {
  */
 function gcBlobs(key: string): void {
   try {
-    // Under the same lock as persistState (review fix "GC 与索引发布无事务"):
+    // Under the same lock as index publishing (review fix "GC 与索引发布无事务"):
     // a concurrent persist publishing a NEW blob right after our index read
     // used to have that blob unlinked — the rewind depth silently degraded.
     withFileLock(nodePath.join(bucketDir(key), "state.json"), () => {
@@ -199,89 +212,89 @@ function gcBlobs(key: string): void {
   }
 }
 
-/** Full index (mirror of memory + any turns evicted from memory). Kept per
- *  bucket so persistState never needs the evicted contents in RAM. */
+/** The latest durable index seen by each local bucket, with lazy blob reads. */
 const diskMirrors = new Map<string, PersistedBucket>();
 
-function persistState(key: string, s: SessionCheckpoints): void {
+function checkpointFile(key: string): string {
+  return nodePath.join(bucketDir(key), "state.json");
+}
+
+function readPersisted(key: string): PersistedBucket | undefined {
   try {
-    // Cross-process safety (review fix "索引全量重写丢另一终端的条目"): the
-    // whole read-merge-write runs under the bucket's state.json lock, and the
-    // fresh DISK index is merged in first — entries another terminal added
-    // since our last write survive instead of being dropped by a full rewrite
-    // from our (older) in-memory mirror.
-    withFileLock(nodePath.join(bucketDir(key), "state.json"), () => {
-      let mirror = diskMirrors.get(key);
-      if (!mirror) {
-        mirror = { version: 1, currentTurn: 0, originals: {}, turns: {} };
-        diskMirrors.set(key, mirror);
-      }
-      const onDisk = loadPersisted(key);
-      if (onDisk) {
-        for (const [path, entry] of Object.entries(onDisk.originals ?? {}))
-          if (!mirror.originals[path]) mirror.originals[path] = entry;
-        for (const [turn, entry] of Object.entries(onDisk.turns ?? {}))
-          if (!mirror.turns[turn]) mirror.turns[turn] = entry;
-      }
-      // The in-memory session's counter is AUTHORITATIVE (a rewind rolls it
-      // back on purpose) — never max-merge the disk value over it.
-      mirror.currentTurn = s.currentTurn;
-      for (const [path, firstTurn] of s.firstWriteTurn) {
-        if (!mirror.originals[path]) {
-          const content = s.originals.get(path);
-          // Tracked in firstWriteTurn but content UNKNOWN (e.g. hydrated after
-          // its blob was lost — hydration deliberately keeps the bookkeeping
-          // without the originals entry). Writing blob:null here would tell a
-          // later rewind "file did not exist pre-session" and get it DELETED
-          // (#7③). Skip; a re-capture or the next persistState can retry.
-          if (content === undefined) continue;
-          const blob = writeBlob(key, content);
-          // A FAILED blob write (non-null content, null hash) must not persist
-          // as blob:null — hydration would read that as "file did not exist
-          // pre-session" and a rewind would DELETE the file (#7③). Skip the
-          // entry; the next persistState retries.
-          if (content !== null && blob === null) continue;
-          mirror.originals[path] = { blob, firstWriteTurn: firstTurn };
-        }
-      }
-      // Drop pruned entries from the mirror (rewind/reset hygiene).
-      for (const path of Object.keys(mirror.originals)) {
-        if (!s.firstWriteTurn.has(path)) delete mirror.originals[path];
-      }
-      for (const t of Object.keys(mirror.turns)) {
-        if (!s.turnTimestamps.has(Number(t)) && !s.turnSnapshots.has(Number(t))) {
-          // Keep turns that are only on disk (memory-evicted) — they are still
-          // rewound-able; drop turns the session actually pruned.
-          const pruned = Number(t) > s.currentTurn || !diskTurnLive(key, s, Number(t));
-          if (pruned) delete mirror.turns[t];
-        }
-      }
-      const dir = bucketDir(key);
-      fs.mkdirSync(dir, { recursive: true });
-      const file = nodePath.join(dir, "state.json");
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(mirror), "utf-8");
-      renameSyncWithRetry(tmp, file);
-    });
-  } catch {
-    // Best-effort mirror; memory checkpoints keep working.
+    const parsed = JSON.parse(fs.readFileSync(checkpointFile(key), "utf8")) as PersistedBucket;
+    if (
+      parsed?.version !== 1 ||
+      !Number.isSafeInteger(parsed.currentTurn) ||
+      parsed.currentTurn < 0 ||
+      (parsed.allocatedThrough !== undefined &&
+        (!Number.isSafeInteger(parsed.allocatedThrough) || parsed.allocatedThrough < 0)) ||
+      (parsed.transcriptRewind !== undefined &&
+        (!parsed.transcriptRewind ||
+          typeof parsed.transcriptRewind.revision !== "string" ||
+          !Number.isSafeInteger(parsed.transcriptRewind.turn) ||
+          parsed.transcriptRewind.turn < 1 ||
+          (parsed.transcriptRewind.phase !== "prepared" &&
+            parsed.transcriptRewind.phase !== "applied"))) ||
+      !parsed.originals ||
+      !parsed.turns
+    )
+      throw new Error("Invalid checkpoint index");
+    return parsed;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
 }
 
-/** A turn is live if memory still has it OR it was recorded and not rewound
- *  past. Simple monotonic rule: turns ≤ currentTurn that were ever written. */
-function diskTurnLive(_key: string, s: SessionCheckpoints, turn: number): boolean {
-  return turn <= s.currentTurn;
+function loadPersisted(key: string): PersistedBucket | undefined {
+  try {
+    return readPersisted(key);
+  } catch {
+    return undefined;
+  }
 }
 
-function loadPersisted(key: string): PersistedBucket | null {
-  try {
-    const raw = fs.readFileSync(nodePath.join(bucketDir(key), "state.json"), "utf-8");
-    const parsed = JSON.parse(raw) as PersistedBucket;
-    return parsed && parsed.version === 1 ? parsed : null;
-  } catch {
-    return null;
+function emptyCheckpointState(): PersistedBucket {
+  return { version: 1, currentTurn: 0, originals: {}, turns: {} };
+}
+
+function publishCheckpointState(key: string, state: PersistedBucket): void {
+  atomicWriteFile(checkpointFile(key), JSON.stringify(state));
+  diskMirrors.set(key, state);
+}
+
+/** Refresh foreign changes without advancing the local writer's active turn. */
+function refreshCheckpointView(key: string, s: SessionCheckpoints, state: PersistedBucket): void {
+  const previous = diskMirrors.get(key);
+  for (const file of Object.keys(previous?.originals ?? {})) {
+    if (Object.hasOwn(state.originals, file)) continue;
+    s.originals.delete(file);
+    s.firstWriteTurn.delete(file);
+    invalidateCache(s, file);
   }
+  for (const [file, entry] of Object.entries(state.originals)) {
+    const old = previous?.originals[file];
+    s.firstWriteTurn.set(file, entry.firstWriteTurn);
+    if (old?.blob === entry.blob && s.originals.has(file)) continue;
+    const content = readBlob(key, entry.blob);
+    if (content === undefined) s.originals.delete(file);
+    else s.originals.set(file, content);
+    invalidateCache(s, file);
+  }
+
+  for (const turn of Object.keys(previous?.turns ?? {})) {
+    if (Object.hasOwn(state.turns, turn)) continue;
+    s.turnSnapshots.delete(Number(turn));
+    s.turnTimestamps.delete(Number(turn));
+  }
+  // Repair indexes from earlier writers that saved a smaller currentTurn.
+  s.allocatedThrough = Math.max(s.allocatedThrough, state.allocatedThrough ?? 0, state.currentTurn);
+  for (const [turn, entry] of Object.entries(state.turns)) {
+    const number = Number(turn);
+    s.turnTimestamps.set(number, entry.ts);
+    s.allocatedThrough = Math.max(s.allocatedThrough, number);
+  }
+  diskMirrors.set(key, state);
 }
 
 /** Approximate content bytes currently held in memory for a bucket. */
@@ -312,17 +325,15 @@ function boundaryFor(
   turn: number,
 ): Map<string, string | null | undefined> | undefined {
   const inMemory = s.turnSnapshots.get(turn);
-  if (inMemory) return inMemory;
-  const mirror = diskMirrors.get(key) ?? loadPersisted(key);
-  const entry = mirror?.turns[String(turn)];
-  if (!entry) return undefined;
-  const out = new Map<string, string | null>();
-  for (const [path, blob] of Object.entries(entry.files)) {
+  const entry = (diskMirrors.get(key) ?? loadPersisted(key))?.turns[String(turn)];
+  if (!entry) return inMemory;
+  // Another process can first shadow a file after this boundary was taken.
+  // Its pre-write content is appended to the durable boundary.
+  const out = new Map(inMemory);
+  for (const [file, blob] of Object.entries(entry.files)) {
+    if (out.has(file)) continue;
     const content = readBlob(key, blob);
-    // A lost blob (undefined) is skipped, leaving the path "not tracked at
-    // this boundary" — restoreToTurn then leaves the file untouched instead
-    // of misreading the loss as "did not exist" and deleting it (#7③).
-    if (content !== undefined) out.set(path, content);
+    if (content !== undefined) out.set(file, content);
   }
   return out;
 }
@@ -341,6 +352,7 @@ function bucket(sessionId: string): SessionCheckpoints {
   if (!s) {
     s = {
       currentTurn: 0,
+      allocatedThrough: 0,
       originals: new Map(),
       firstWriteTurn: new Map(),
       turnSnapshots: new Map(),
@@ -353,20 +365,8 @@ function bucket(sessionId: string): SessionCheckpoints {
     // blobs on demand) to keep hydration cheap.
     const persisted = loadPersisted(key);
     if (persisted) {
-      diskMirrors.set(key, persisted);
       s.currentTurn = persisted.currentTurn;
-      for (const [p, o] of Object.entries(persisted.originals ?? {})) {
-        // Undefined = blob lost on disk. Keep the firstWriteTurn bookkeeping
-        // but NO originals entry: restoreToTurn iterates originals, so the
-        // path is skipped (file untouched) instead of being deleted as a
-        // phantom "session-created" file (#7③).
-        const content = readBlob(key, o.blob);
-        if (content !== undefined) s.originals.set(p, content);
-        s.firstWriteTurn.set(p, o.firstWriteTurn);
-      }
-      for (const [t, entry] of Object.entries(persisted.turns ?? {})) {
-        s.turnTimestamps.set(Number(t), entry.ts);
-      }
+      refreshCheckpointView(key, s, persisted);
     }
     sessions.set(key, s);
   }
@@ -391,7 +391,7 @@ function readSnapshotContent(path: string): string | null | undefined {
 }
 
 /**
- * Read a tracked file's current content through an mtime cache: beginUserTurn
+ * Read a tracked file's current content through a stat cache: beginUserTurn
  * runs on EVERY submit, and re-reading every tracked file each time puts fs
  * reads on the input hot path. statSync is the only syscall an untouched file
  * pays.
@@ -401,19 +401,21 @@ function readSnapshotContent(path: string): string | null | undefined {
  * writes through restoreToTurn — both DELETE the path's cache entry, so the
  * next boundary read can't hit a same-mtime stale entry (back-to-back writes
  * within one mtime tick are exactly what CI tmpdirs produce). Writes from
- * outside the domain (Bash) share the standing checkpoint caveat.
+ * outside this process can also change the inode, size, or ctime.
  */
 function snapshotAt(s: SessionCheckpoints, filePath: string): string | null | undefined {
-  let mtimeMs: number | null = null;
+  let signature: string;
   try {
-    mtimeMs = fs.statSync(filePath).mtimeMs;
+    const stat = fs.statSync(filePath);
+    signature = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch {
-    mtimeMs = null;
+    s.contentCache.delete(filePath);
+    return readSnapshotContent(filePath);
   }
   const cached = s.contentCache.get(filePath);
-  if (cached && cached.mtimeMs === mtimeMs) return cached.content;
+  if (cached?.signature === signature) return cached.content;
   const content = readSnapshotContent(filePath);
-  s.contentCache.set(filePath, { mtimeMs, content });
+  if (content !== undefined) s.contentCache.set(filePath, { signature, content });
   return content;
 }
 
@@ -437,9 +439,7 @@ const MAX_TURN_SNAPSHOTS = 100;
 
 function pruneOldestSnapshots(s: SessionCheckpoints): void {
   while (s.turnSnapshots.size > MAX_TURN_SNAPSHOTS) {
-    // Turn numbers are monotonic per bucket EXCEPT across a rewind (numbers
-    // are reused from the rewind point) — so "oldest" = smallest still-live
-    // turn, which is exactly what a fresh loop over the keys gives.
+    // Turn ids are monotonic, so the smallest still-live id is the oldest.
     let oldest = Number.POSITIVE_INFINITY;
     for (const t of s.turnSnapshots.keys()) if (t < oldest) oldest = t;
     if (oldest === Number.POSITIVE_INFINITY) break;
@@ -452,45 +452,54 @@ function pruneOldestSnapshots(s: SessionCheckpoints): void {
  * was sent" — exactly the state restoreToTurn rewinds to. When `msg` (the
  * user message about to run) is given, it is tagged with the turn number so
  * the rewind UI can map message → boundary without ordinal arithmetic.
- * Returns the 1-based turn index.
+ * Returns the checkpoint identifier.
  */
 export function beginUserTurn(sessionId: string, msg?: object): number {
   const key = bucketKey(sessionId);
   const s = bucket(sessionId);
-  s.currentTurn += 1;
-  const snapshot = new Map<string, string | null | undefined>();
-  for (const path of s.originals.keys()) snapshot.set(path, snapshotAt(s, path));
-  s.turnSnapshots.set(s.currentTurn, snapshot);
-  s.turnTimestamps.set(s.currentTurn, Date.now());
-  pruneOldestSnapshots(s);
-  // Memory cap: oldest snapshots may live on disk only from here on (C8).
-  evictToMemoryCap(s);
-  // Mirror the boundary to disk: blobs for each tracked file's content plus
-  // the index entry. Best-effort — failures keep the memory checkpoint alive.
+  let recorded = false;
+  let pendingRewind = false;
+  const captureBoundary = () => {
+    s.currentTurn = ++s.allocatedThrough;
+    const snapshot = new Map<string, string | null | undefined>();
+    for (const file of s.originals.keys()) snapshot.set(file, snapshotAt(s, file));
+    s.turnSnapshots.set(s.currentTurn, snapshot);
+    s.turnTimestamps.set(s.currentTurn, Date.now());
+    pruneOldestSnapshots(s);
+    evictToMemoryCap(s);
+    recorded = true;
+    return snapshot;
+  };
   try {
-    let mirror = diskMirrors.get(key);
-    if (!mirror) {
-      mirror = { version: 1, currentTurn: 0, originals: {}, turns: {} };
-      diskMirrors.set(key, mirror);
-    }
-    const files: Record<string, string | null> = {};
-    for (const [p, c] of snapshot) {
-      // undefined (failed read): skip the path in this boundary — hydration
-      // then leaves it "not tracked at this boundary" and a rewind reports a
-      // missing-content failure instead of guessing (same rule as blobs).
-      if (c === undefined) continue;
-      if (c === null) files[p] = null;
-      else {
-        const blob = writeBlob(key, c);
-        if (blob !== null) files[p] = blob;
+    withFileLock(checkpointFile(key), () => {
+      const state = readPersisted(key) ?? emptyCheckpointState();
+      if (state.transcriptRewind) {
+        pendingRewind = true;
+        return;
       }
-    }
-    mirror.turns[String(s.currentTurn)] = { ts: s.turnTimestamps.get(s.currentTurn)!, files };
-    mirror.currentTurn = s.currentTurn;
-    persistState(key, s);
+      refreshCheckpointView(key, s, state);
+      const snapshot = captureBoundary();
+      const files: Record<string, string | null> = {};
+      for (const [file, content] of snapshot) {
+        if (content === undefined) continue;
+        const blob = writeBlob(key, content);
+        if (content === null || blob !== null) files[file] = blob;
+      }
+      publishCheckpointState(key, {
+        ...state,
+        currentTurn: s.currentTurn,
+        allocatedThrough: s.allocatedThrough,
+        turns: {
+          ...state.turns,
+          [s.currentTurn]: { ts: s.turnTimestamps.get(s.currentTurn)!, files },
+        },
+      });
+    });
   } catch {
-    // best-effort
+    // Keep the in-memory boundary when the checkpoint store is unavailable.
+    if (!recorded) captureBoundary();
   }
+  if (pendingRewind) throw new Error(pendingRewindMessage);
   if (msg !== undefined) {
     turnTags.set(msg, s.currentTurn);
     if ("role" in msg && msg.role === "user") {
@@ -517,33 +526,94 @@ export function turnOfMessage(msg: object, sessionId?: string): number | null {
   return turnTags.get(msg) ?? null;
 }
 
-/**
- * Shadow a file's original content. Tools call this immediately BEFORE their
- * fs write; only the first call per path (per session) captures, so the
- * stored value is the true pre-session content no matter how many edits
- * follow. Also records the turn of the first write (restore targeting).
- */
-export function shadowBeforeWrite(sessionId: string, filePath: string): void {
+export function latestCheckpointTurn(messages: readonly object[], sessionId: string): number {
+  return messages.reduce(
+    (latest, message) => Math.max(latest, turnOfMessage(message, sessionId) ?? 0),
+    0,
+  );
+}
+
+function withFileCheckpoint<T>(
+  sessionId: string,
+  filePath: string,
+  operation: (saveOriginal: () => void) => T,
+): T {
   const key = bucketKey(sessionId);
   const s = bucket(sessionId);
-  if (!s.originals.has(filePath)) {
-    const snapshot = snapshotAt(s, filePath);
-    // snapshot === undefined → the read FAILED (EACCES/EBUSY…): record the
-    // write-turn bookkeeping but NO originals entry. A later rewind then
-    // reports "original content missing" for the path instead of reading the
-    // gap as "file did not exist" and DELETING it (review fix; mirrors the
-    // lost-blob handling in hydration).
-    if (snapshot !== undefined) s.originals.set(filePath, snapshot);
-    s.firstWriteTurn.set(filePath, Math.max(1, s.currentTurn));
-    // Persist the new shadow (C8) so a kill before the turn boundary still
-    // leaves the pre-session original recoverable.
-    persistState(key, s);
-  }
-  // A tool write follows IMMEDIATELY after this call — whatever the capture
-  // just cached is about to be stale, and the write can land within the same
-  // mtime tick (CI tmpdirs do exactly this). Drop the entry so the next
-  // boundary read can't hit it (see snapshotAt's trust-domain note).
-  invalidateCache(s, filePath);
+  return withFileLock(checkpointFile(key), () => {
+    let state: PersistedBucket | undefined;
+    try {
+      state = readPersisted(key) ?? emptyCheckpointState();
+      refreshCheckpointView(key, s, state);
+    } catch {
+      // An unreadable index cannot be rewound. Keep the local shadow and
+      // still serialize the file operation against other checkpoint writers.
+      state = undefined;
+    }
+    if (state?.transcriptRewind) throw new Error(pendingRewindMessage);
+    if (
+      state &&
+      s.currentTurn > 0 &&
+      s.currentTurn <= (state.allocatedThrough ?? state.currentTurn) &&
+      !Object.hasOwn(state.turns, String(s.currentTurn))
+    ) {
+      throw new Error(
+        "This checkpoint turn was rewound in another process. Resume the session before editing files.",
+      );
+    }
+
+    return operation(() => {
+      invalidateCache(s, filePath);
+      if (state && Object.hasOwn(state.originals, filePath)) return;
+      if (!s.firstWriteTurn.has(filePath)) {
+        const content = readSnapshotContent(filePath);
+        if (content !== undefined) s.originals.set(filePath, content);
+        s.firstWriteTurn.set(filePath, Math.max(1, s.currentTurn));
+      }
+      const content = s.originals.get(filePath);
+      if (!state || content === undefined) return;
+      const blob = writeBlob(key, content);
+      if (content !== null && blob === null) return;
+      const shadowTurn = s.firstWriteTurn.get(filePath)!;
+
+      // Later turns can start while this process is still working. This path
+      // was never tracked before its first write, so these boundaries need
+      // the original value as well.
+      const turns = { ...state.turns };
+      for (const [turn, entry] of Object.entries(turns)) {
+        if (Number(turn) > shadowTurn && !Object.hasOwn(entry.files, filePath))
+          turns[turn] = { ...entry, files: { ...entry.files, [filePath]: blob } };
+      }
+      try {
+        publishCheckpointState(key, {
+          ...state,
+          originals: { ...state.originals, [filePath]: { blob, firstWriteTurn: shadowTurn } },
+          turns,
+        });
+      } catch {
+        // The in-process checkpoint is still available.
+      }
+    });
+  });
+}
+
+/** Capture the original for callers that manage their own file writes. */
+export function shadowBeforeWrite(sessionId: string, filePath: string): void {
+  withFileCheckpoint(sessionId, filePath, (saveOriginal) => saveOriginal());
+}
+
+/** Keep a file tool's checks, shadow, and synchronous write within one lock. */
+export function withCheckpointedFileEdit<T>(
+  sessionId: string,
+  filePath: string,
+  edit: (write: (content: string) => void) => T,
+): T {
+  return withFileCheckpoint(sessionId, filePath, (saveOriginal) =>
+    edit((content) => {
+      saveOriginal();
+      fs.writeFileSync(filePath, content, "utf8");
+    }),
+  );
 }
 
 export interface RestoreResult {
@@ -554,22 +624,143 @@ export interface RestoreResult {
   failures?: Array<{ path: string; error: string }>;
 }
 
-/**
- * Restore on-disk state to the boundary just before `turn` (1-based) ran,
- * and drop checkpoint data for turns ≥ `turn` (they no longer happened).
- * The turn counter rolls back so the NEXT beginUserTurn reuses `turn` —
- * otherwise a post-rewind session would map fresh turns onto pruned
- * boundaries that no longer exist.
- * Never throws — a failed write is skipped (reported by absence).
- */
-export function restoreToTurn(sessionId: string, turn: number): RestoreResult {
+export function readCheckpointRewind(
+  sessionId: string,
+  workspaceRoot: string,
+): StagedCheckpointRewind | undefined {
+  bindCheckpointSession(sessionId, workspaceRoot);
+  return readPersisted(bucketKey(sessionId))?.transcriptRewind;
+}
+
+export function acknowledgeCheckpointRewind(sessionId: string, revision: string): void {
   const key = bucketKey(sessionId);
-  // bucket() (not the raw map) so a restarted process hydrates the disk
-  // mirror and can still rewind (Top10 follow-up C8).
+  withFileLock(checkpointFile(key), () => {
+    const state = readPersisted(key);
+    if (!state?.transcriptRewind) return;
+    if (state.transcriptRewind.revision !== revision || state.transcriptRewind.phase !== "applied")
+      throw new Error(pendingRewindMessage);
+    const { transcriptRewind: _acknowledged, ...completed } = state;
+    publishCheckpointState(key, completed);
+  });
+}
+
+/** Restore files and prune the suffix using the latest durable checkpoint index. */
+export function restoreToTurn(
+  sessionId: string,
+  turn: number,
+  visibleThrough?: number,
+  revision?: string,
+): RestoreResult {
+  const key = bucketKey(sessionId);
   const s = bucket(sessionId);
-  if (s.currentTurn === 0 && s.originals.size === 0) return { restored: [], deleted: [] };
   const target = Math.max(1, turn);
+  let result: RestoreResult = { restored: [], deleted: [] };
+  try {
+    withFileLock(checkpointFile(key), () => {
+      let state = readPersisted(key);
+      const pending = state?.transcriptRewind;
+      if (pending) {
+        if (pending.revision !== revision || pending.turn !== target)
+          throw new Error(pendingRewindMessage);
+        if (pending.phase === "applied") return;
+      }
+      if (state) {
+        refreshCheckpointView(key, s, state);
+        if (
+          visibleThrough !== undefined &&
+          Object.keys(state.turns).some((id) => Number(id) > visibleThrough)
+        )
+          throw new Error(
+            "Another process recorded a newer turn. Resume the session before rewinding.",
+          );
+      }
+      if (revision !== undefined && !pending) {
+        if (!state || !Object.hasOwn(state.turns, String(target)))
+          throw new Error("No durable file checkpoint is available for this rewind.");
+        state = { ...state, transcriptRewind: { revision, turn: target, phase: "prepared" } };
+        publishCheckpointState(key, state);
+      }
+      result = restoreBoundary(sessionId, key, s, target);
+      if (result.failures?.length) {
+        // A validation failure with no file changes can be retried normally.
+        // Partial changes always keep the prepared record for recovery.
+        if (
+          state?.transcriptRewind &&
+          !pending &&
+          !result.restored.length &&
+          !result.deleted.length
+        ) {
+          const { transcriptRewind: _cancelled, ...cancelled } = state;
+          publishCheckpointState(key, cancelled);
+        }
+        return;
+      }
+
+      if (state) {
+        const turns = Object.fromEntries(
+          Object.entries(state.turns).filter(([id]) => Number(id) < target),
+        );
+        const originals = Object.fromEntries(
+          Object.entries(state.originals).filter(([, entry]) => entry.firstWriteTurn < target),
+        );
+        const currentTurn = Object.keys(turns).reduce(
+          (latest, id) => Math.max(latest, Number(id)),
+          0,
+        );
+        publishCheckpointState(key, {
+          ...state,
+          ...(revision !== undefined && {
+            transcriptRewind: { revision, turn: target, phase: "applied" },
+          }),
+          currentTurn,
+          allocatedThrough: s.allocatedThrough,
+          turns,
+          originals,
+        });
+      }
+      for (const id of s.turnTimestamps.keys()) {
+        if (id < target) continue;
+        s.turnSnapshots.delete(id);
+        s.turnTimestamps.delete(id);
+      }
+      for (const [file, firstTurn] of s.firstWriteTurn) {
+        if (firstTurn < target) continue;
+        s.firstWriteTurn.delete(file);
+        s.originals.delete(file);
+      }
+      s.currentTurn = [...s.turnTimestamps.keys()].reduce((latest, id) => Math.max(latest, id), 0);
+    });
+  } catch (error) {
+    return {
+      ...result,
+      failures: [
+        {
+          path: checkpointFile(key),
+          error: error instanceof Error ? error.message : String(error),
+        },
+      ],
+    };
+  }
+  if (!result.failures?.length) gcBlobs(key);
+  return result;
+}
+
+function restoreBoundary(
+  sessionId: string,
+  key: string,
+  s: SessionCheckpoints,
+  target: number,
+): RestoreResult {
   const boundary = boundaryFor(key, s, target);
+  if (!boundary && s.allocatedThrough !== 0) {
+    return {
+      restored: [],
+      deleted: [],
+      failures: [
+        { path: checkpointFile(key), error: "This checkpoint boundary is no longer available." },
+      ],
+    };
+  }
   const restored: string[] = [];
   const deleted: string[] = [];
   const failures: Array<{ path: string; error: string }> = [];
@@ -658,42 +849,6 @@ export function restoreToTurn(sessionId: string, turn: number): RestoreResult {
     forgetChanges(bucketKey(sessionId), relative);
   }
 
-  // Prune future state: turns ≥ target never happened, and files whose first
-  // write was ≥ target are back to pristine (drop their shadow so a later
-  // edit re-shadows the restored content as the new "original"; deeper
-  // rewinds can still reach the pre-session original for files whose first
-  // write came BEFORE target — those shadows intentionally survive).
-  for (const t of [...s.turnSnapshots.keys()]) {
-    if (t >= target) {
-      s.turnSnapshots.delete(t);
-      s.turnTimestamps.delete(t);
-    }
-  }
-  for (const [path, firstTurn] of [...s.firstWriteTurn.entries()]) {
-    if (firstTurn >= target) {
-      s.firstWriteTurn.delete(path);
-      s.originals.delete(path);
-    }
-  }
-  // Roll the counter back so the next boundary reuses `target`.
-  s.currentTurn = Math.min(s.currentTurn, target - 1);
-  // Prune the disk mirror the same way (C8): rewound-away turns and shadows
-  // must not survive on disk, or a restart would resurrect future state.
-  const mirror = diskMirrors.get(key);
-  if (mirror) {
-    for (const t of Object.keys(mirror.turns)) {
-      if (Number(t) >= target) delete mirror.turns[t];
-    }
-    for (const [p, o] of Object.entries(mirror.originals)) {
-      if (o.firstWriteTurn >= target) delete mirror.originals[p];
-    }
-  }
-  persistState(key, s);
-  // The prune above orphaned blobs (state.json references dropped, files left
-  // behind) — reclaim them now (#7①). A rewind is the only pruning event, so
-  // this is the only place GC needs to run; resetCheckpoints rm -rf's the
-  // whole bucket anyway.
-  gcBlobs(key);
   return { restored, deleted };
 }
 
@@ -723,30 +878,41 @@ export function previewRestore(
   return { files, available: true };
 }
 
-/** A conversation fork keeps independent checkpoints so either session remains rewindable. */
-export function forkCheckpoints(sourceId: string, destinationId: string): void {
+/** Copy an independent checkpoint history, optionally restoring files before releasing the source. */
+export function forkCheckpoints(
+  sourceId: string,
+  destinationId: string,
+  rewind?: { turn: number; visibleThrough: number },
+): RestoreResult | undefined {
   const sourceKey = bucketKey(sourceId);
   const destinationKey = bucketKey(destinationId);
   if (sourceKey === destinationKey) throw new Error("Checkpoint fork requires a new session id.");
   const source = bucket(sourceId);
-  const sourceDir = bucketDir(sourceKey);
   storageRoots.set(destinationKey, storageRoots.get(sourceKey)!);
-  if (fs.existsSync(sourceDir))
-    fs.cpSync(sourceDir, bucketDir(destinationKey), { recursive: true });
-  const copy: SessionCheckpoints = {
-    ...source,
-    originals: new Map(source.originals),
-    firstWriteTurn: new Map(source.firstWriteTurn),
-    turnSnapshots: new Map(
-      [...source.turnSnapshots].map(([turn, snapshot]) => [turn, new Map(snapshot)]),
-    ),
-    turnTimestamps: new Map(source.turnTimestamps),
-    contentCache: new Map(),
-  };
-  sessions.set(destinationKey, copy);
-  const mirror = diskMirrors.get(sourceKey);
-  if (mirror) diskMirrors.set(destinationKey, structuredClone(mirror));
-  persistState(destinationKey, copy);
+  return withFileLock(checkpointFile(sourceKey), () => {
+    const state = readPersisted(sourceKey);
+    if (state?.transcriptRewind) throw new Error(pendingRewindMessage);
+    if (state) {
+      refreshCheckpointView(sourceKey, source, state);
+      const sourceBlobs = nodePath.join(bucketDir(sourceKey), "blobs");
+      const destinationBlobs = nodePath.join(bucketDir(destinationKey), "blobs");
+      if (fs.existsSync(sourceBlobs)) fs.cpSync(sourceBlobs, destinationBlobs, { recursive: true });
+      fs.mkdirSync(bucketDir(destinationKey), { recursive: true });
+      publishCheckpointState(destinationKey, state);
+    }
+    sessions.set(destinationKey, {
+      ...source,
+      currentTurn: state?.currentTurn ?? source.currentTurn,
+      originals: new Map(source.originals),
+      firstWriteTurn: new Map(source.firstWriteTurn),
+      turnSnapshots: new Map(
+        [...source.turnSnapshots].map(([turn, snapshot]) => [turn, new Map(snapshot)]),
+      ),
+      turnTimestamps: new Map(source.turnTimestamps),
+      contentCache: new Map(),
+    });
+    return rewind ? restoreToTurn(destinationId, rewind.turn, rewind.visibleThrough) : undefined;
+  });
 }
 
 /** Turn boundaries recorded so far: [{turn, timestamp, filesChanged}].
@@ -757,6 +923,9 @@ export function listTurns(sessionId: string): Array<{
   filesChanged: number;
 }> {
   const s = bucket(sessionId);
+  const key = bucketKey(sessionId);
+  const state = loadPersisted(key);
+  if (state) refreshCheckpointView(key, s, state);
   const out: Array<{ turn: number; timestamp: number; filesChanged: number }> = [];
   for (const [turn, timestamp] of s.turnTimestamps) {
     // The turn's own edits are the ones whose first write is exactly `turn`.

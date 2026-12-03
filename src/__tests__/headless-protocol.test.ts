@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseCliArgs } from "../cli-args.js";
 import { headlessInputs, runHeadless } from "../headless.js";
 import type { TaskState } from "../session-memory.js";
-import type { Message, ModelCaller } from "../types.js";
+import type { ContentBlock, Message, ModelCaller, ToolContext } from "../types.js";
 
 afterEach(() => {
   process.exitCode = 0;
@@ -93,6 +93,219 @@ function headlessDeps(overrides: {
     systemPrompt: "",
   };
 }
+
+it.each([
+  "json",
+  "stream-json",
+])("preserves ordered image blocks in %s headless output mode", async (format) => {
+  const content = [
+    { type: "text", text: "Match this screenshot." },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "cG5n" } },
+    { type: "text", text: "Keep the public exports." },
+    {
+      type: "image",
+      source: { type: "url", media_type: "image/png", url: "https://example.invalid/sample.png" },
+    },
+  ];
+  const emitted: string[] = [];
+  const snapshots: Message[][] = [];
+  const deps = headlessDeps({
+    argv: ["--input-format", "stream-json", "--output-format", format],
+    input: Readable.from([
+      `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`,
+    ]),
+    emitted,
+    save: async (messages) => {
+      snapshots.push(structuredClone(messages));
+    },
+  });
+  const observed: Message[][] = [];
+  deps.callModel = async function* (...args) {
+    observed.push(structuredClone(args[0]));
+    yield* okCaller(...args);
+  };
+  await runHeadless(deps);
+  expect(observed[0]?.find((message) => message.role === "user")?.content).toEqual(content);
+  expect(snapshots.at(-1)?.[0].content).toEqual(content);
+});
+
+it("terminates a malformed image request without calling the model", async () => {
+  const emitted: string[] = [];
+  const content = [
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "A==" } },
+  ];
+  const deps = headlessDeps({
+    argv: ["--input-format", "stream-json", "--output-format", "stream-json"],
+    input: Readable.from([`${JSON.stringify({ type: "user", content })}\n`]),
+    emitted,
+  });
+  let calls = 0;
+  deps.callModel = async function* (...args) {
+    calls++;
+    yield* okCaller(...args);
+  };
+  await runHeadless(deps);
+  expect(calls).toBe(0);
+  expect(JSON.parse(emitted.at(-1) ?? "{}")).toMatchObject({
+    type: "result",
+    error_scope: "session",
+    is_error: true,
+    errors: [expect.stringContaining("Invalid stream-json image source")],
+  });
+});
+
+it.each([
+  false,
+  true,
+])("gates partial text and content-free model diagnostics (enabled=%s)", async (enabled) => {
+  const emitted: string[] = [];
+  const deps = headlessDeps({
+    argv: [
+      "-p",
+      "hi",
+      "--output-format",
+      "stream-json",
+      ...(enabled ? ["--include-partial-messages"] : []),
+    ],
+    input: Readable.from([]),
+    emitted,
+  });
+  const caller = deps.callModel;
+  const wrapped: ModelCaller = async function* (...args) {
+    (deps.context as ToolContext).onSubAgentProgress?.({
+      subagentName: "worker",
+      phase: "started",
+      agentId: "worker-1",
+      resumed: true,
+      input: { secret: "must not leak" },
+    });
+    yield* caller(...args);
+  };
+  deps.callModel = wrapped;
+  await runHeadless(deps);
+  const events = emitted.map((line) => JSON.parse(line));
+  const diagnostics = events.filter((event) =>
+    ["model_attempt_started", "model_attempt_activity", "model_attempt_finished"].includes(
+      event.subtype,
+    ),
+  );
+  const partial = events.filter((event) => event.type === "stream_event");
+  const workerProgress = events.filter((event) => event.subtype === "subagent_progress");
+  if (enabled) {
+    expect(diagnostics.map((event) => event.subtype)).toEqual([
+      "model_attempt_started",
+      "model_attempt_activity",
+      "model_attempt_activity",
+      "model_attempt_finished",
+    ]);
+    expect(diagnostics[1]).toMatchObject({ event_type: "text_delta", event_count: 1 });
+    expect(diagnostics.at(-1)).toMatchObject({ event_count: 2, outcome: "done:stop" });
+    expect(partial).toHaveLength(1);
+    expect(partial[0].event.delta).toEqual({ type: "text_delta", text: "ok" });
+    expect(JSON.stringify(diagnostics)).not.toContain('"ok"');
+    expect(workerProgress).toHaveLength(1);
+    expect(workerProgress[0]).toMatchObject({
+      agent_id: "worker-1",
+      subagent_name: "worker",
+      phase: "started",
+      resumed: true,
+    });
+    expect(JSON.stringify(workerProgress)).not.toContain("must not leak");
+  } else {
+    expect(diagnostics).toEqual([]);
+    expect(partial).toEqual([]);
+    expect(workerProgress).toEqual([]);
+  }
+});
+
+it.each([
+  "recovered",
+  "",
+])("discards failed stream text before the retried response %j", async (answer) => {
+  const emitted: string[] = [];
+  let calls = 0;
+  const deps = headlessDeps({
+    argv: ["-p", "hi", "--output-format", "stream-json", "--include-partial-messages"],
+    input: Readable.from([]),
+    emitted,
+  });
+  deps.callModel = async function* () {
+    calls++;
+    if (calls === 1) {
+      yield { type: "text_delta", delta: "partial text from the failed attempt" };
+      yield {
+        type: "error",
+        error: Object.assign(new Error("Connection error."), {
+          name: "APIConnectionError",
+          cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+        }),
+      };
+      return;
+    }
+    if (answer) yield { type: "text_delta", delta: answer };
+    yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop" };
+  };
+  await runHeadless(deps);
+  const events = emitted.map((line) => JSON.parse(line));
+  const retry = events.find((event) => event.subtype === "model_retry");
+  expect(retry).toMatchObject({
+    kind: "transient",
+    retry_attempt: 1,
+    max_retries: 3,
+    error: {
+      name: "APIConnectionError",
+      category: "reset",
+      cause: { code: "ECONNRESET" },
+    },
+  });
+  expect(retry.delay_ms).toBeGreaterThan(0);
+  const discard = events.find((event) => event.event?.type === "model_attempt_discarded");
+  expect(discard?.event).toEqual({
+    type: "model_attempt_discarded",
+    discarded_chars: "partial text from the failed attempt".length,
+  });
+  expect(events.indexOf(discard)).toBeGreaterThan(events.indexOf(retry));
+  expect(events.indexOf(discard)).toBeLessThan(
+    events.findIndex((event) => event.type === "result"),
+  );
+  expect(
+    events.some(
+      (event) =>
+        event.subtype === "model_attempt_finished" && event.error?.name === "APIConnectionError",
+    ),
+  ).toBe(true);
+  expect(events.find((event) => event.type === "result")).toMatchObject({
+    is_error: false,
+    result: answer,
+  });
+}, 5000);
+
+it("reports missing provider usage without declaring a zero-cost turn", async () => {
+  const emitted: string[] = [];
+  const deps = headlessDeps({
+    argv: ["-p", "hi", "--output-format", "stream-json"],
+    input: Readable.from([]),
+    emitted,
+  });
+  deps.config.model = "gpt-4o";
+  deps.callModel = async function* () {
+    yield { type: "text_delta", delta: "completed" };
+    yield {
+      type: "done",
+      usage: { input_tokens: 0, output_tokens: 0 },
+      usageIncomplete: true,
+      finish_reason: "stop",
+    };
+  };
+  await runHeadless(deps);
+  expect(JSON.parse(emitted.at(-1) ?? "{}")).toMatchObject({
+    type: "result",
+    is_error: false,
+    result: "completed",
+    usage_incomplete: true,
+    total_cost_usd: null,
+  });
+});
 
 it("still emits the result frame when the session save fails", async () => {
   const emitted: string[] = [];
@@ -250,7 +463,7 @@ it("a non-positive --max-budget-usd still terminates the protocol", async () => 
 describe("headlessInputs — text stdin with a -p prompt (review fix)", () => {
   it("merges piped stdin with the prompt into ONE message", async () => {
     const args = parseCliArgs(["-p", "summarize this diff"]);
-    const values: string[] = [];
+    const values: Array<string | ContentBlock[]> = [];
     for await (const value of headlessInputs(args, Readable.from(["DIFF CONTENT\n"])))
       values.push(value);
     expect(values).toEqual([`summarize this diff\n\nDIFF CONTENT`]);
@@ -260,14 +473,14 @@ describe("headlessInputs — text stdin with a -p prompt (review fix)", () => {
     const args = parseCliArgs(["-p", "just the prompt"]);
     // A pipe that never emits and never ends — the execFile parent pattern.
     const idle = new PassThrough();
-    const values: string[] = [];
+    const values: Array<string | ContentBlock[]> = [];
     for await (const value of headlessInputs(args, idle)) values.push(value);
     expect(values).toEqual(["just the prompt"]);
   });
 
   it("prompt-less text mode still reads stdin to EOF", async () => {
     const args = parseCliArgs(["-p"]);
-    const values: string[] = [];
+    const values: Array<string | ContentBlock[]> = [];
     for await (const value of headlessInputs(args, Readable.from(["full body"])))
       values.push(value);
     expect(values).toEqual(["full body"]);

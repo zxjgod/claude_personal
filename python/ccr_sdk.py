@@ -11,6 +11,7 @@ from uuid import uuid4
 
 STREAM_LINE_LIMIT = 16 * 1024 * 1024
 CanUseTool = Callable[[str, Dict[str, Any], Dict[str, Any]], Awaitable[Dict[str, Any]]]
+Prompt = str | list[dict[str, Any]]
 _END = object()
 
 
@@ -66,12 +67,14 @@ class CCRClient:
         self._process = None
         self._reader_task = None
         self._stderr_task = None
+        self._stop_task = None
         self._stderr = b""
         self._messages = asyncio.Queue()
         self._pending = {}
         self._permissions = {}
+        self._cancelled_permissions = set()
+        self._seen_control_requests = set()
         self._sequence = 0
-        self._epoch = 0
         self._sent = 0
         self._results = 0
         self._pending_inputs = deque()
@@ -79,6 +82,7 @@ class CCRClient:
         self._closing = False
         self._closed = False
         self._reader_done = False
+        self._session_failed = False
         self._receiving = False
         self._failure = None
 
@@ -112,6 +116,8 @@ class CCRClient:
         self._reader_task = asyncio.create_task(self._read())
 
     def _require_open(self) -> None:
+        if self._session_failed:
+            raise RuntimeError("CLI session failed")
         if self._process is None or self._closing or self._closed or self._reader_done:
             raise RuntimeError("CCR client is not connected or is closed")
 
@@ -135,12 +141,12 @@ class CCRClient:
     async def _write(self, frame) -> None:
         await self._drain(self._send_frame(frame))
 
-    async def query(self, prompt: str) -> None:
+    async def query(self, prompt: Prompt) -> None:
         self._require_open()
         if self._finished_input:
             raise RuntimeError("CCR input is already finished")
-        if not isinstance(prompt, str):
-            raise TypeError("prompt must be a string")
+        if not isinstance(prompt, (str, list)):
+            raise TypeError("prompt must be a string or a list of content blocks")
         input_id = str(uuid4())
         stream = self._send_frame({"type": "user", "input_id": input_id,
                                    "message": {"role": "user", "content": prompt}})
@@ -151,6 +157,8 @@ class CCRClient:
 
     async def finish(self) -> None:
         """Declare input exhausted; keep control/approval writes alive until results."""
+        if self._session_failed:
+            return
         self._require_open()
         self._finished_input = True
         self._maybe_close_input()
@@ -175,6 +183,9 @@ class CCRClient:
             self._pending.pop(request_id, None)
             if not future.done():
                 future.cancel()
+            elif not future.cancelled():
+                # A terminal failure can reject a control while drain() is still pending.
+                future.exception()
 
     async def interrupt(self) -> None:
         """Interrupt the active turn; its result remains in the message stream."""
@@ -227,31 +238,43 @@ class CCRClient:
         self._messages.put_nowait({"type": "system", "subtype": subtype,
                                    "is_error": True, "message": text[:2000]})
 
-    def _cancel_permissions(self) -> None:
-        self._epoch += 1
-        for task in self._permissions.values():
+    def _cancel_permission(self, request_id) -> None:
+        task = self._permissions.get(request_id)
+        if task is not None and not task.done() and request_id not in self._cancelled_permissions:
+            self._cancelled_permissions.add(request_id)
             task.cancel()
 
-    async def _answer_permission(self, request_id, request, epoch) -> None:
+    def _cancel_permissions(self) -> None:
+        for request_id in self._permissions:
+            self._cancel_permission(request_id)
+
+    def _forget_permission(self, request_id) -> None:
+        self._permissions.pop(request_id, None)
+        self._cancelled_permissions.discard(request_id)
+
+    async def _answer_permission(self, request_id, request) -> None:
         try:
+            decision = await self._can_use_tool(
+                request.get("tool_name", ""), request.get("input") or {},
+                {"suggestions": request.get("permission_suggestions") or []})
+            response = {"subtype": "success", "request_id": request_id, "response": decision}
+        except Exception as error:
+            response = {"subtype": "error", "request_id": request_id, "error": str(error)}
+        # A callback can catch CancelledError and still return a decision.
+        if request_id not in self._cancelled_permissions and not self._closing:
             try:
-                decision = await self._can_use_tool(
-                    request.get("tool_name", ""), request.get("input") or {},
-                    {"suggestions": request.get("permission_suggestions") or []})
-                response = {"subtype": "success", "request_id": request_id, "response": decision}
-            except Exception as error:
-                response = {"subtype": "error", "request_id": request_id, "error": str(error)}
-            # Cancellation is cooperative. Even a callback swallowing CancelledError
-            # must not send a stale approval into a later turn.
-            if epoch == self._epoch and not self._closing:
-                try:
-                    await self._write({"type": "control_response", "response": response})
-                except RuntimeError:
-                    pass  # EOF denies parked asks on the CLI side.
-        finally:
-            self._permissions.pop(request_id, None)
+                await self._write({"type": "control_response", "response": response})
+            except RuntimeError:
+                pass  # EOF denies parked asks on the CLI side.
 
     async def _handle_control(self, message, text) -> None:
+        if message["type"] == "control_cancel_request":
+            request_id = message.get("request_id")
+            if not isinstance(request_id, str) or not request_id:
+                self._diagnostic("invalid_protocol_message", text)
+            else:
+                self._cancel_permission(request_id)
+            return
         if message["type"] == "control_response":
             response = message.get("response")
             if not isinstance(response, dict) or not isinstance(response.get("request_id"), str):
@@ -267,29 +290,34 @@ class CCRClient:
                 else:
                     future.set_exception(RuntimeError("Invalid control response subtype: {}".format(subtype)))
             return
+        if self._session_failed:
+            self._diagnostic("invalid_protocol_message", "Control request after CLI session failure")
+            return
         request, request_id = message.get("request"), message.get("request_id")
         if not isinstance(request, dict) or not isinstance(request_id, str) or not request_id:
             self._diagnostic("invalid_protocol_message", text)
             return
-        if request_id in self._permissions:
-            self._diagnostic("invalid_protocol_message", "Duplicate approval request: " + request_id)
+        # Request identity belongs to the process, across turn boundaries.
+        if request_id in self._seen_control_requests:
+            self._diagnostic("invalid_protocol_message", "Duplicate control request: " + request_id)
             return
+        self._seen_control_requests.add(request_id)
         if request.get("subtype") == "can_use_tool" and self._can_use_tool is not None:
-            self._permissions[request_id] = asyncio.create_task(
-                self._answer_permission(request_id, request, self._epoch))
+            task = asyncio.create_task(self._answer_permission(request_id, request))
+            self._permissions[request_id] = task
+            task.add_done_callback(lambda _: self._forget_permission(request_id))
         else:
             await self._write({"type": "control_response", "response": {
                 "subtype": "error", "request_id": request_id,
                 "error": "Unsupported control request: {}".format(request.get("subtype"))}})
 
-    def _reject_pending(self) -> None:
+    def _reject_pending(self, reason="CLI closed before control response") -> None:
         for future in self._pending.values():
             if not future.done():
-                future.set_exception(RuntimeError("CLI closed before control response"))
+                future.set_exception(RuntimeError(reason))
 
     async def _read(self) -> None:
         expects_input_ids = False
-        session_failed = False
         legacy_result_uuids = set()
         try:
             async for line in self._process.stdout:
@@ -305,7 +333,7 @@ class CCRClient:
                     self._diagnostic("invalid_protocol_message", text)
                     continue
                 kind = message["type"]
-                if kind in ("control_request", "control_response"):
+                if kind in ("control_request", "control_response", "control_cancel_request"):
                     await self._handle_control(message, text)
                     continue
                 capabilities = message.get("capabilities")
@@ -314,14 +342,17 @@ class CCRClient:
                     expects_input_ids = True
                 if kind == "result":
                     tagged = "input_id" in message
-                    if (not session_failed and not tagged and message.get("error_scope") == "session"
+                    if (not self._session_failed and not tagged and message.get("error_scope") == "session"
                             and message.get("is_error") is True):
-                        session_failed = True
+                        self._session_failed = True
+                        self._pending_inputs.clear()
                         self._cancel_permissions()
+                        self._reject_pending("CLI session failed before the control response arrived")
                         self._messages.put_nowait(message)
+                        self._start_stopping_process(cancel_work=True)
                         continue
                     legacy_uuid = message.get("uuid") if not tagged else None
-                    if (session_failed or not self._pending_inputs or
+                    if (self._session_failed or message.get("error_scope") == "session" or not self._pending_inputs or
                             ((tagged or expects_input_ids) and message.get("input_id") != self._pending_inputs[0]) or
                             (isinstance(legacy_uuid, str) and legacy_uuid in legacy_result_uuids)):
                         self._diagnostic("invalid_protocol_message", "Unexpected result: " + text)
@@ -337,12 +368,14 @@ class CCRClient:
                 self._messages.put_nowait(message)
             code = await self._process.wait()
             await self._stderr_task
+            if self._stop_task is not None:
+                await asyncio.shield(self._stop_task)
             errors = self._stderr.decode("utf-8", "replace")
             if code != 0:
-                if self._results == 0 and not session_failed:
+                if self._results == 0 and not self._session_failed:
                     raise RuntimeError("CCR exited {}: {}".format(code, errors))
                 self._diagnostic("abnormal_exit", "CCR exited {} after the result frame: {}".format(code, errors[-500:]))
-            if not session_failed and self._results < self._sent:
+            if not self._session_failed and self._results < self._sent:
                 raise RuntimeError("CLI closed before all query results ({}/{})".format(self._results, self._sent))
         except asyncio.CancelledError:
             if not self._closing:
@@ -418,6 +451,38 @@ class CCRClient:
                 pass
             raise RuntimeError("Failed to terminate the owned CLI process tree") from error
 
+    def _start_stopping_process(self, *, cancel_work: bool) -> asyncio.Task:
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._stop_process(cancel_work=cancel_work))
+        return self._stop_task
+
+    async def _stop_process(self, *, cancel_work: bool) -> None:
+        process = self._process
+        if process.returncode is not None:
+            return
+        # EOF drains queued turns. For unfinished or failed sessions, request
+        # cancellation instead and bound the grace period even if stdin is full.
+        if not cancel_work:
+            process.stdin.close()
+        elif not process.stdin.is_closing():
+            try:
+                process.stdin.write((json.dumps({"type": "control_request",
+                    "request_id": "python-shutdown", "request": {"subtype": "shutdown"}}) + "\n").encode())
+            except (ConnectionError, OSError):
+                pass
+        try:
+            await asyncio.wait_for(process.wait(), timeout=.25 if cancel_work else 1)
+        except asyncio.TimeoutError:
+            await self._terminate_owned_process()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await asyncio.wait_for(process.wait(), timeout=1)
+
     async def disconnect(self) -> None:
         """Cancel owned work and wait for the owned CLI process to exit."""
         if self._closed:
@@ -426,36 +491,9 @@ class CCRClient:
         self._cancel_permissions()
         self._reject_pending()
         try:
-            if self._process is not None and self._process.returncode is None:
-                # EOF drains the CLI's queued turns. A hard disconnect with
-                # outstanding results must stop work instead of allowing it.
-                pending_results = self._results < self._sent
-                if pending_results:
-                    try:
-                        self._process.stdin.write((json.dumps({"type": "control_request",
-                            "request_id": "python-shutdown", "request": {"subtype": "shutdown"}}) + "\n").encode())
-                        await self._process.stdin.drain()
-                    except (ConnectionError, OSError):
-                        pass
-                    try:
-                        await asyncio.wait_for(self._process.wait(), timeout=.25)
-                    except asyncio.TimeoutError:
-                        await self._terminate_owned_process()
-                else:
-                    self._process.stdin.close()
-                try:
-                    await asyncio.wait_for(self._process.wait(), timeout=1)
-                except asyncio.TimeoutError:
-                    if pending_results:
-                        self._process.kill()
-                        await asyncio.wait_for(self._process.wait(), timeout=1)
-                    else:
-                        await self._terminate_owned_process()
-                        try:
-                            await asyncio.wait_for(self._process.wait(), timeout=1)
-                        except asyncio.TimeoutError:
-                            self._process.kill()
-                            await asyncio.wait_for(self._process.wait(), timeout=1)
+            if self._process is not None:
+                await asyncio.shield(self._start_stopping_process(
+                    cancel_work=self._session_failed or self._results < self._sent))
         finally:
             tasks = [task for task in (self._reader_task, self._stderr_task) if task is not None]
             tasks.extend(self._permissions.values())
@@ -469,7 +507,7 @@ class CCRClient:
                 self._messages.put_nowait(_END)
 
 
-async def query(prompt: str, *, cwd: Optional[str] = None,
+async def query(prompt: Prompt, *, cwd: Optional[str] = None,
                 env: Optional[Dict[str, str]] = None, model: Optional[str] = None,
                 max_turns: int = 8, resume: Optional[str] = None,
                 can_use_tool: Optional[CanUseTool] = None,

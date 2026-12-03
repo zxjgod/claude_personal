@@ -10,6 +10,7 @@ import { render } from "ink-testing-library";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   beginUserTurn,
+  listTurns,
   resetAllCheckpoints,
   restoreToTurn,
   shadowBeforeWrite,
@@ -139,7 +140,7 @@ describe("checkpoint restore (P0-3)", () => {
     expect(turnOfMessage(synthetic)).toBeNull();
   });
 
-  it("reuses turn numbers after a rewind (review fix #2)", () => {
+  it("keeps turn IDs unique after a rewind and restores from a new boundary", () => {
     const s = "cp-session";
     beginUserTurn(s); // 1
     beginUserTurn(s); // 2
@@ -150,12 +151,14 @@ describe("checkpoint restore (P0-3)", () => {
 
     restoreToTurn(s, 2);
     expect(fs.readFileSync(a, "utf-8")).toBe("original");
-    // The counter rolled back: the next boundary reuses turn 2, and a SECOND
-    // rewind still resolves an existing boundary instead of a pruned one.
-    expect(beginUserTurn(s)).toBe(2);
+    expect(listTurns(s).map(({ turn }) => turn)).toEqual([1]);
+    const nextTurn = beginUserTurn(s);
+    expect(nextTurn).toBe(4);
     shadowBeforeWrite(s, a);
     fs.writeFileSync(a, "again", "utf-8");
-    restoreToTurn(s, 2);
+    expect(restoreToTurn(s, 2).failures).toHaveLength(1);
+    expect(fs.readFileSync(a, "utf-8")).toBe("again");
+    expect(restoreToTurn(s, nextTurn).failures).toBeUndefined();
     expect(fs.readFileSync(a, "utf-8")).toBe("original");
   });
 

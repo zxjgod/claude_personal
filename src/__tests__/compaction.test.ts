@@ -10,8 +10,22 @@
 import { describe, expect, it } from "vitest";
 import { agentLoop } from "../agent-loop.js";
 import { autoCompact } from "../auto-compact.js";
+import {
+  applyToolResultBudget,
+  collectToolResultArchives,
+  dedupeToolResults,
+  MAX_TOOL_RESULT_ARCHIVES,
+  microcompact,
+  TOOL_RESULT_ARCHIVE_MARKER,
+} from "../context-pipeline.js";
 import { handleModelError, isFallbackableModelError } from "../error-recovery.js";
-import type { Message, ModelCaller, ModelConfig, StreamEvent } from "../types.js";
+import {
+  type Message,
+  type ModelCaller,
+  type ModelConfig,
+  type StreamEvent,
+  UNKNOWN_TOOL_OUTCOME,
+} from "../types.js";
 
 const testConfig: ModelConfig = {
   provider: "openai",
@@ -78,6 +92,60 @@ function assertNoOrphanToolMessages(messages: Message[]): void {
 }
 
 describe("autoCompact message safety", () => {
+  it("retains both forms of uncertain tool results through consecutive compactions", async () => {
+    const messages = buildHistoryEndingInToolResult(40);
+    const warning = `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`;
+    const current = {
+      role: "tool" as const,
+      tool_call_id: "call_0",
+      name: "read",
+      content: warning,
+      outcomeUnknown: true as const,
+    };
+    const legacy = {
+      role: "tool" as const,
+      tool_call_id: "call_1",
+      name: "read",
+      content: warning,
+    };
+    messages[2] = current;
+    messages[4] = legacy;
+    const uncertain = (history: Message[]) =>
+      history.filter(
+        (message) => message.role === "tool" && ["call_0", "call_1"].includes(message.tool_call_id),
+      );
+
+    expect(uncertain(dedupeToolResults(messages, { minChars: 1, keepRecent: 0 }).messages)).toEqual(
+      [current, legacy],
+    );
+    expect(
+      uncertain(microcompact(messages, { minEvictChars: 1, keepRecentToolResults: 0 }).messages),
+    ).toEqual([current, legacy]);
+    expect(
+      uncertain(
+        applyToolResultBudget(messages, {
+          maxTotalChars: 0,
+          headChars: 0,
+          tailChars: 0,
+          keepRecent: 0,
+        }).messages,
+      ),
+    ).toEqual([current, legacy]);
+
+    const caller = makeRecordingCaller([]);
+    const compacted = await autoCompact(messages, caller, testConfig);
+    expect(compacted).toContain(messages[1]);
+    expect(compacted).toContain(messages[3]);
+    expect(compacted).not.toContain(messages[5]);
+    const moreHistory: Message[] = Array.from({ length: 25 }, () => ({
+      role: "assistant",
+      content: "later",
+    }));
+    const compactedAgain = await autoCompact([...compacted, ...moreHistory], caller, testConfig);
+    expect(uncertain(compactedAgain)).toEqual([current, legacy]);
+    assertNoOrphanToolMessages(compactedAgain);
+  });
+
   it("does not leave an orphan tool result at the head of the tail", async () => {
     const captured: Message[][] = [];
     const caller = makeRecordingCaller(captured);
@@ -412,6 +480,64 @@ describe("autoCompact failure safety", () => {
     );
   });
 
+  it("keeps the original history when a later summary section fails", async () => {
+    const requests: Message[][] = [];
+    const caller: ModelCaller = async function* (messages) {
+      requests.push(messages);
+      if (requests.length === 1) {
+        yield { type: "error", error: new Error("maximum context length exceeded") };
+      } else if (requests.length === 2) {
+        yield { type: "text_delta", delta: "first successful section" };
+        yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop" };
+      } else {
+        yield { type: "text_delta", delta: "incomplete update" };
+        yield { type: "error", error: new Error("provider disconnected") };
+      }
+    };
+    const history = longHistory();
+    const before = structuredClone(history);
+    await expect(autoCompact(history, caller, testConfig)).rejects.toThrow("provider disconnected");
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[2]?.[0])).toContain("first successful section");
+    expect(history).toEqual(before);
+  });
+
+  it("does not split an indivisible tool batch rejected during summarization", async () => {
+    const batch = buildHistoryEndingInToolResult(1).slice(1);
+    const messages: Message[] = [
+      ...batch,
+      ...Array.from({ length: 20 }, (): Message => ({ role: "assistant", content: "recent note" })),
+    ];
+    const requests: Message[][] = [];
+    const caller: ModelCaller = async function* (messages) {
+      requests.push(messages);
+      yield { type: "error", error: new Error("prompt is too long") };
+    };
+    await expect(autoCompact(messages, caller, testConfig)).rejects.toThrow("prompt is too long");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.slice(0, -1)).toEqual(batch);
+  });
+
+  it("keeps the newest distinct archive references through consecutive summaries", async () => {
+    const entries = Array.from({ length: MAX_TOOL_RESULT_ARCHIVES + 5 }, (_, index) => ({
+      toolCallId: `archive-${index}`,
+      toolName: "read",
+      path: `/workspace/.ccr/tool-results/archive-${index}.txt`,
+    }));
+    const note: Message = {
+      role: "system",
+      content: TOOL_RESULT_ARCHIVE_MARKER,
+      toolResultArchives: [...entries, entries.at(-1)!],
+    };
+    const requests: Message[][] = [];
+    const caller = makeRecordingCaller(requests);
+    const first = await autoCompact([note, ...longHistory()], caller, testConfig);
+    const second = await autoCompact([...first, ...longHistory()], caller, testConfig);
+    expect(collectToolResultArchives(first)).toEqual(entries.slice(-MAX_TOOL_RESULT_ARCHIVES));
+    expect(collectToolResultArchives(second)).toEqual(collectToolResultArchives(first));
+    expect(requests[0]).not.toContainEqual(note);
+  });
+
   it("still compacts normally on a healthy stream", async () => {
     const okCaller: ModelCaller = async function* (): AsyncGenerator<StreamEvent> {
       yield { type: "text_delta", delta: "A faithful summary." };
@@ -549,12 +675,10 @@ describe("context overflow — provider dialect coverage (Top10 #3)", () => {
   });
 
   it("never re-sends an oversized prompt down the fallback chain", async () => {
-    // Every call fails with the Anthropic overflow wording. Whatever the path
-    // (compact_and_retry whose summarization also fails → abort), the error is
-    // NOT fallbackable: no model switch, no chain burn, fast terminal.
-    let calls = 0;
-    const caller: ModelCaller = async function* () {
-      calls++;
+    // Both the main call and each summary section exceed the context window.
+    const calls: Array<{ length: number; model: string }> = [];
+    const caller: ModelCaller = async function* (messages, _tools, _prompt, config) {
+      calls.push({ length: messages.length, model: config.model });
       const e = new Error("prompt is too long: 210000 tokens > 200000 maximum");
       (e as any).status = 400;
       yield { type: "error", error: e };
@@ -572,9 +696,10 @@ describe("context overflow — provider dialect coverage (Top10 #3)", () => {
       if (event.type === "compacted") summaries.push(event.summary);
     }
     expect(summaries.some((s) => s.includes("Switched to fallback"))).toBe(false);
-    // Bounded by the context-length retry budget (maxContextLengthRetries=3 →
-    // at most 4 main attempts); the chain's "backup-model" is never tried.
-    expect(calls).toBeLessThanOrEqual(4);
+    // Each failed section shrinks before retry and stays within the compaction attempt budget.
+    expect(calls.length).toBeLessThanOrEqual(10);
+    expect(calls.every(({ model }) => model === config.model)).toBe(true);
+    expect(calls.slice(1).every(({ length }, index) => length < calls[index]!.length)).toBe(true);
     expect(types).toContain("error");
     expect(types).not.toContain("done");
   });

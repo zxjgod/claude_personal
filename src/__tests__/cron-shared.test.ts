@@ -431,6 +431,22 @@ describe("Cron Shared Logic", () => {
       expect(restored?.prompt).toBe("standup");
       expect(restored?.durable).toBe(true);
       expect(restored?.createdAtMs).toBe(durable.createdAtMs);
+      const second = registerScheduledJob({
+        cron: "1 9 * * *",
+        prompt: "second persisted job",
+        recurring: true,
+        durable: true,
+        workspaceRoot: tmpDir,
+      });
+      expect(second).not.toBeNull();
+      resetScheduledJobs();
+      expect(loadDurableJobs(tmpDir)).toEqual({ loaded: 2, skipped: 0 });
+      expect(removeScheduledJob(durable.id, { workspaceRoot: tmpDir })).toBe(true);
+      resetScheduledJobs();
+      expect(loadDurableJobs(tmpDir)).toEqual({ loaded: 1, skipped: 0 });
+      expect(listScheduledJobs({ workspaceRoot: tmpDir }).map(({ id }) => id)).toEqual([
+        second!.id,
+      ]);
     });
 
     it("should skip invalid records instead of aborting the load", () => {

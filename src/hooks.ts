@@ -128,13 +128,21 @@ export function mergeEventOutcomes(
 
 export class HookRegistry {
   private hooks: Hook[] = [];
+  private pluginHooks: Hook[] = [];
 
+  replacePluginHooks(source: HookRegistry): void {
+    this.pluginHooks = [...source.hooks];
+  }
+
+  private get allHooks(): Hook[] {
+    return [...this.hooks, ...this.pluginHooks];
+  }
   register(hook: Hook): void {
     this.hooks.push(hook);
   }
 
   private matching(toolName: string): Hook[] {
-    return this.hooks.filter((h) => {
+    return this.allHooks.filter((h) => {
       if (h.matcher === "*") return true;
       // Review follow-up (既有问题 C): matching is CASE-INSENSITIVE. Official
       // hook configs write capitalized tool names ("Edit|Write", "Bash") while
@@ -210,7 +218,7 @@ export class HookRegistry {
   }
 
   get size(): number {
-    return this.hooks.length;
+    return this.hooks.length + this.pluginHooks.length;
   }
 
   /**
@@ -223,7 +231,7 @@ export class HookRegistry {
   async runStop(payload: StopPayload): Promise<StopOutcome> {
     let blockingError: string | undefined;
     let reason: string | undefined;
-    for (const hook of this.hooks) {
+    for (const hook of this.allHooks) {
       if (!hook.stop) continue;
       const outcome = await hook.stop(payload);
       if (!outcome) continue;
@@ -244,7 +252,7 @@ export class HookRegistry {
   ): Promise<HookEventOutcome | undefined> {
     const context: string[] = [];
     let merged: HookEventOutcome | undefined;
-    for (const hook of this.hooks) {
+    for (const hook of this.allHooks) {
       if (!hook.event) continue;
       if (hook.eventName && hook.eventName !== event) continue;
       const matchValue = String(payload.source ?? payload.reason ?? payload.agent_type ?? event);
@@ -273,7 +281,7 @@ export class HookRegistry {
    * hook with its matcher and which phases it implements.
    */
   list(): Array<{ matcher: string; pre: boolean; post: boolean; stop: boolean; event: boolean }> {
-    return this.hooks.map((h) => ({
+    return this.allHooks.map((h) => ({
       matcher: h.matcher,
       pre: Boolean(h.pre),
       post: Boolean(h.post),

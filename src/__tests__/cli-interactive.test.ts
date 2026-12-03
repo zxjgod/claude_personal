@@ -56,6 +56,27 @@ const COMMANDS: CommandInfo[] = [
   { name: "model", description: "Switch model" },
 ];
 
+it("releases raw stdin when a permission menu is cancelled", async () => {
+  const input = new FakeStdin();
+  const { out } = fakeStdout();
+  const scope = new AbortController();
+  const pending = promptPermissionMenu({
+    header: "Write",
+    input: input as any,
+    output: out,
+    signal: scope.signal,
+  });
+  try {
+    expect(input.rawMode).toBe(true);
+    scope.abort();
+    expect(input.rawMode).toBe(false);
+    expect(input.listenerCount("data")).toBe(0);
+    await expect(pending).resolves.toBe("no");
+  } finally {
+    input.key("\x1b");
+  }
+});
+
 describe("createRawInputReader (TTY)", () => {
   it("renders gray slash suggestions with a lavender selected row", async () => {
     const previousLevel = chalk.level;

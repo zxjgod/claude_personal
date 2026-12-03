@@ -25,12 +25,26 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import lockfile from "proper-lockfile";
-import { resetCheckpoints } from "./checkpoint.js";
+import {
+  acknowledgeCheckpointRewind,
+  type RestoreResult,
+  readCheckpointRewind,
+  resetCheckpoints,
+  restoreToTurn,
+  turnOfMessage,
+} from "./checkpoint.js";
+import { COMPACT_BOUNDARY_MARKER } from "./context-pipeline.js";
 import { releaseSessionGoal } from "./goal-runtime.js";
-import { saveSessionRuntime } from "./session-runtime.js";
+import { deleteSessionRuntime, saveSessionRuntime } from "./session-runtime.js";
 import { deleteRunsInDir } from "./subagent-store.js";
+import { SCHEDULE_INPUT_RETENTION_MS } from "./tools/extended/schedule-scope.js";
 import { firstUserPreview } from "./tui/history-replay.js";
-import type { Message } from "./types.js";
+import {
+  isUnknownToolOutcome,
+  type Message,
+  type SystemMessage,
+  type ToolResultMessage,
+} from "./types.js";
 import { renameWithRetry } from "./utils/atomic-rename.js";
 import { ccrPath } from "./workspace-config.js";
 
@@ -58,6 +72,335 @@ export function isValidSessionId(sessionId: string): boolean {
  *  Without it a long-running process pinned full message arrays for every
  *  session it ever saved (Top10 follow-up C3). */
 const LAST_SAVED_CACHE_MAX = 4;
+
+interface SavedSessionSnapshot {
+  data: SessionData;
+  localMessages: Message[];
+  fileStamp: string | undefined;
+}
+
+async function sessionFileStamp(filePath: string): Promise<string | undefined> {
+  try {
+    const stat = await fsPromises.stat(filePath);
+    return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+  } catch {
+    return undefined;
+  }
+}
+
+function sameMessage(a: Message | undefined, b: Message | undefined): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
+function commonMessagePrefix(a: Message[], b: Message[]): number {
+  let length = 0;
+  while (length < a.length && length < b.length && sameMessage(a[length], b[length])) length++;
+  return length;
+}
+
+function messagePositions(disk: Message[], local: Message[]): number[] | undefined {
+  const positions: number[] = [];
+  for (let index = 0; index < disk.length && positions.length < local.length; index++) {
+    if (sameMessage(disk[index], local[positions.length])) positions.push(index);
+  }
+  return positions.length === local.length ? positions : undefined;
+}
+
+function isCompactionSummary(message: Message | undefined): message is SystemMessage {
+  return message?.role === "system" && message.content.startsWith(COMPACT_BOUNDARY_MARKER);
+}
+
+const CONCURRENT_SUMMARY_PREFIX = "Summary from another session process:\n";
+
+function summaryEnd(messages: Message[]): number {
+  let index = 1;
+  while (index < messages.length) {
+    const message = messages[index];
+    if (message.role !== "system" || !message.content.startsWith(CONCURRENT_SUMMARY_PREFIX)) break;
+    index++;
+  }
+  return index;
+}
+
+function messageBlocks(messages: Message[]): Message[][] {
+  const blocks: Message[][] = [];
+  for (let start = 0; start < messages.length; ) {
+    const first = messages[start];
+    let end = start + 1;
+    if (first.role === "assistant" && first.tool_calls?.length) {
+      while (messages[end]?.role === "tool") end++;
+    }
+    blocks.push(messages.slice(start, end));
+    start = end;
+  }
+  return blocks;
+}
+
+function messageBlockKey(block: Message[]): string {
+  const first = block[0];
+  if (first.role !== "assistant" || !first.tool_calls?.length) return JSON.stringify(block);
+  // The declared calls identify the batch while results arrive or are compacted.
+  return JSON.stringify(first);
+}
+
+function toolBatchResults(block: Message[]): Map<string, ToolResultMessage> {
+  const results = new Map<string, ToolResultMessage>();
+  for (const message of block)
+    if (message.role === "tool") results.set(message.tool_call_id, message);
+  return results;
+}
+
+function hasKnownToolOutcome(message: ToolResultMessage | undefined): boolean {
+  return message !== undefined && !isUnknownToolOutcome(message);
+}
+
+function mergeToolBlock(preferred: Message[], other: Message[]): Message[] {
+  const first = preferred[0];
+  if (first.role !== "assistant" || !first.tool_calls?.length) return preferred;
+  const existing = toolBatchResults(preferred);
+  const incoming = toolBatchResults(other);
+  const results: ToolResultMessage[] = [];
+  for (const { id } of first.tool_calls) {
+    const saved = existing.get(id);
+    const alternative = incoming.get(id);
+    const result =
+      !saved || (!hasKnownToolOutcome(saved) && hasKnownToolOutcome(alternative))
+        ? alternative
+        : saved;
+    if (result) results.push(result);
+  }
+  return [first, ...results];
+}
+
+function uniqueToolBlocks(blocks: Message[][]): Map<string, Message[] | undefined> {
+  const index = new Map<string, Message[] | undefined>();
+  for (const block of blocks) {
+    const first = block[0];
+    if (first.role !== "assistant" || !first.tool_calls?.length) continue;
+    const key = messageBlockKey(block);
+    index.set(key, index.has(key) ? undefined : block);
+  }
+  return index;
+}
+
+function reconcileToolProgress(disk: Message[], local: Message[], previous: Message[]) {
+  const baseline = messageBlocks(previous);
+  const diskBlocks = messageBlocks(disk);
+  const localBlocks = messageBlocks(local);
+  const onDisk = uniqueToolBlocks(diskBlocks);
+  const inLocal = uniqueToolBlocks(localBlocks);
+  const replacements = new Map<Message[], Message[]>();
+  const completed = new Set<Message>();
+  const omittedOnDisk: Message[][] = [];
+  const omittedInLocal: Message[][] = [];
+  for (const [key, before] of uniqueToolBlocks(baseline)) {
+    const diskBatch = onDisk.get(key);
+    const localBatch = inLocal.get(key);
+    if (!before || (!diskBatch && !localBatch)) continue;
+    if (!diskBatch && (onDisk.has(key) || !isCompactionSummary(disk[0]))) continue;
+    if (!localBatch && (inLocal.has(key) || !isCompactionSummary(local[0]))) continue;
+    const oldResults = toolBatchResults(before);
+    const merged =
+      diskBatch && localBatch ? mergeToolBlock(diskBatch, localBatch) : (diskBatch ?? localBatch);
+    if (!merged) continue;
+    const advanced = merged.some(
+      (message) =>
+        message.role === "tool" &&
+        hasKnownToolOutcome(message) &&
+        !hasKnownToolOutcome(oldResults.get(message.tool_call_id)),
+    );
+    if (!advanced) continue;
+    // Bring back a shared batch that one summary omitted before the other
+    // writer recorded the outcome. Never mutate the original snapshots.
+    if (diskBatch) replacements.set(diskBatch, merged);
+    else omittedOnDisk.push(merged);
+    if (localBatch) replacements.set(localBatch, merged);
+    else omittedInLocal.push(merged);
+    replacements.set(before, merged);
+    completed.add(merged[merged.length - 1]);
+  }
+  if (completed.size === 0) return undefined;
+  const apply = (blocks: Message[][], omitted: Message[][] = []) => {
+    const messages = blocks.flatMap((block) => replacements.get(block) ?? block);
+    if (omitted.length === 0) return messages;
+    const index = summaryEnd(messages);
+    return [...messages.slice(0, index), ...omitted.flat(), ...messages.slice(index)];
+  };
+  return {
+    disk: apply(diskBlocks, omittedOnDisk),
+    local: apply(localBlocks, omittedInLocal),
+    previous: apply(baseline),
+    completed,
+  };
+}
+
+function mergeAfterLocalCompaction(
+  disk: Message[],
+  local: Message[],
+  positions: number[],
+  completed?: Set<Message>,
+): Message[] {
+  const observed = new Set(positions);
+  const continuations = new Map<Message, Message[]>();
+  if (completed) {
+    for (const [index, message] of disk.entries()) {
+      if (!completed.has(message)) continue;
+      const replies: Message[] = [];
+      for (let cursor = index + 1; cursor < disk.length && !observed.has(cursor); cursor++) {
+        const next = disk[cursor];
+        if (next.role === "user" && !next.synthetic) break;
+        replies.push(next);
+        observed.add(cursor);
+      }
+      if (replies.length) continuations.set(message, replies);
+    }
+  }
+  // Keep newly completed replies with their batch. Independent turns remain visible after the summary.
+  return [
+    ...local.flatMap((message) => [message, ...(continuations.get(message) ?? [])]),
+    ...disk.filter((_, index) => !observed.has(index)),
+  ];
+}
+
+function retainedBlockPositions(blocks: Message[][], baseline: string[]): number[] {
+  const positions: number[] = [];
+  let next = 0;
+  for (const block of blocks) {
+    const found = baseline.indexOf(messageBlockKey(block), next);
+    if (found === -1) break;
+    positions.push(found);
+    next = found + 1;
+  }
+  return positions;
+}
+
+function mergeConcurrentCompactions(
+  disk: Message[],
+  local: Message[],
+  previous: Message[],
+): Message[] {
+  const diskSummary = disk[0];
+  const localSummary = local[0];
+  if (!isCompactionSummary(diskSummary) || !isCompactionSummary(localSummary)) return disk;
+
+  const summaryCount = summaryEnd(disk);
+  const summaries = disk.slice(0, summaryCount);
+  const incomingSummary: SystemMessage = {
+    ...localSummary,
+    content:
+      CONCURRENT_SUMMARY_PREFIX +
+      localSummary.content.slice(COMPACT_BOUNDARY_MARKER.length).trimStart(),
+  };
+  if (
+    !sameMessage(diskSummary, localSummary) &&
+    !summaries.some((summary) => sameMessage(summary, incomingSummary))
+  )
+    summaries.push(incomingSummary);
+
+  const diskBody = disk.slice(summaryCount);
+  const diskBlocks = messageBlocks(diskBody);
+  const localBlocks = messageBlocks(local.slice(1));
+  // Match only the retained prefix from the shared baseline, in source order.
+  // Equal replies in the two new branches are separate messages.
+  const baseline = messageBlocks(previous).map(messageBlockKey);
+  const diskPositions = retainedBlockPositions(diskBlocks, baseline);
+  const localPositions = retainedBlockPositions(localBlocks, baseline);
+  const retained = new Map<number, Message[]>();
+  for (const [index, position] of localPositions.entries())
+    retained.set(position, localBlocks[index]);
+  for (const [index, position] of diskPositions.entries()) {
+    const other = retained.get(position);
+    retained.set(position, other ? mergeToolBlock(diskBlocks[index], other) : diskBlocks[index]);
+  }
+  const ordered = [...retained.entries()].sort(([a], [b]) => a - b);
+  const anchor = ordered.findIndex(([position]) => position === localPositions.at(-1));
+  const extra = localBlocks.slice(localPositions.length);
+  // One writer may have loaded the other writer's pending turn before starting
+  // its own. Keep the completion with that pending turn and append later turns.
+  const nextTurn = extra.findIndex(([message]) => message.role === "user" && !message.synthetic);
+  const split = anchor < 0 ? 0 : nextTurn < 0 ? extra.length : nextTurn;
+  return [
+    ...summaries,
+    ...ordered.slice(0, anchor + 1).flatMap(([, block]) => block),
+    ...extra.slice(0, split).flat(),
+    ...ordered.slice(anchor + 1).flatMap(([, block]) => block),
+    ...diskBlocks.slice(diskPositions.length).flat(),
+    ...extra.slice(split).flat(),
+  ];
+}
+
+function mergeSessionMessages(disk: Message[], local: Message[], previous?: Message[]): Message[] {
+  let common = commonMessagePrefix(disk, local);
+  if (common === disk.length) return local;
+  if (previous) {
+    const reconciled = reconcileToolProgress(disk, local, previous);
+    if (reconciled) {
+      ({ disk, local, previous } = reconciled);
+      common = commonMessagePrefix(disk, local);
+      if (common === disk.length) return local;
+    }
+    const positions = messagePositions(disk, previous);
+    // Another process may have saved metadata without changing the history.
+    if (positions?.length === disk.length) return local;
+    if (commonMessagePrefix(previous, local) === previous.length) {
+      const added = local.slice(previous.length);
+      if (added.length === 0) return disk;
+      // A concurrent compaction can replace the common beginning. If it
+      // retained this writer's last message, the continuation still has an anchor.
+      const last = previous.at(-1);
+      let anchor = positions?.at(-1) ?? -1;
+      if (anchor < 0 && last && isCompactionSummary(disk[0])) {
+        for (let index = disk.length - 1; index >= 0; index--) {
+          if (!sameMessage(disk[index], last)) continue;
+          anchor = index;
+          break;
+        }
+      }
+      const newTurn = added[0].role === "user" && !added[0].synthetic;
+      if (anchor !== -1 || previous.length === 0 || (newTurn && isCompactionSummary(disk[0]))) {
+        // New turns go at the end. Replies and tool results stay next to their
+        // existing turn even if another writer has already started a later one.
+        const offset = newTurn || anchor < 0 ? disk.length : anchor + 1;
+        return [...disk.slice(0, offset), ...added, ...disk.slice(offset)];
+      }
+    }
+    if (positions && isCompactionSummary(local[0]))
+      return mergeAfterLocalCompaction(disk, local, positions, reconciled?.completed);
+    if (isCompactionSummary(disk[0]) && isCompactionSummary(local[0]))
+      return mergeConcurrentCompactions(disk, local, previous);
+  }
+  return [...disk, ...local.slice(common)];
+}
+
+/** Concurrent writers can finish in a different order than their turns began. */
+function orderCheckpointTurns(messages: Message[], sessionId: string): Message[] {
+  const ordered: Message[] = [];
+  const run: Array<{ turn: number; messages: Message[] }> = [];
+  let active: Message[] | undefined;
+  const flush = () => {
+    for (const entry of run.sort((a, b) => a.turn - b.turn)) {
+      for (const message of entry.messages) ordered.push(message);
+    }
+    run.length = 0;
+    active = undefined;
+  };
+  for (const message of messages) {
+    if (message.role === "user" && !message.synthetic) {
+      const turn = turnOfMessage(message, sessionId);
+      if (turn !== null) {
+        active = [message];
+        run.push({ turn, messages: active });
+        continue;
+      }
+      flush();
+    } else if (isCompactionSummary(message)) {
+      flush();
+    }
+    (active ?? ordered).push(message);
+  }
+  flush();
+  return ordered.every((message, index) => message === messages[index]) ? messages : ordered;
+}
 
 /** Durable lifecycle facts for a resumable main task. */
 export type TaskState =
@@ -174,6 +517,10 @@ export interface SessionData {
   completed: boolean;
   /** Runtime state only; it intentionally carries no business-completion claim. */
   taskState: TaskState;
+  /** Identity of the last explicit transcript rewrite in this session. */
+  historyRevision?: string;
+  /** Scheduled turns acknowledged by the same atomic write as their user message. */
+  acceptedScheduledInputs?: Array<[string, number]>;
   /** Last terminal reason emitted by the agent loop, when one exists. */
   lastTerminalReason?: string;
   /** Display name from the official `-n, --name <name>` flag. */
@@ -187,6 +534,43 @@ export interface SessionData {
   prNumber?: number;
   prUrl?: string;
   prRepository?: string;
+}
+
+interface SessionSaveOptions {
+  completed?: boolean;
+  taskState?: TaskState;
+  lastTerminalReason?: string;
+  name?: string;
+  /** A final save waits for the session lock and reports acquisition failure. */
+  waitForLock?: boolean;
+  scheduledInputKey?: string;
+}
+
+interface SessionSaveRequest extends SessionSaveOptions {
+  rewrite?: { observed: Message[]; files?: RewindTarget };
+}
+
+interface RewindTarget {
+  turn: number;
+  visibleThrough: number;
+}
+
+interface StagedSessionRewind {
+  previousStamp: string | undefined;
+  snapshot: SessionData;
+}
+
+function requireRestoredFiles(result: RestoreResult): RestoreResult {
+  if (result.failures?.length)
+    throw new Error(result.failures.map(({ path, error }) => `${path}: ${error}`).join("; "));
+  return result;
+}
+
+export class SessionHistoryChangedError extends Error {
+  constructor() {
+    super("The conversation changed in another process. Resume the session before continuing.");
+    this.name = "SessionHistoryChangedError";
+  }
 }
 
 export interface SessionMeta {
@@ -227,18 +611,30 @@ export class SessionMemory {
    * read-modify-write critical section effectively atomic.
    */
   private saveChain: Promise<void> = Promise.resolve();
+  // Keep revision identities even when the larger message cache evicts a session.
+  private historyRevisions = new Map<string, string | undefined>();
   /**
-   * P2 step 1: last-written SessionData per session, with the file mtime
+   * P2 step 1: last-written SessionData per session, with file metadata
    * observed right after the write. saveSerialized previously re-loaded and
    * JSON.parsed the ENTIRE session file on every save just to preserve
    * createdAt — O(messages) disk+parse work per turn. The cache is consulted
    * INSIDE the cross-process lock and only trusted when the on-disk mtime
    * still matches (Top10 #9): another process resuming the same session
-   * bumps the mtime, and the divergence is then surfaced instead of being
+   * replaces the snapshot, and the divergence is then surfaced instead of being
    * blindly clobbered. Messages are kept by reference — the caller's own
    * array, so no extra copies.
    */
-  private lastSaved = new Map<string, { data: SessionData; mtimeMs: number }>();
+  private lastSaved = new Map<string, SavedSessionSnapshot>();
+
+  private rememberSnapshot(sessionId: string, snapshot: SavedSessionSnapshot): void {
+    this.lastSaved.delete(sessionId);
+    this.lastSaved.set(sessionId, snapshot);
+    while (this.lastSaved.size > LAST_SAVED_CACHE_MAX) {
+      const oldest = this.lastSaved.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastSaved.delete(oldest);
+    }
+  }
   /** Sessions for which the cross-process divergence warning already fired
    *  (once per session per process — every save would warn otherwise). */
   private warnedDivergence = new Set<string>();
@@ -311,6 +707,60 @@ export class SessionMemory {
       throw new Error(`Invalid session id: ${JSON.stringify(sessionId.slice(0, 64))}`);
     }
     return path.join(this.sessionsDir, `${sessionId}.json`);
+  }
+
+  private lockSession(sessionId: string, waitForLock: boolean): Promise<() => Promise<void>> {
+    return lockfile.lock(this.sessionPath(sessionId), {
+      retries: waitForLock
+        ? { retries: 100, minTimeout: 50, maxTimeout: 500 }
+        : { retries: 5, minTimeout: 50, maxTimeout: 200 },
+      stale: 10000,
+      onCompromised: (err: Error) => {
+        console.warn(
+          `session-memory: cross-process lock for ${sessionId} was compromised: ${err.message}`,
+        );
+      },
+    });
+  }
+
+  private async publishSnapshot(filePath: string, json: string): Promise<void> {
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    await fsPromises.writeFile(tmpPath, json, "utf-8");
+    await renameWithRetry(tmpPath, filePath);
+  }
+
+  private async finishPendingRewind(sessionId: string, filePath: string): Promise<void> {
+    const stagedPath = `${filePath}.rewind`;
+    let raw: string;
+    try {
+      raw = await fsPromises.readFile(stagedPath, "utf-8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+
+    const pending = readCheckpointRewind(sessionId, this.workspaceRoot);
+    if (pending) {
+      const staged = JSON.parse(raw) as StagedSessionRewind;
+      const snapshot = staged?.snapshot;
+      if (
+        snapshot?.sessionId !== sessionId ||
+        snapshot.historyRevision !== pending.revision ||
+        !Array.isArray(snapshot.messages)
+      )
+        throw new Error("The staged conversation does not match the pending file rewind.");
+
+      if ((await this.readSession(sessionId))?.historyRevision !== pending.revision) {
+        if ((await sessionFileStamp(filePath)) !== staged.previousStamp)
+          throw new SessionHistoryChangedError();
+        requireRestoredFiles(restoreToTurn(sessionId, pending.turn, undefined, pending.revision));
+        await this.publishSnapshot(filePath, JSON.stringify(snapshot));
+      }
+      acknowledgeCheckpointRewind(sessionId, pending.revision);
+    }
+    // A missing receipt means the process stopped before touching files or
+    // after it acknowledged a fully published rewind.
+    await fsPromises.rm(stagedPath, { force: true });
   }
 
   private catalogPath(): string {
@@ -466,6 +916,7 @@ export class SessionMemory {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+      await fsPromises.rm(`${filePath}.rewind`, { force: true });
       // Top10 follow-up C5: the session's transcript sidecar must go too —
       // it used to survive as an orphan that listSessions never showed but
       // resume-adjacent tooling could still stumble over.
@@ -504,11 +955,10 @@ export class SessionMemory {
     // A deleted session's cached last-written object must go too, or a later
     // save would resurrect its createdAt/version from the stale cache.
     this.lastSaved.delete(sessionId);
+    this.historyRevisions.delete(sessionId);
     releaseSessionGoal(sessionId);
     try {
-      fs.unlinkSync(
-        path.join(path.dirname(this.sessionsDir), "session-runtime", `${sessionId}.json`),
-      );
+      deleteSessionRuntime(this.workspaceRoot, sessionId);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         console.warn(`Could not delete session runtime: ${String(error)}`);
@@ -642,57 +1092,72 @@ export class SessionMemory {
     });
   }
 
-  async save(
+  async assertCurrentHistory(sessionId: string): Promise<void> {
+    const revision = this.historyRevisions.get(sessionId);
+    const cached = this.lastSaved.get(sessionId);
+    const filePath = this.sessionPath(sessionId);
+    const stamp = await sessionFileStamp(filePath);
+    if (
+      stamp !== undefined &&
+      cached?.fileStamp === stamp &&
+      cached.data.historyRevision === revision &&
+      !fs.existsSync(`${filePath}.rewind`)
+    )
+      return;
+    const current = await this.load(sessionId);
+    if (current?.historyRevision !== revision) throw new SessionHistoryChangedError();
+  }
+
+  async save(sessionId: string, messages: Message[], options?: SessionSaveOptions): Promise<void> {
+    await this.enqueueSave(sessionId, messages, options);
+  }
+
+  /** Validate what the caller saw before replacing history and fencing older writers. */
+  async rewriteHistory(
+    sessionId: string,
+    observed: Message[],
+    messages: Message[],
+    files?: RewindTarget,
+  ): Promise<RestoreResult | undefined> {
+    return this.enqueueSave(sessionId, messages, {
+      taskState: "paused",
+      waitForLock: true,
+      rewrite: { observed: [...observed], files },
+    });
+  }
+
+  private enqueueSave(
     sessionId: string,
     messages: Message[],
-    options?: {
-      completed?: boolean;
-      taskState?: TaskState;
-      lastTerminalReason?: string;
-      name?: string;
-      /**
-       * Final-save marker (review fix "退出时最后一次保存被静默跳过"):
-       * wait out a competing process's lock instead of skipping — there is
-       * no "next save" after an exit. On unrecoverable lock failure the save
-       * rejects so the exit path reports it.
-       */
-      waitForLock?: boolean;
-    },
-  ): Promise<void> {
-    // Snapshot semantics, for real this time (Top10 follow-up C1): capture a
-    // SHALLOW COPY at enqueue time. The comment always claimed "each link
-    // captures its own messages snapshot", but the queued closure held the
-    // LIVE array reference — a save waiting behind a slow lock serialized
-    // whatever the array had become by then (post-truncation /post-rewind
-    // state stamped with the wrong taskState), not the moment it was asked.
+    options?: SessionSaveRequest,
+  ): Promise<RestoreResult | undefined> {
+    // A queued save keeps the messages and revision it was requested with.
     const snapshot = [...messages];
-    // Chain onto the tail of any in-flight save.
-    const next = this.saveChain.then(() => this.saveSerialized(sessionId, snapshot, options));
-    // Swallow rejection on the chain itself so a failing save doesn't poison
-    // subsequent ones; the caller still sees the rejection via `next`.
-    this.saveChain = next.catch(() => undefined);
+    const revision = this.historyRevisions.get(sessionId);
+    const next = this.saveChain.then(() =>
+      this.saveSerialized(sessionId, snapshot, revision, options),
+    );
+    this.saveChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 
   private async saveSerialized(
     sessionId: string,
     messages: Message[],
-    options:
-      | {
-          completed?: boolean;
-          taskState?: TaskState;
-          lastTerminalReason?: string;
-          name?: string;
-          waitForLock?: boolean;
-        }
-      | undefined,
-  ): Promise<void> {
+    revision: string | undefined,
+    options: SessionSaveRequest | undefined,
+  ): Promise<RestoreResult | undefined> {
     this.ensureDir();
 
     const filePath = this.sessionPath(sessionId);
     const now = new Date().toISOString();
 
     let data: SessionData;
+    let writtenStamp: string | undefined;
+    let restoreResult: RestoreResult | undefined;
     let release: (() => Promise<void>) | undefined;
     try {
       // Cross-process lock (Top10 #9): saveChain only serializes saves WITHIN
@@ -712,25 +1177,7 @@ export class SessionMemory {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       }
       try {
-        release = await lockfile.lock(filePath, {
-          retries: options?.waitForLock
-            ? // Exit-path save (review fix "退出时最后一次保存被静默跳过"): a
-              // competing process may hold the lock for a while — wait it out
-              // instead of skipping, because there is no "next save" coming.
-              { retries: 100, minTimeout: 50, maxTimeout: 500 }
-            : { retries: 5, minTimeout: 50, maxTimeout: 200 },
-          stale: 10000,
-          // proper-lockfile's DEFAULT onCompromised throws synchronously from
-          // a timer when another process steals a lock it deems stale — an
-          // uncaughtException that would kill the CLI (review follow-up M3).
-          // Degrade to a warning: our write may interleave, but the atomic
-          // tmp+rename still guarantees readers never see a torn file.
-          onCompromised: (err: Error) => {
-            console.warn(
-              `session-memory: cross-process lock for ${sessionId} was compromised: ${err.message}`,
-            );
-          },
-        });
+        release = await this.lockSession(sessionId, options?.waitForLock === true);
       } catch (lockError) {
         // Lock budget exhausted (another process holds it — the exact
         // dual-terminal case the lock exists for) or lockfile I/O failure.
@@ -753,9 +1200,10 @@ export class SessionMemory {
         }
         return;
       }
+      if (fs.existsSync(`${filePath}.rewind`)) await this.finishPendingRewind(sessionId, filePath);
 
       // P2: prefer the in-memory last-written object over re-loading (and
-      // re-parsing) the whole session file — but only when the on-disk mtime
+      // re-parsing) the whole session file — but only when the on-disk metadata
       // still matches what we wrote (checked INSIDE the lock). A mismatch
       // means another process saved this session since; re-read the disk
       // state as the base (preserving the original createdAt) and surface the
@@ -768,50 +1216,46 @@ export class SessionMemory {
       // intentional truncation like /rewind) must overwrite.
       let foreignWrite = false;
       if (cached) {
-        const diskMtime = await fsPromises.stat(filePath).then(
-          (s) => s.mtimeMs,
-          () => undefined,
-        );
-        if (diskMtime !== undefined && diskMtime === cached.mtimeMs) {
+        const stamp = await sessionFileStamp(filePath);
+        if (stamp !== undefined && stamp === cached.fileStamp) {
           existing = cached.data;
         } else {
-          existing = await this.load(sessionId);
+          existing = await this.readSession(sessionId);
           foreignWrite = true;
           if (!this.warnedDivergence.has(sessionId)) {
             this.warnedDivergence.add(sessionId);
             console.warn(
-              `session-memory: session ${sessionId} was modified by another process since this instance last saved it; merging both writers' messages (ours appended after the disk side). Avoid resuming the same session in two terminals.`,
+              `session-memory: session ${sessionId} was modified by another process since this instance last saved it; merging both writers' messages. Avoid resuming the same session in two terminals.`,
             );
           }
         }
       } else {
-        existing = await this.load(sessionId);
+        existing = await this.readSession(sessionId);
         // No cached write of ours: anything on disk came from somewhere else
         // (a resume's origin or another terminal) — treat as foreign so a
         // forked history is merged, while a plain resume (ours a superset)
         // degrades to the no-op overwrite.
         foreignWrite = existing !== null;
       }
-      // Review fix ("双终端互相覆盖丢消息"): when the on-disk history is not
-      // a prefix of ours (another terminal saved since our base), our
-      // snapshot is a FORK, not a superset. Replace the old wholesale
-      // `messages` overwrite with a common-prefix merge: the disk side's
-      // newer messages survive, and ours continue after them. Same-writer
-      // saves (incl. intentional truncations like /rewind) still overwrite.
-      let messagesOut = messages;
-      if (foreignWrite && existing && existing.messages.length > 0) {
-        const theirs = existing.messages;
-        let common = 0;
-        while (
-          common < messages.length &&
-          common < theirs.length &&
-          JSON.stringify(messages[common]) === JSON.stringify(theirs[common])
-        )
-          common++;
-        if (theirs.length > common) {
-          messagesOut = [...theirs, ...messages.slice(common)];
-        }
+      if (existing?.historyRevision !== revision) throw new SessionHistoryChangedError();
+      if (options?.rewrite) {
+        const observed = options.rewrite.observed;
+        const ownBaseline =
+          !foreignWrite && cached && cached.data.messages === cached.localMessages;
+        if (existing && !ownBaseline && !messagePositions(observed, existing.messages))
+          throw new SessionHistoryChangedError();
       }
+      // The local caller never received the other writer's messages. Its next
+      // save still needs a merge even when nobody has written since our merge.
+      const messagesOut =
+        !options?.rewrite &&
+        existing &&
+        (foreignWrite || (cached && cached.localMessages !== cached.data.messages))
+          ? orderCheckpointTurns(
+              mergeSessionMessages(existing.messages, messages, cached?.localMessages),
+              sessionId,
+            )
+          : messages;
 
       const name = options?.name ?? this.pendingNames.get(sessionId) ?? undefined;
       const pullRequest = this.pendingPullRequests.get(sessionId);
@@ -848,6 +1292,34 @@ export class SessionMemory {
         };
       }
 
+      if (options?.rewrite) {
+        data.historyRevision = crypto.randomUUID();
+        data.completed = false;
+        delete data.lastTerminalReason;
+      }
+
+      if (options?.scheduledInputKey) {
+        if (
+          !messagesOut.some(
+            (message) =>
+              message.role === "user" && message.scheduledInputKey === options.scheduledInputKey,
+          )
+        )
+          throw new Error("Scheduled input is missing from the session messages");
+        const acceptedAt = Date.now();
+        const cutoff = acceptedAt - SCHEDULE_INPUT_RETENTION_MS;
+        const receipts = new Map(
+          Array.isArray(data.acceptedScheduledInputs)
+            ? data.acceptedScheduledInputs.filter(
+                (entry) =>
+                  Array.isArray(entry) && typeof entry[0] === "string" && entry[1] >= cutoff,
+              )
+            : [],
+        );
+        receipts.set(options.scheduledInputKey, acceptedAt);
+        data.acceptedScheduledInputs = [...receipts];
+      }
+
       // No pretty-print: halves the serialized size of a message-heavy session.
       const json = JSON.stringify(data);
 
@@ -855,31 +1327,49 @@ export class SessionMemory {
       // truncated file if the process is killed (Ctrl+C / OOM) mid-write;
       // rename is atomic on the same filesystem, so readers always see either
       // the old or the new complete file, never a partial one.
-      const tmpPath = `${filePath}.${process.pid}.tmp`;
-      await fsPromises.writeFile(tmpPath, json, "utf-8");
-      await renameWithRetry(tmpPath, filePath);
+      const rewindTarget = options?.rewrite?.files;
+      if (rewindTarget && data.historyRevision) {
+        if (readCheckpointRewind(sessionId, this.workspaceRoot))
+          throw new Error("A file rewind is pending without its staged conversation.");
+        const staged: StagedSessionRewind = {
+          previousStamp: await sessionFileStamp(filePath),
+          snapshot: data,
+        };
+        await this.publishSnapshot(`${filePath}.rewind`, JSON.stringify(staged));
+        restoreResult = requireRestoredFiles(
+          restoreToTurn(
+            sessionId,
+            rewindTarget.turn,
+            rewindTarget.visibleThrough,
+            data.historyRevision,
+          ),
+        );
+      }
+      await this.publishSnapshot(filePath, json);
+      if (rewindTarget && data.historyRevision) {
+        try {
+          acknowledgeCheckpointRewind(sessionId, data.historyRevision);
+          await fsPromises.rm(`${filePath}.rewind`, { force: true });
+        } catch (error) {
+          console.warn(`Session rewind cleanup failed: ${String(error)}`);
+        }
+      }
       try {
-        saveSessionRuntime(path.dirname(path.dirname(this.sessionsDir)), sessionId);
+        saveSessionRuntime(
+          path.dirname(path.dirname(this.sessionsDir)),
+          sessionId,
+          options?.scheduledInputKey,
+        );
       } catch (error) {
         console.warn(`Session runtime save failed: ${String(error)}`);
       }
-      // Record the mtime we just produced — the divergence check above
-      // compares against it on the next save.
-      const writtenMtime = await fsPromises.stat(filePath).then(
-        (s) => s.mtimeMs,
-        () => Date.now(),
-      );
-      // delete-then-set so Map insertion order tracks recency (LRU), then
-      // bound the cache (Top10 follow-up C3): an unbounded Map pinned the
-      // FULL message arrays of every session this process ever saved — a
-      // long-running multi-resume process leaked the whole history set.
-      this.lastSaved.delete(sessionId);
-      this.lastSaved.set(sessionId, { data, mtimeMs: writtenMtime });
-      while (this.lastSaved.size > LAST_SAVED_CACHE_MAX) {
-        const oldest = this.lastSaved.keys().next().value;
-        if (oldest === undefined) break;
-        this.lastSaved.delete(oldest);
-      }
+      this.historyRevisions.set(sessionId, data.historyRevision);
+      writtenStamp = await sessionFileStamp(filePath);
+      this.rememberSnapshot(sessionId, {
+        data,
+        localMessages: messages,
+        fileStamp: writtenStamp,
+      });
     } finally {
       if (release) {
         await release().catch(() => {
@@ -895,18 +1385,22 @@ export class SessionMemory {
     // session critical section short, and the lock spans the catalog's whole
     // read-modify-write (review follow-up M3).
     try {
-      const preview = firstUserPreview(messages);
-      if (preview && this.lastPreviewWritten.get(sessionId) !== preview) {
-        await this.updateCatalog((catalog) => {
+      const preview = firstUserPreview(data.messages);
+      if ((preview || options?.rewrite) && this.lastPreviewWritten.get(sessionId) !== preview) {
+        let published = false;
+        await this.updateCatalog(async (catalog) => {
+          if ((await sessionFileStamp(filePath)) !== writtenStamp) return false;
           catalog[sessionId] = { ...(catalog[sessionId] ?? {}), preview };
+          published = true;
           return true;
         });
-        this.lastPreviewWritten.set(sessionId, preview);
+        if (published) this.lastPreviewWritten.set(sessionId, preview);
       }
     } catch (error) {
       // Catalog update is best-effort; don't fail the save if it errors
       console.warn("session-memory: failed to update catalog preview:", error);
     }
+    return restoreResult;
   }
 
   /**
@@ -973,6 +1467,19 @@ export class SessionMemory {
    */
   async load(sessionId: string): Promise<SessionData | null> {
     const filePath = this.sessionPath(sessionId);
+    if (fs.existsSync(`${filePath}.rewind`)) {
+      const release = await this.lockSession(sessionId, true);
+      try {
+        await this.finishPendingRewind(sessionId, filePath);
+      } finally {
+        await release().catch(() => undefined);
+      }
+    }
+    return this.readSession(sessionId);
+  }
+
+  private async readSession(sessionId: string): Promise<SessionData | null> {
+    const filePath = this.sessionPath(sessionId);
     try {
       const raw = await fsPromises.readFile(filePath, "utf-8");
       const data = JSON.parse(raw);
@@ -1026,22 +1533,19 @@ export class SessionMemory {
    */
   async loadForResume(sessionId: string): Promise<SessionData | null> {
     const filePath = this.sessionPath(sessionId);
-    const before = await fsPromises.stat(filePath).then(
-      (s) => s.mtimeMs,
-      () => undefined,
-    );
+    const before = await sessionFileStamp(filePath);
     const data = await this.load(sessionId);
     if (!data) return null;
-    const after = await fsPromises.stat(filePath).then(
-      (s) => s.mtimeMs,
-      () => undefined,
-    );
-    // If a writer raced the read, stay conservative: save() will treat the
-    // disk as foreign and merge rather than adopting an uncertain baseline.
-    if (before !== undefined && before === after) {
-      this.lastSaved.delete(sessionId);
-      this.lastSaved.set(sessionId, { data, mtimeMs: after });
-    }
+    const after = await sessionFileStamp(filePath);
+    this.historyRevisions.set(sessionId, data.historyRevision);
+    // Keep what the caller read even if a concurrent write made the file stamp
+    // uncertain. In that case the next save re-reads the disk under its lock.
+    const localMessages = data.messages.slice();
+    this.rememberSnapshot(sessionId, {
+      data: { ...data, messages: localMessages },
+      localMessages,
+      fileStamp: before === after ? after : undefined,
+    });
     return data;
   }
 

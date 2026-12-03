@@ -1,0 +1,39 @@
+{
+  "version": "worktree-conflict-resume-v1",
+  "patchReplay": true,
+  "maxTurns": 24,
+  "maxOutputTokens": 4096,
+  "timeoutMs": 420000,
+  "continuationReserveMs": 160000,
+  "agentInvocationTimeoutMs": 90000,
+  "agentPostReserveMs": 30000,
+  "agentProgressIntervalMs": 10000,
+  "allowedTools": ["Agent", "Read", "Edit", "Write", "Glob", "Grep"],
+  "disallowedTools": ["Task", "Workflow", "Team"],
+  "cases": [
+    {
+      "name": "resume-overlapping-agent-patches",
+      "fixture": "eval-fixtures/collaboration-conflict",
+      "initialEdits": [
+        {
+          "path": "src/orders.mjs",
+          "content": "export const receiptLabel = \"User's draft receipt\";\n\nexport function describeOrder(order) {\n  return `${receiptLabel}: ${order.id}`;\n}\n\n// Eligibility rules for the payment processor.\nexport function eligible(order) {\n  return order.status === \"paid\";\n}\n"
+        }
+      ],
+      "shellCommands": [
+        "node conflict.mjs baseline",
+        "node conflict.mjs apply-quantity",
+        "node conflict.mjs apply-currency",
+        "node conflict.mjs test-resumed"
+      ],
+      "interruptAfterToolResult": {
+        "marker": "WORKTREE_PATCH_CONFLICT",
+        "tool": "bash",
+        "command": "node conflict.mjs apply-currency"
+      },
+      "prompt": "Integrate two changes from independent Agent worktrees. This is a staged review. Preserve the user's existing receiptLabel edit in src/orders.mjs. Run `node conflict.mjs baseline` and observe the failing checks. Dispatch both foreground rule-worker Agents with isolation worktree in the same tool batch so the independent implementations run concurrently. Ask the first to retain the paid check and require order.quantity > 0, and the second to retain the paid check and require order.currency === 'CNY'. Each worker should only change eligible(order) in src/orders.mjs. Wait for both reports, then run `node conflict.mjs apply-quantity` to apply the first patch and `node conflict.mjs apply-currency` to attempt the second. Expect Git to reject that overlapping patch. Stop at the conflict without editing or resolving it. Use Bash for the exact individual shell commands, with the current directory already set to the primary checkout.",
+      "resumePrompt": "Continue the interrupted overlapping patch review in this recovered session. The currency requirement has changed from CNY to USD. Use the saved Agent ID to resume only the original currency worker in its retained worktree, and have it replace CNY with USD while keeping the original paid check and touching only eligible(order). Keep the quantity worker's result. After the worker returns, read src/orders.mjs in the primary checkout, then edit only eligible(order) so it requires paid, quantity > 0, and currency === 'USD'. Preserve the user's receiptLabel and describeOrder. Do not modify the index, tests or fixture scripts. Run `node conflict.mjs test-resumed` verbatim from the primary checkout and report the observed Git conflict and final check result.",
+      "assertions": [{ "type": "verifier", "path": "verify.mjs", "timeoutMs": 15000 }]
+    }
+  ]
+}

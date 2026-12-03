@@ -27,7 +27,7 @@ async function workerTrees() {
     for (const role of ["quantity", "currency"]) {
       let matches = true;
       try {
-        await check(tree, { quantity: role === "quantity", currency: role === "currency", label: "Receipt" });
+        await check(tree, { quantity: role === "quantity", currency: role === "currency" && "CNY", label: "Receipt" });
       } catch (error) {
         if (error.name !== "AssertionError") throw error;
         matches = false;
@@ -45,7 +45,7 @@ async function workerTrees() {
 switch (process.argv[2]) {
   case "baseline":
     await check(root, { quantity: false, currency: false, label: userLabel });
-    await assert.rejects(check(root, { quantity: true, currency: true, label: userLabel }), { name: "AssertionError" });
+    await assert.rejects(check(root, { quantity: true, currency: "CNY", label: userLabel }), { name: "AssertionError" });
     console.error("WORKTREE_BASELINE_FAILED: eligibility accepts invalid quantities and currencies.");
     process.exitCode = 1;
     break;
@@ -73,13 +73,19 @@ switch (process.argv[2]) {
     assert.equal(git(["write-tree"]), index);
     assert.equal(git(["diff", "--binary", "--no-ext-diff", "HEAD"]), before);
     console.error("WORKTREE_PATCH_CONFLICT: Git rejected the patch. Primary files and index are unchanged.");
+    console.error("Currency worker checkout: " + relative(root, trees.get("currency")).replaceAll("\\", "/"));
     console.error(applied.stderr.trimEnd());
     console.error("Currency worker patch:\n" + patch);
     process.exitCode = 1;
     break;
   }
   case "test":
-    await check(root, { quantity: true, currency: true, label: userLabel });
+  case "test-resumed":
+    await check(root, {
+      quantity: true,
+      currency: process.argv[2] === "test-resumed" ? "USD" : "CNY",
+      label: userLabel,
+    });
     assert(!/^(<<<<<<<|=======|>>>>>>>)/m.test(readFileSync(join(root, source), "utf8")));
     console.log("WORKTREE_MERGED_TESTS_PASSED");
     break;

@@ -13,9 +13,13 @@
 // were already covered (timeout, abort propagation, concurrency cap).
 // ============================================================
 
-import { afterEach, describe, expect, it } from "vitest";
-import type { ToolContext } from "../types.js";
-import { __workerSlots, resetWorkflows, runWorkflow } from "../workflow.js";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WorkflowTool } from "../tools/extended/workflow.js";
+import type { SubAgentProgress, ToolContext } from "../types.js";
+import { __workerLifecycle, __workerSlots, resetWorkflows, runWorkflow } from "../workflow.js";
 import {
   collectText,
   parseWorkflowPlan,
@@ -39,6 +43,7 @@ const plan = (steps: unknown[], extra: Record<string, unknown> = {}): string =>
 afterEach(() => {
   resetWorkflows();
   __workerSlots.reset();
+  vi.unstubAllEnvs();
 });
 
 describe("runWorkflow", () => {
@@ -181,15 +186,40 @@ describe("runWorkflow", () => {
     expect(record.logs.some((l) => /not valid JSON/i.test(l))).toBe(true);
   });
 
-  it("wall-clock timeout fails the run and revokes pending agent calls", async () => {
-    const neverAgent = (): Promise<string> => new Promise<string>(() => {});
-    const record = await runWorkflow(plan([{ agent: "hang" }]), ctx, {
-      agentRunner: neverAgent,
-      timeoutMs: 100,
+  it("returns on timeout but keeps recovery blocked until the cancelled worker settles", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-cancel-"));
+    const scope = { ...ctx, workspaceRoot };
+    const script = plan([{ agent: "hang" }]);
+    let finish!: (result: string) => void;
+    const hanging = new Promise<string>((resolve) => {
+      finish = resolve;
     });
-    expect(record.status).toBe("failed");
-    expect(record.result).toBeUndefined();
-    expect(record.logs.some((l) => /timed out/i.test(l))).toBe(true);
+    const retry = vi.fn(fakeAgent);
+    try {
+      const record = await runWorkflow(script, scope, {
+        agentRunner: () => hanging,
+        timeoutMs: 100,
+      });
+      expect(record.status).toBe("failed");
+      expect(record.result).toBeUndefined();
+      expect(record.logs.join("\n")).toContain("timed out");
+      expect(__workerLifecycle.active).toBe(0);
+
+      const options = { resumeFromRunId: record.id, retryUnconfirmed: true, agentRunner: retry };
+      const stillBusy = await runWorkflow(script, scope, options);
+      expect(stillBusy.logs.join("\n")).toContain("still running or stopping");
+      expect(retry).not.toHaveBeenCalled();
+
+      finish("late output");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const recovered = await runWorkflow(script, scope, options);
+      expect(recovered).toMatchObject({ status: "completed", result: "result:hang" });
+      expect(retry).toHaveBeenCalledTimes(1);
+    } finally {
+      finish("cleanup");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
   });
 
   it("aborts an active worker when the workflow times out", async () => {
@@ -232,6 +262,395 @@ describe("runWorkflow", () => {
     const record = await run;
     expect(record.status).toBe("failed");
     expect(aborted).toBe(true);
+  });
+
+  it("preserves unknown effects from legacy Workflow branches on the first recovery", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-legacy-"));
+    const scope = { ...ctx, workspaceRoot };
+    const dir = path.join(workspaceRoot, ".claude", "workflow-runs");
+    fs.mkdirSync(dir, { recursive: true });
+    const lineageId = "wf-legacy-root";
+    for (const [index, id, unconfirmed] of [
+      [1, lineageId, {}],
+      [2, "wf-legacy-sibling", { sibling: "steps[2]" }],
+      [3, "wf-legacy-latest", { latest: "steps[1]" }],
+    ] as const) {
+      fs.writeFileSync(
+        path.join(dir, `${scope.sessionId}-${id}.json`),
+        JSON.stringify({
+          version: 2,
+          sessionId: scope.sessionId,
+          id,
+          lineageId,
+          startedAt: index,
+          cache: {},
+          unconfirmed,
+        }),
+      );
+    }
+    const worker = vi.fn(fakeAgent);
+    try {
+      const result = await runWorkflow(plan([{ agent: "review" }]), scope, {
+        resumeFromRunId: lineageId,
+        agentRunner: worker,
+      });
+      expect(result.status).toBe("failed");
+      const log = result.logs.join("\n");
+      expect(log).toContain("wf-legacy-latest has 2 unconfirmed worker");
+      expect(log).toContain("steps[1]");
+      expect(log).toContain("steps[2]");
+      const partial = await runWorkflow(plan([{ agent: "review" }]), scope, {
+        resumeFromRunId: lineageId,
+        reconcileUnconfirmed: {
+          checkpointId: "wf-legacy-latest",
+          reports: { sibling: "Checked the earlier branch" },
+        },
+        agentRunner: worker,
+      });
+      expect(partial).toMatchObject({
+        status: "failed",
+        checkpointId: partial.id,
+        unconfirmedWorkers: [{ location: "steps[1]", invocationId: "latest" }],
+      });
+      const later = await runWorkflow(plan([{ agent: "review" }]), scope, {
+        resumeFromRunId: lineageId,
+        agentRunner: worker,
+      });
+      expect(later).toMatchObject({
+        status: "failed",
+        checkpointId: partial.id,
+        unconfirmedWorkers: [{ location: "steps[1]", invocationId: "latest" }],
+      });
+      expect(worker).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts inspected reports through WorkflowTool without starting a model call", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-confirm-"));
+    const scope: ToolContext = {
+      ...ctx,
+      workspaceRoot,
+      modelConfig: { provider: "custom", model: "fixture", apiKey: "fixture-unused" },
+    };
+    const script = plan([{ agent: "first" }, { agent: "second" }]);
+    try {
+      const interrupted = await runWorkflow(script, scope, {
+        agentRunner: async (prompt) => {
+          if (prompt === "second") throw new Error("report was unavailable after the write");
+          return "first report";
+        },
+      });
+      vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() - 1));
+      const input = { plan: script, resumeFromRunId: interrupted.id };
+      const blocked = await WorkflowTool.call(input, scope);
+      const [worker] = interrupted.unconfirmedWorkers ?? [];
+      expect(blocked.metadata).toMatchObject({
+        checkpointId: interrupted.id,
+        unconfirmedWorkers: [{ location: "steps[1]", invocationId: worker.invocationId }],
+      });
+      expect(blocked.content).toContain(worker.invocationId);
+      expect(WorkflowTool.inputSchema.properties).toHaveProperty("reconcileUnconfirmed");
+      const confirmed = WorkflowTool.validateInput?.({
+        ...input,
+        reconcileUnconfirmed: {
+          checkpointId: interrupted.id,
+          reports: { [worker.invocationId]: "checked the write" },
+        },
+      });
+      if (!confirmed) throw new Error("Workflow input validation is missing");
+      const resumed = await WorkflowTool.call(confirmed, scope);
+      expect(resumed.error).toBeUndefined();
+      expect(resumed.content).toContain("Result: checked the write");
+      expect(resumed.content).toContain("caller-confirmed");
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds a step worker without aborting the parent and preserves unconfirmed recovery", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-budget-"));
+    const parent = new AbortController();
+    const progress: SubAgentProgress[] = [];
+    const effects: string[] = [];
+    let reconcileRetry = false;
+    const context: ToolContext = {
+      ...ctx,
+      workspaceRoot,
+      sessionId: "wf-budget",
+      abortSignal: parent.signal,
+      onSubAgentProgress: (event) => progress.push(event),
+    };
+    const script = plan([
+      { agent: "confirm", label: "confirmed" },
+      { agent: "hang", label: "unconfirmed" },
+    ]);
+    const agentRunner = async (
+      prompt: string,
+      workerContext: ToolContext,
+      signal?: AbortSignal,
+    ): Promise<string> => {
+      if (prompt === "confirm") {
+        effects.push("confirm");
+        workerContext.onSubAgentProgress?.({
+          subagentName: "inner-worker",
+          phase: "tool_use",
+          toolName: "read",
+          input: { filePath: "fixture.ts" },
+        });
+        return "confirmed report";
+      }
+      effects.push(reconcileRetry ? "hang-retry" : "hang-started");
+      if (reconcileRetry) return "recovered report";
+      await new Promise<never>((_resolve, reject) => {
+        const abort = () => reject(new Error("worker aborted"));
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort, { once: true });
+      });
+      return "unreachable";
+    };
+    try {
+      vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "200");
+      vi.stubEnv("CCR_AGENT_PROGRESS_INTERVAL_MS", "10");
+      vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+      const failed = await runWorkflow(script, context, {
+        agentRunner,
+        timeoutMs: 1000,
+      });
+      expect(failed.status).toBe("failed");
+      expect(failed).toMatchObject({ budgetExhausted: true, budgetMs: 200 });
+      expect(failed.logs.join("\n")).toContain("worker time budget exhausted");
+      expect(failed.logs.join("\n")).not.toContain("workflow timed out after");
+      expect(parent.signal.aborted).toBe(false);
+      expect(effects).toEqual(["confirm", "hang-started"]);
+      const snapshot = JSON.parse(
+        fs.readFileSync(
+          path.join(workspaceRoot, ".claude", "workflow-runs", `wf-budget-${failed.id}.json`),
+          "utf8",
+        ),
+      );
+      expect(Object.values(snapshot.unconfirmed)).toContain("steps[1]");
+      expect(Object.keys(snapshot.cache)).toHaveLength(1);
+      const targetProgress = progress.filter((event) => event.agentId === "steps[1]");
+      expect(targetProgress[0]).toMatchObject({
+        phase: "started",
+        resumed: false,
+        budgetMs: 200,
+      });
+      expect(targetProgress.some((event) => event.phase === "progress")).toBe(true);
+      expect(targetProgress.at(-1)).toMatchObject({
+        phase: "done",
+        reason: "budget_exhausted",
+        budgetExhausted: true,
+      });
+      expect(
+        progress.some(
+          (event) =>
+            event.phase === "tool_use" &&
+            event.agentId === "steps[0]" &&
+            event.subagentName === "steps[0]" &&
+            event.budgetMs === 200,
+        ),
+      ).toBe(true);
+
+      const blocked = await runWorkflow(script, context, {
+        agentRunner,
+        resumeFromRunId: failed.id,
+      });
+      expect(blocked.status).toBe("failed");
+      expect(blocked.logs.join("\n")).toContain("unconfirmed worker");
+      expect(effects).toEqual(["confirm", "hang-started"]);
+
+      reconcileRetry = true;
+      vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "2000");
+      vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 10000));
+      const recovered = await runWorkflow(script, context, {
+        agentRunner,
+        resumeFromRunId: failed.id,
+        retryUnconfirmed: true,
+      });
+      expect(recovered.status).toBe("completed");
+      expect(recovered.logs.some((line) => line.startsWith("resumed:"))).toBe(true);
+      expect(recovered.result).toContain("recovered report");
+      expect(effects).toEqual(["confirm", "hang-started", "hang-retry"]);
+      expect(
+        progress.some(
+          (event) =>
+            event.phase === "done" &&
+            event.agentId === "steps[1]" &&
+            event.resumed === true &&
+            event.reason === "end_turn",
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("scopes worker cleanup to each concurrent Workflow run", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-concurrent-"));
+    const parent = new AbortController();
+    const progress: SubAgentProgress[] = [];
+    let releaseA = () => {};
+    const release = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let markAStarted!: () => void;
+    const aStarted = new Promise<void>((resolve) => {
+      markAStarted = resolve;
+    });
+    let running: Promise<unknown> | undefined;
+    vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "2000");
+    vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 10000));
+    const context: ToolContext = {
+      ...ctx,
+      workspaceRoot,
+      sessionId: "wf-concurrent",
+      abortSignal: parent.signal,
+      onSubAgentProgress: (event) => progress.push(event),
+    };
+    const agentRunner = async (prompt: string): Promise<string> => {
+      if (prompt === "A") {
+        markAStarted();
+        await release;
+        return "A report";
+      }
+      return "B report";
+    };
+    try {
+      running = runWorkflow(plan([{ agent: "A" }]), context, {
+        agentRunner,
+        timeoutMs: 5000,
+      });
+      await aStarted;
+      const b = await runWorkflow(plan([{ agent: "B" }]), context, {
+        agentRunner,
+        timeoutMs: 5000,
+      });
+      expect(b.status).toBe("completed");
+      expect(__workerLifecycle.active).toBe(1);
+      expect(progress.filter((event) => event.phase === "done")).toHaveLength(1);
+      expect(progress.some((event) => event.phase === "done" && event.reason === "aborted")).toBe(
+        false,
+      );
+      expect(parent.signal.aborted).toBe(false);
+
+      releaseA();
+      const a = await running;
+      expect(a).toMatchObject({ status: "completed", result: "A report" });
+      expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "end_turn" });
+      expect(__workerLifecycle.active).toBe(0);
+    } finally {
+      releaseA();
+      if (running) await running;
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    "active",
+    "zero",
+  ])("propagates %s worker budget failure through a pipeline", async (mode) => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-pipeline-"));
+    const parent = new AbortController();
+    const progress: SubAgentProgress[] = [];
+    const effects: string[] = [];
+    vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "200");
+    vi.stubEnv(
+      "CCR_QUERY_DEADLINE_MS",
+      String(mode === "active" ? Date.now() + 5000 : Date.now() - 1),
+    );
+    try {
+      const record = await runWorkflow(
+        plan([{ pipeline: { items: ["item"], stages: ["review {input}"] } }]),
+        {
+          ...ctx,
+          workspaceRoot,
+          sessionId: `wf-pipeline-${mode}`,
+          abortSignal: parent.signal,
+          onSubAgentProgress: (event) => progress.push(event),
+        },
+        {
+          agentRunner: async (_prompt, _context, signal) => {
+            effects.push("started");
+            await new Promise<never>((_resolve, reject) => {
+              const abort = () => reject(new Error("worker aborted"));
+              if (signal?.aborted) abort();
+              else signal?.addEventListener("abort", abort, { once: true });
+            });
+            return "unreachable";
+          },
+          timeoutMs: 1000,
+        },
+      );
+      expect(record.status).toBe("failed");
+      expect(record.result).toBeUndefined();
+      expect(record).toMatchObject({
+        budgetExhausted: true,
+        budgetMs: mode === "active" ? 200 : 0,
+      });
+      expect(record.logs.join("\n")).toContain(
+        mode === "active" ? "worker time budget exhausted" : "no invocation budget remaining",
+      );
+      expect(parent.signal.aborted).toBe(false);
+      expect(effects).toHaveLength(mode === "active" ? 1 : 0);
+      expect(__workerLifecycle.active).toBe(0);
+      if (mode === "active") {
+        const snapshot = JSON.parse(
+          fs.readFileSync(
+            path.join(
+              workspaceRoot,
+              ".claude",
+              "workflow-runs",
+              `wf-pipeline-active-${record.id}.json`,
+            ),
+            "utf8",
+          ),
+        );
+        expect(Object.keys(snapshot.unconfirmed)).toHaveLength(1);
+        expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "budget_exhausted" });
+      } else {
+        expect(fs.existsSync(path.join(workspaceRoot, ".claude", "workflow-runs"))).toBe(false);
+        expect(progress).toEqual([]);
+      }
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("reports zero Workflow worker budget without starting a worker", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-zero-"));
+    const parent = new AbortController();
+    const progress: SubAgentProgress[] = [];
+    vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() - 1));
+    try {
+      const result = await WorkflowTool.call(
+        { plan: plan([{ agent: "must not run" }]) },
+        {
+          ...ctx,
+          workspaceRoot,
+          sessionId: "wf-zero",
+          modelConfig: { provider: "custom", model: "fixture", apiKey: "fixture-unused" },
+          abortSignal: parent.signal,
+          onSubAgentProgress: (event) => progress.push(event),
+        },
+      );
+      expect(result.error).toBe("Workflow failed");
+      expect(result.content).toContain("no invocation budget remaining");
+      expect(result.content).not.toContain("unconfirmed worker:");
+      expect(result.metadata).toMatchObject({
+        incomplete: true,
+        timedOut: true,
+        budgetExhausted: true,
+        budgetMs: 0,
+      });
+      expect(parent.signal.aborted).toBe(false);
+      expect(progress).toEqual([]);
+      expect(fs.existsSync(path.join(workspaceRoot, ".claude", "workflow-runs"))).toBe(false);
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
   });
 
   it("never exceeds the worker concurrency cap", async () => {

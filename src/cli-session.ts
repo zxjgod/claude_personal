@@ -172,7 +172,8 @@ export async function initSession(deps: {
   // re-stating the same PR is a no-op, and re-stating a DIFFERENT one is the
   // user deliberately re-pointing the session at that PR.
   if (pullRequest) persistence.setSessionPullRequest(sessionId, pullRequest);
-  if (!cliArgs.forkSession) restoreSessionRuntime(workspaceRoot, sessionId);
+  // A fork has a fresh ID and binds its own empty runtime storage.
+  restoreSessionRuntime(workspaceRoot, sessionId, !cliArgs.noSessionPersistence);
   bindCheckpointSession(session.id, workspaceRoot);
   const recordTranscript: SessionState["recordTranscript"] = (entry) => {
     transcript.append(session.id, entry).catch((err) => {

@@ -28,6 +28,7 @@ export interface PendingScheduledInput extends ScheduleScope {
   jobId: string;
   prompt: string;
   label: string;
+  queuedAt?: number;
   /**
    * Review fix ("recurring 忙时按 jobId 去重吞掉后续分钟"): which due-slot
    * this input belongs to (the epoch-minute for cron firings). The queue
@@ -38,8 +39,45 @@ export interface PendingScheduledInput extends ScheduleScope {
   dueKey?: string;
 }
 
+interface ScheduledInputClaim {
+  key: string;
+  release(): void;
+}
+
+export type ScheduledInput = PendingScheduledInput & { claim?: ScheduledInputClaim };
+interface SessionInputStorage {
+  claim(input: PendingScheduledInput): ScheduledInputClaim | "busy" | "retired";
+  saveQueue(): void;
+}
+export const SCHEDULE_INPUT_RETENTION_MS = 7 * 86400000;
+
 // Identity survives the busy queue, so cancellation reaches due inputs too.
 const pendingInputs: PendingScheduledInput[] = [];
+const inputStorage = new Map<string, SessionInputStorage>();
+
+export function bindSessionInputStorage(sessionId: string, storage?: SessionInputStorage): void {
+  if (storage) inputStorage.set(sessionId, storage);
+  else inputStorage.delete(sessionId);
+}
+
+export function hasScheduledInputStorage(sessionId: string): boolean {
+  return inputStorage.has(sessionId);
+}
+
+export function savePendingScheduledInputs(sessionId: string): void {
+  inputStorage.get(sessionId)?.saveQueue();
+}
+
+export function scheduledInputKey(input: PendingScheduledInput): string {
+  return JSON.stringify([
+    input.registry,
+    input.sessionId,
+    input.workspaceRoot === undefined ? undefined : scheduleWorkspaceKey(input.workspaceRoot),
+    input.jobId,
+    input.dueKey,
+  ]);
+}
+
 export function pendingSessionInputs(sessionId: string): PendingScheduledInput[] {
   return pendingInputs.filter((item) => item.sessionId === sessionId).map((item) => ({ ...item }));
 }
@@ -49,22 +87,28 @@ export function releaseSessionInputs(sessionId: string): void {
 }
 
 export function enqueueScheduledInput(input: PendingScheduledInput): void {
-  if (
-    pendingInputs.some(
-      (entry) =>
-        entry.registry === input.registry &&
-        entry.jobId === input.jobId &&
-        entry.sessionId === input.sessionId &&
-        entry.dueKey === input.dueKey,
-    )
-  )
-    return;
-  pendingInputs.push(input);
+  const key = scheduledInputKey(input);
+  if (pendingInputs.some((entry) => scheduledInputKey(entry) === key)) return;
+  pendingInputs.push({ ...input, queuedAt: input.queuedAt ?? Date.now() });
 }
 
-export function takeScheduledInput(scope: ScheduleScope): PendingScheduledInput | undefined {
-  const index = pendingInputs.findIndex((item) => matchesScheduleScope(item, scope));
-  return index < 0 ? undefined : pendingInputs.splice(index, 1)[0];
+export function takeScheduledInput(scope: ScheduleScope): ScheduledInput | undefined {
+  for (let index = 0; index < pendingInputs.length; ) {
+    const item = pendingInputs[index]!;
+    if (!matchesScheduleScope(item, scope)) {
+      index++;
+      continue;
+    }
+    const storage = item.sessionId ? inputStorage.get(item.sessionId) : undefined;
+    const claim = storage?.claim(item);
+    if (claim === "busy") {
+      index++;
+      continue;
+    }
+    pendingInputs.splice(index, 1);
+    if (claim !== "retired") return claim ? { ...item, claim } : item;
+  }
+  return undefined;
 }
 
 export function cancelScheduledInputs(

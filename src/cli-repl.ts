@@ -10,6 +10,7 @@ import { agentLoop } from "./agent-loop.js";
 import { beginUserTurn } from "./checkpoint.js";
 import { resolveMaxTurns } from "./cli-config.js";
 import { formatCliError } from "./cli-errors.js";
+import type { ReplInput } from "./cli-input.js";
 import type { SessionState } from "./cli-session.js";
 import type { CommandContext } from "./commands/types.js";
 import { handleSlashCommand } from "./commands.js";
@@ -20,6 +21,7 @@ import { loopVerificationTools } from "./loop-verification-tools.js";
 import type { MCPManager } from "./mcp/index.js";
 import { normalizeFinishReason } from "./session-memory.js";
 import { formatSpeculationLine } from "./speculation.js";
+import { matchesScheduleScope } from "./tools/extended/schedule-scope.js";
 import { startScheduler } from "./tools/extended/scheduler.js";
 import { killOwnedSessionJobs } from "./tools/job-store.js";
 import { drainNotifications, formatNotificationLine } from "./tools/notifications.js";
@@ -73,10 +75,10 @@ export interface ReplDeps {
   state: SessionState;
   askUser: AskUserFn;
   askUserQuestion: (q: UserQuestion) => Promise<string[] | null>;
-  readInput: () => Promise<string | null>;
+  readInput: () => Promise<ReplInput | null>;
   closeInput: () => void;
   /** Scheduler delivery: inject a synthetic user line (idle REPL only). */
-  injectInput: (line: string) => void;
+  injectInput: (line: ReplInput) => void;
   /** M41 race guard: a pending permission/question prompt counts as busy. */
   getPendingPromptCount: () => number;
   makeCommandContext: () => CommandContext;
@@ -267,7 +269,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
     sessionId: () => session.id,
     workspaceRoot: getWorkspaceRoot,
     isBusy: () => turnInProgress || getPendingPromptCount() > 0,
-    deliver: (prompt) => injectInput(prompt),
+    deliver: (prompt, scheduled) => injectInput(scheduled ?? prompt),
     displayNotifications: (items) => {
       for (const item of items) console.log(chalk.dim(`  ⎿ ${formatNotificationLine(item)}`));
     },
@@ -278,10 +280,22 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
   try {
     // eslint-disable-next-line no-constant-condition
     while (true) {
-      let userInput = await readInput();
+      const input = await readInput();
 
       // null = stdin closed (EOF / Ctrl+D). Exit the REPL cleanly.
-      if (userInput === null) break;
+      if (input === null) break;
+      const scheduled = typeof input === "string" ? undefined : input;
+      let userInput = typeof input === "string" ? input : input.prompt;
+      if (
+        scheduled &&
+        !matchesScheduleScope(scheduled, {
+          sessionId: session.id,
+          workspaceRoot: getWorkspaceRoot(),
+        })
+      ) {
+        scheduled.claim?.release();
+        continue;
+      }
       if (!userInput.trim()) continue;
       if (userInput.toLowerCase() === "exit") break;
 
@@ -314,6 +328,14 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
           }
         }
 
+        try {
+          await persistence.assertCurrentHistory(session.id);
+        } catch (error) {
+          scheduled?.claim?.release();
+          console.warn(formatCliError(error));
+          continue;
+        }
+
         // Expand explicit @file references from literal user input. Generated
         // command prompts must not re-interpret memory/template text as refs.
         const { attachments, notes } = expandUserFileRefs
@@ -334,23 +356,36 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
         const userMsg: Message = {
           role: "user",
           content: [{ type: "text", text: contentText }],
+          ...(scheduled?.claim ? { scheduledInputKey: scheduled.claim.key } : {}),
         };
         beginUserTurn(session.id, userMsg);
         messages.push(userMsg);
+        if (scheduled?.claim) {
+          try {
+            await persistence.save(session.id, messages, {
+              taskState: "waiting_for_model",
+              waitForLock: true,
+              scheduledInputKey: scheduled.claim.key,
+            });
+          } catch (error) {
+            messages.pop();
+            console.warn(`Scheduled turn save failed: ${formatCliError(error)}`);
+            scheduled.claim.release();
+            continue;
+          }
+        }
         recordTranscript({ type: "user_prompt", text: contentText });
-
-        // Per-turn abort handling was installed before slash preprocessing.
-        floatingSave({ taskState: "waiting_for_model" });
+        if (!scheduled?.claim) floatingSave({ taskState: "waiting_for_model" });
 
         const renderer = new StreamingRenderer();
         const spinner = new Spinner();
 
         // The permission callback must pause the spinner while a menu is shown.
-        const askUserGuarded: AskUserFn = async (tool, input, riskHint) => {
+        const askUserGuarded: AskUserFn = async (tool, input, riskHint, requestContext) => {
           const wasSpinning = spinner.isActive;
           spinner.stop();
           try {
-            return await askUser(tool, input, riskHint);
+            return await askUser(tool, input, riskHint, requestContext);
           } finally {
             if (wasSpinning) spinner.start();
           }

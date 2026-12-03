@@ -74,6 +74,7 @@ export interface CommandContext {
    *  workspace-scoped permission policy/mode and memory-approval gate for the
    *  new root. Returns false if the path is not a directory. */
   setWorkspaceRoot?: (path: string) => Promise<boolean> | boolean;
+  reloadPlugins?: (name?: string) => Promise<void>;
   /**
    * Rotate the LIVE session to a fresh id (for /sessions delete --force of the
    * current session): the deleted id must stop being the save target or the

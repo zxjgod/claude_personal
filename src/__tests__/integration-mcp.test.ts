@@ -454,7 +454,7 @@ describe("discoverMCPConfigs scopes", () => {
       const found = discoverMCPConfigs(tmp);
       expect(found).toEqual([
         { path: projectCfg, scope: "project" },
-        { path: pluginCfg, scope: "plugin" },
+        { path: pluginCfg, scope: "plugin", pluginDir: path.dirname(pluginCfg) },
       ]);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

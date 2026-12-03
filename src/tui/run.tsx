@@ -34,6 +34,7 @@ import type { TaskState } from "../session-memory.js";
 import { normalizeFinishReason } from "../session-memory.js";
 import { formatSpeculationLine } from "./../speculation.js";
 import { estimateContextUsed, estimateTokens, estimateTokensQuick } from "../token-estimator.js";
+import { matchesScheduleScope, type ScheduledInput } from "../tools/extended/schedule-scope.js";
 import { startScheduler } from "../tools/extended/scheduler.js";
 import { killOwnedSessionJobs } from "../tools/job-store.js";
 import { drainNotifications, formatNotificationLine } from "../tools/notifications.js";
@@ -113,6 +114,8 @@ export interface TuiAgentDeps {
    *  CLI's implementation resolves once the write flushed) — the TUI /exit
    *  path awaits it instead of racing process.exit (review fix). */
   onSave: (taskState?: TaskState, lastTerminalReason?: string) => void | Promise<void>;
+  onScheduledTurnSave?: (scheduledInputKey: string) => Promise<void>;
+  assertCurrentHistory?: () => Promise<void>;
   onJobShutdown?: () => void | Promise<void>;
 }
 
@@ -937,6 +940,7 @@ async function runBashMode(
   const onSigint = () => controller.abort(t("ui.abort.user"));
   process.on("SIGINT", onSigint);
   try {
+    await deps.assertCurrentHistory?.();
     const output = await runShellForBashMode(store, deps, sessionId, command, controller.signal);
     if (controller.signal.aborted) {
       store.addNotice(`  ⎿ ${t("ui.interrupted.hint")}`);
@@ -1046,7 +1050,9 @@ function queuedLinePreparer(
 ): (text: string) => Promise<ContentBlock[] | null> {
   return async (text) => {
     const injected = await dispatchQueuedLine(store, deps, sessionId, text);
-    return injected === null ? null : buildUserContent(injected);
+    if (injected === null) return null;
+    await deps.assertCurrentHistory?.();
+    return buildUserContent(injected);
   };
 }
 
@@ -1207,7 +1213,9 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
   }, [store, deps, sessionId]);
 
   const askUser: AskUserFn = useCallback(
-    async (tool, input, riskHint) => {
+    async (tool, input, riskHint, requestContext) => {
+      const signal = requestContext?.signal ?? requestContext?.toolContext?.abortSignal;
+      if (signal?.aborted) return false;
       const key = deps.permissionKey(tool.name, input);
       if (deps.alwaysAllow.has(key)) return true;
       input = { ...input };
@@ -1233,6 +1241,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         buildPermissionDiff(tool.name, input),
         {
           ...presentation,
+          signal,
           onAmend: (feedback) => {
             const message = t("ui.prompt.feedbackMessage", { tool: tool.name, feedback });
             if (store.getSnapshot().busy) {
@@ -1245,6 +1254,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
           },
         },
       );
+      if (signal?.aborted) return false;
       if (choice === "always") {
         deps.alwaysAllow.add(key);
         return true;
@@ -1268,9 +1278,20 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
   );
 
   const onSubmit = useCallback(
-    async (raw: string): Promise<void> => {
+    async (raw: string, scheduled?: ScheduledInput): Promise<void> => {
       const value = raw.trim();
       if (!value) return;
+      if (
+        scheduled?.claim &&
+        (!deps.onScheduledTurnSave ||
+          !matchesScheduleScope(scheduled, {
+            sessionId: sessionId(),
+            workspaceRoot: deps.getWorkspaceRoot?.() ?? deps.workspaceRoot,
+          }))
+      ) {
+        scheduled.claim.release();
+        return;
+      }
       // Batch C5: persist every submitted line (consecutive dups collapse).
       if (!value.startsWith("[Managed loop "))
         appendHistory(deps.getWorkspaceRoot?.() ?? deps.workspaceRoot, value);
@@ -1346,6 +1367,10 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         return;
       }
       if (submissionActiveRef.current || store.getSnapshot().busy) {
+        if (scheduled?.claim) {
+          scheduled.claim.release();
+          return;
+        }
         store.addNotice(`  ${t("ui.queue.queued")}`);
         if (value.startsWith("/") || deferredSubmissionRef.current.length > 0) {
           deferredSubmissionRef.current.push(value);
@@ -1535,6 +1560,13 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         // slash command, or the raw input.
         const inputText = effectiveText ?? value;
 
+        try {
+          await deps.assertCurrentHistory?.();
+        } catch (error) {
+          scheduled?.claim?.release();
+          throw error;
+        }
+
         // Explicit @file expansion belongs to the user's literal input only.
         // Generated command prompts are data assembled by the command; memory
         // text such as "@.env" must not silently attach a sensitive file.
@@ -1556,12 +1588,23 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         const userMsg: Message = {
           role: "user",
           content: buildUserContent(contentText),
+          ...(scheduled?.claim ? { scheduledInputKey: scheduled.claim.key } : {}),
         };
         beginUserTurn(sessionId(), userMsg);
         deps.messages.push(userMsg);
 
         const prepare = queuedLinePreparer(store, deps, sessionId, buildUserContent);
         try {
+          if (scheduled?.claim) {
+            try {
+              await deps.onScheduledTurnSave?.(scheduled.claim.key);
+            } catch (error) {
+              deps.messages.pop();
+              store.addNotice(`Scheduled turn save failed: ${formatCliError(error)}`);
+              scheduled.claim.release();
+              return;
+            }
+          }
           await runTurn(
             store,
             deps,
@@ -1632,8 +1675,13 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       // An open overlay (permission/question prompt from a BACKGROUND agent
       // surfacing while the main turn is idle) counts as busy: injecting a
       // scheduled prompt now would start a competing turn under the prompt.
-      isBusy: () => store.getSnapshot().busy || store.getSnapshot().overlay !== null,
-      deliver: (prompt) => onSubmit(prompt),
+      isBusy: () =>
+        submissionActiveRef.current ||
+        store.getSnapshot().busy ||
+        store.getSnapshot().overlay !== null,
+      deliver: (prompt, scheduled) => {
+        void onSubmit(prompt, scheduled).catch((error) => store.addNotice(formatCliError(error)));
+      },
       displayNotifications: (items) => {
         for (const item of items) store.addNotice(`⎿ ${formatNotificationLine(item)}`);
       },

@@ -1,17 +1,32 @@
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadConfig } from "../cli-config.js";
 import { reloadWorkspaceExtensions, setupTools } from "../cli-tools.js";
 import { getCustomCommand, resetCustomCommands } from "../commands/loadCommandsDir.js";
-import { warnUnknownSettings } from "../hooks-config.js";
+import { pluginCommand } from "../commands/plugin.js";
+import type { CommandContext } from "../commands/types.js";
+import {
+  hooksConfigFingerprint,
+  parseHooksConfig,
+  trustHooksConfig,
+  warnUnknownSettings,
+} from "../hooks-config.js";
+import { disposeLanguageServers, disposePluginLanguageServers } from "../language-servers.js";
 import { discoverMCPConfigs } from "../mcp/index.js";
+import { checkPluginDependencies, installPlugin } from "../plugins.js";
 import { loadProjectInstructions, renderInstructions } from "../project-instructions.js";
 import { readSettings, userConfigRoot } from "../settings.js";
 import { getSkill, resetSkills, resolveSkillPrompt } from "../skills.js";
 import { getSubagentType, removeCustomSubagentTypes } from "../subagents.js";
+import { LspNavigationTool } from "../tools/extended/lsp-navigation.js";
+import { processIsAlive } from "../utils/owned-process.js";
 
 let root: string;
 let workspace: string;
@@ -72,7 +87,8 @@ beforeEach(() => {
   vi.stubEnv("LLM_BASE_URL", "http://127.0.0.1:1/v1");
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await disposeLanguageServers();
   process.argv = argv;
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -220,6 +236,513 @@ it.each([false, true])("starts and calls the selected MCP source, strict=%s", as
     await tools.mcpManager.disconnectAll();
   }
 });
+
+it.each([
+  "project",
+  "explicit",
+  "disabled",
+])("selects one complete plugin package across sources: %s", async (selected) => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const fixture = pathToFileURL(
+    path.resolve("src/__tests__/fixtures/mock-mcp-envtool-stdio-server.mjs"),
+  ).href;
+  const markers = new Map<string, string>();
+  const server = (tag: string) => {
+    const marker = path.join(root, `${tag}.started`);
+    markers.set(tag, marker);
+    return {
+      command: process.execPath,
+      args: [
+        write(
+          `${tag}-server.mjs`,
+          `import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(marker)},'started');await import(${JSON.stringify(fixture)});`,
+        ),
+      ],
+      env: { MOCK_MCP_TAG: tag },
+    };
+  };
+  const personal = "user/plugins/demo";
+  const project = "project/.claude/plugins/demo";
+  write(`${personal}/plugin.json`, { name: "Demo", version: "1.0.0" });
+  write(`${personal}/skills/review/SKILL.md`, "user review");
+  write(`${personal}/agents/legacy.md`, "user-only agent");
+  write(`${personal}/mcp.json`, { mcpServers: { probe: server("user") } });
+  write("user/plugins/other/plugin.json", { name: "other", version: "1.0.0" });
+  write("user/plugins/other/agents/helper.md", "unrelated agent");
+
+  write(`${project}/plugin.json`, {
+    name: "demo",
+    version: "2.0.0",
+    disabled: selected === "disabled",
+    mcpServers: { probe: server("project") },
+  });
+  write(`${project}/skills/review/SKILL.md`, "project review");
+  write(`${project}/commands/check.md`, "project-only command");
+  if (selected === "explicit") {
+    write("explicit/plugin.json", { name: "demo", version: "3.0.0", mcp: "mcp.json" });
+    write("explicit/mcp.json", { mcpServers: { probe: server("explicit") } });
+    write("explicit/skills/review/SKILL.md", "explicit review");
+    args("--plugin-dir", path.join(root, "explicit"));
+  }
+
+  const { tools, mcpManager } = await setupTools({ workspaceRoot: workspace, verbose: false });
+  try {
+    expect(getSubagentType("Demo:legacy")).toBeUndefined();
+    expect(getSubagentType("other:helper")?.systemPrompt).toBe("unrelated agent");
+    expect(Boolean(getCustomCommand("demo:check"))).toBe(selected === "project");
+    expect(mcpManager.serverCount).toBe(selected === "disabled" ? 0 : 1);
+    const tool = tools.find((item) => item.name === "mcp__demo__probe__probe");
+    if (selected === "disabled") {
+      expect(getSkill("demo:review")).toBeUndefined();
+      expect(tool).toBeUndefined();
+    } else {
+      expect(await skillBody("demo:review")).toContain(`${selected} review`);
+      expect(
+        await tool?.call(
+          { message: "ping" },
+          {
+            workspaceRoot: workspace,
+            sessionId: "ecosystem-plugin",
+            permissionMode: "bypassPermissions",
+          },
+        ),
+      ).toMatchObject({ content: `${selected}:ping` });
+    }
+    expect([...markers].filter(([, file]) => fs.existsSync(file)).map(([tag]) => tag)).toEqual(
+      selected === "disabled" ? [] : [selected],
+    );
+  } finally {
+    await mcpManager.disconnectAll();
+  }
+});
+
+it("runs packaged LSP servers with independent names and stops the disabled plugin's process", async () => {
+  const fixture = pathToFileURL(path.resolve("src/__tests__/fixtures/mock-lsp-server.mjs")).href;
+  const serverSource = `import fs from 'node:fs';
+fs.writeFileSync(process.argv[2], JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+await import(${JSON.stringify(fixture)});`;
+  const config = (pluginRoot: string, marker: string, extension: string) => ({
+    command: process.execPath,
+    args: [`${pluginRoot}/server.mjs`, path.join(root, marker)],
+    extensionToLanguage: { [extension]: "fixture" },
+  });
+  const alpha = { name: "alpha", version: "2.0.0", lspServers: "config/lsp.json" };
+  write("explicit directory/plugin.json", alpha);
+  write("explicit directory/config/lsp.json", {
+    lspServers: { analyzer: config("${CCR_PLUGIN_ROOT}", "alpha.json", ".alpha") },
+  });
+  write("explicit directory/server.mjs", serverSource);
+  write("user/plugins/alpha/plugin.json", {
+    name: "Alpha",
+    version: "1.0.0",
+    lspServers: { analyzer: config("${CCR_PLUGIN_ROOT}", "shadowed.json", ".alpha") },
+  });
+  write("user/plugins/alpha/server.mjs", serverSource);
+  write("beta source/plugin.json", {
+    name: "beta",
+    version: "1.0.0",
+    lspServers: { analyzer: config("${CLAUDE_PLUGIN_ROOT}", "beta.json", ".beta") },
+  });
+  write("beta source/server.mjs", serverSource);
+  installPlugin(workspace, path.join(root, "beta source"));
+  write("project/example.alpha", "alpha");
+  write("project/example.beta", "beta");
+  const dir = path.join(root, "explicit directory");
+  const navigate = (filePath: string) =>
+    LspNavigationTool.call(
+      { operation: "definition", filePath, line: 1, column: 1 },
+      { workspaceRoot: workspace, sessionId: "ecosystem-lsp", permissionMode: "default" },
+    );
+  const marker = (name: string) => JSON.parse(fs.readFileSync(path.join(root, name), "utf8"));
+  args("--plugin-dir", dir, "--safe-mode");
+  expect((await navigate("example.alpha")).error).toContain("No language server configured");
+  expect(fs.existsSync(path.join(root, "alpha.json"))).toBe(false);
+
+  args("--plugin-dir", dir);
+  for (const file of ["example.alpha", "example.beta"]) {
+    const result = await navigate(file);
+    expect(result.error).toBeUndefined();
+    expect(JSON.parse(result.content)[0].range.start.line).toBe(2);
+  }
+  const alphaProcess = marker("alpha.json");
+  const betaProcess = marker("beta.json");
+  expect(path.resolve(alphaProcess.cwd)).toBe(workspace);
+  expect(path.resolve(betaProcess.cwd)).toBe(workspace);
+  expect(processIsAlive(alphaProcess.pid)).toBe(true);
+  expect(processIsAlive(betaProcess.pid)).toBe(true);
+
+  write("explicit directory/plugin.json", { ...alpha, disabled: true });
+  await disposePluginLanguageServers(workspace, "alpha");
+  expect(processIsAlive(alphaProcess.pid)).toBe(false);
+  expect(processIsAlive(betaProcess.pid)).toBe(true);
+  expect((await navigate("example.alpha")).error).toContain("No language server configured");
+  expect(fs.existsSync(path.join(root, "shadowed.json"))).toBe(false);
+  expect((await navigate("example.beta")).error).toBeUndefined();
+  expect(marker("beta.json").pid).toBe(betaProcess.pid);
+});
+
+it("ignores malformed LSP entries without losing working servers in the same configuration", async () => {
+  write("project/example.fixture", "fixture");
+  write("user/lsp.json", {
+    lspServers: {
+      empty: null,
+      broken: {
+        command: process.execPath,
+        args: [123],
+        extensionToLanguage: { ".fixture": "fixture" },
+      },
+      valid: {
+        command: process.execPath,
+        args: [path.resolve("src/__tests__/fixtures/mock-lsp-server.mjs")],
+        extensionToLanguage: { ".fixture": "fixture" },
+      },
+    },
+  });
+  const result = await LspNavigationTool.call(
+    { operation: "definition", filePath: "example.fixture", line: 1, column: 1 },
+    { workspaceRoot: workspace, sessionId: "ecosystem-lsp", permissionMode: "default" },
+  );
+  expect(result.error).toBeUndefined();
+  expect(JSON.parse(result.content)[0].range.start.line).toBe(2);
+});
+
+it("installs and runs marketplace components while checking the active dependency", async () => {
+  const requests: string[] = [];
+  const manifest = {
+    name: "code-tools",
+    version: "1.0.0",
+    dependencies: { Base: "^2.0.0" },
+    mcpServers: "servers/mcp.json",
+    lspServers: "servers/lsp.json",
+  };
+  const redirects: Record<string, string> = {
+    "/catalog": "/registry/catalog.json",
+    "/registry/plugins/code-tools.json": "/packages/code-tools/plugin.json",
+  };
+  const mcpConfig = {
+    mcpServers: {
+      probe: {
+        command: process.execPath,
+        args: [path.resolve("src/__tests__/fixtures/mock-mcp-envtool-stdio-server.mjs")],
+        env: { MOCK_MCP_TAG: "marketplace" },
+      },
+    },
+  };
+  const routes: Record<string, unknown> = {
+    "/registry/catalog.json": {
+      plugins: [
+        { name: manifest.name, version: manifest.version, source: "plugins/code-tools.json" },
+      ],
+    },
+    "/packages/code-tools/plugin.json": manifest,
+    "/packages/code-tools/servers/mcp.json": mcpConfig,
+    "/packages/code-tools/servers/lsp.json": {
+      lspServers: {
+        analyzer: {
+          command: process.execPath,
+          args: [path.resolve("src/__tests__/fixtures/mock-lsp-server.mjs")],
+          extensionToLanguage: { ".market": "market" },
+        },
+      },
+    },
+    "/invalid-catalog": { entries: [] },
+  };
+  const server = http.createServer((request, response) => {
+    const resource = request.url ?? "/";
+    requests.push(resource);
+    if (redirects[resource]) {
+      response.writeHead(302, { Location: redirects[resource] }).end();
+    } else if (Object.hasOwn(routes, resource)) {
+      response
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify(routes[resource]));
+    } else {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const context = { workspaceRoot: workspace } as CommandContext;
+  try {
+    write("user/plugins/base/plugin.json", { name: "base", version: "2.1.0" });
+    write("project/example.market", "market");
+    const { port } = server.address() as { port: number };
+    await pluginCommand.run(`marketplace add http://127.0.0.1:${port}/catalog`, context);
+    await pluginCommand.run(`marketplace add http://127.0.0.1:${port}/invalid-catalog`, context);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("Marketplace index must contain a plugins array"),
+    );
+    await pluginCommand.run("install code-tools", context);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("Installed plugin code-tools@1.0.0"));
+    expect(requests).toEqual(expect.arrayContaining(Object.keys(routes)));
+    const mcpPath = path.join(workspace, ".claude", "plugins", "code-tools", "servers", "mcp.json");
+    expect(discoverMCPConfigs(workspace)).toContainEqual({
+      path: mcpPath,
+      scope: "plugin",
+      pluginDir: path.join(workspace, ".claude", "plugins", "code-tools"),
+    });
+    expect(JSON.parse(fs.readFileSync(mcpPath, "utf8"))).toEqual(mcpConfig);
+    expect(checkPluginDependencies(workspace)).toEqual([]);
+    const { tools, mcpManager } = await setupTools({ workspaceRoot: workspace, verbose: false });
+    try {
+      const probe = tools.find((tool) => tool.name === "mcp__code-tools__probe__probe");
+      expect(mcpManager.serverCount).toBe(1);
+      expect(
+        await probe?.call(
+          { message: "ping" },
+          {
+            workspaceRoot: workspace,
+            sessionId: "ecosystem-marketplace",
+            permissionMode: "default",
+          },
+        ),
+      ).toMatchObject({ content: "marketplace:ping" });
+    } finally {
+      await mcpManager.disconnectAll();
+    }
+    const result = await LspNavigationTool.call(
+      { operation: "definition", filePath: "example.market", line: 1, column: 1 },
+      { workspaceRoot: workspace, sessionId: "ecosystem-marketplace", permissionMode: "default" },
+    );
+    expect(result.error).toBeUndefined();
+    expect(JSON.parse(result.content)[0].range.start.line).toBe(2);
+
+    write("project/.claude/plugins/base-copy/plugin.json", { name: "base", version: "1.9.0" });
+    await pluginCommand.run("list", context);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("code-tools requires Base@^2.0.0, found 1.9.0"),
+    );
+    args(
+      "--plugin-dir",
+      path.dirname(write("override/plugin.json", { name: "Base", version: "2.2.0" })),
+    );
+    expect(checkPluginDependencies(workspace)).toEqual([]);
+    write("override/plugin.json", { name: "Base", version: "2.2.0", disabled: true });
+    expect(checkPluginDependencies(workspace)).toEqual(["code-tools requires Base@^2.0.0"]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+it("checks exact and wildcard dependency ranges and skips disabled consumers", () => {
+  write("user/plugins/versions/plugin.json", {
+    name: "versions",
+    version: "1.0.0",
+    dependencies: { exact: "2.0.0", family: "1.x.x", malformed: "not a range" },
+  });
+  write("user/plugins/exact/plugin.json", { name: "exact", version: "2.0.1" });
+  write("user/plugins/family/plugin.json", { name: "family", version: "1.8.2" });
+  expect(checkPluginDependencies(workspace)).toEqual([
+    "versions requires exact@2.0.0, found 2.0.1",
+    "versions declares an invalid version range for malformed: not a range",
+  ]);
+  write("project/.claude/plugins/versions/plugin.json", {
+    name: "Versions",
+    version: "2.0.0",
+    disabled: true,
+    dependencies: { missing: "1.0.0" },
+  });
+  expect(checkPluginDependencies(workspace)).toEqual([]);
+});
+
+it("switches plugin commands and MCP connections in a single real REPL session", async () => {
+  vi.stubEnv("CCR_TRUST_STORE", path.join(root, "trusted-hooks.json"));
+  const fixture = pathToFileURL(
+    path.resolve("src/__tests__/fixtures/mock-mcp-envtool-stdio-server.mjs"),
+  ).href;
+  const startup = write(
+    "start-probe.mjs",
+    `import fs from 'node:fs';
+fs.writeFileSync(process.env.PROBE_PID_FILE, String(process.pid));
+await import(${JSON.stringify(fixture)});`,
+  );
+  const definition = (tag: string) => ({
+    command: process.execPath,
+    args: [startup],
+    env: { MOCK_MCP_TAG: tag, PROBE_PID_FILE: path.join(root, `${tag}.pid`) },
+  });
+  write("demo source/plugin.json", {
+    name: "demo",
+    version: "1.0.0",
+    mcpServers: { probe: definition("plugin") },
+  });
+  write("demo source/commands/check.md", "PLUGIN_COMMAND_BODY");
+  installPlugin(workspace, path.join(root, "demo source"));
+  const hook = write(
+    "hook.mjs",
+    "import fs from 'node:fs'; fs.appendFileSync(process.argv[2], 'ran\\n');",
+  );
+  const hookSettings = (tag: string) => ({
+    hooks: {
+      UserPromptSubmit: [
+        {
+          hooks: [
+            {
+              type: "command",
+              command: `"${process.execPath}" "${hook}" "${path.join(root, tag)}"`,
+            },
+          ],
+        },
+      ],
+    },
+  });
+  const pluginSettings = hookSettings("plugin.hook");
+  const projectSettings = hookSettings("project.hook");
+  write("project/.claude/plugins/demo/hooks/hooks.json", pluginSettings);
+  write("project/.claude/settings.json", projectSettings);
+  trustHooksConfig(
+    path.join(workspace, ".claude", "plugins", "demo"),
+    hooksConfigFingerprint(parseHooksConfig(pluginSettings)),
+  );
+  trustHooksConfig(workspace, hooksConfigFingerprint(parseHooksConfig(projectSettings)));
+  write("user/mcp.json", { mcpServers: { stable: definition("stable") } });
+  write("other/README.md", "another workspace");
+
+  const plugin = "mcp__demo__probe__probe";
+  const stable = "mcp__stable__probe";
+  const phases = [
+    "PLUGIN_START",
+    "PLUGIN_DISABLED",
+    "PLUGIN_COMMAND_BODY",
+    "PLUGIN_RELOADED",
+    "PLUGIN_REMOVED",
+    "PLUGIN_INSTALLED",
+    "PLUGIN_AFTER_CD",
+  ];
+  const observations: Record<
+    string,
+    {
+      tools: string[];
+      pluginPid: number;
+      pluginAlive: boolean;
+      stablePid: number;
+      hookRuns: number;
+    }
+  > = {};
+  let probeResult = "";
+  const pid = (tag: string) => Number(fs.readFileSync(path.join(root, `${tag}.pid`), "utf8"));
+  const hookRuns = (tag: string) => {
+    const file = path.join(root, `${tag}.hook`);
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").length : 0;
+  };
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages, tools } = JSON.parse(raw);
+    const lastUser = messages.findLastIndex((message: { role: string }) => message.role === "user");
+    const user = JSON.stringify(messages[lastUser]?.content);
+    const phase = phases.find((name) => user.includes(name));
+    const toolNames: string[] = (tools ?? []).map(
+      (tool: { function: { name: string } }) => tool.function.name,
+    );
+    if (phase && !observations[phase]) {
+      const pluginPid = pid("plugin");
+      observations[phase] = {
+        tools: toolNames,
+        pluginPid,
+        pluginAlive: processIsAlive(pluginPid),
+        stablePid: pid("stable"),
+        hookRuns: hookRuns("plugin"),
+      };
+    }
+    const toolResult = messages
+      .slice(lastUser + 1)
+      .find((message: { role: string }) => message.role === "tool");
+    if (toolResult) probeResult = String(toolResult.content);
+    const call = phase === "PLUGIN_COMMAND_BODY" && !toolResult && toolNames.includes(plugin);
+    const delta = call
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: "reload-probe",
+              type: "function",
+              function: {
+                name: plugin,
+                arguments: JSON.stringify({ message: "ping" }),
+              },
+            },
+          ],
+        }
+      : { content: "probe finished" };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as { port: number };
+    const run = promisify(execFile)(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href,
+        path.resolve("src/cli.ts"),
+        "--no-tui",
+        "--tools",
+        `${plugin},${stable}`,
+      ],
+      {
+        cwd: workspace,
+        env: {
+          ...process.env,
+          LLM_BASE_URL: `http://127.0.0.1:${port}/v1`,
+          CCR_AUTO_MEMORY_EXTRACT: "0",
+          PERMISSION_MODE: "bypassPermissions",
+        },
+        encoding: "utf8",
+        timeout: 30000,
+        windowsHide: true,
+      },
+    );
+    run.child.stdin?.end(
+      [
+        "PLUGIN_START",
+        "/plugin disable demo",
+        "PLUGIN_DISABLED",
+        "/plugin enable demo",
+        "/demo:check",
+        "/plugin reload",
+        "PLUGIN_RELOADED",
+        "/plugin remove demo",
+        "PLUGIN_REMOVED",
+        '/plugin install "../demo source"',
+        "PLUGIN_INSTALLED",
+        "/cd ../other",
+        "PLUGIN_AFTER_CD",
+        "exit",
+        "",
+      ].join("\n"),
+    );
+    await run;
+    const live = { tools: expect.arrayContaining([plugin, stable]), pluginAlive: true };
+    const absent = { tools: [stable], pluginAlive: false };
+    expect(observations.PLUGIN_START).toMatchObject({ ...live, hookRuns: 1 });
+    expect(observations.PLUGIN_DISABLED).toMatchObject({ ...absent, hookRuns: 1 });
+    expect(observations.PLUGIN_COMMAND_BODY).toMatchObject({ ...live, hookRuns: 2 });
+    expect(observations.PLUGIN_RELOADED).toMatchObject({ ...live, hookRuns: 3 });
+    expect(observations.PLUGIN_REMOVED).toMatchObject({ ...absent, hookRuns: 3 });
+    expect(observations.PLUGIN_INSTALLED).toMatchObject({ ...live, hookRuns: 3 });
+    expect(observations.PLUGIN_AFTER_CD).toMatchObject({ ...absent, hookRuns: 3 });
+    const connectionPids = [
+      observations.PLUGIN_START.pluginPid,
+      observations.PLUGIN_COMMAND_BODY.pluginPid,
+      observations.PLUGIN_RELOADED.pluginPid,
+      observations.PLUGIN_INSTALLED.pluginPid,
+    ];
+    expect(new Set(connectionPids).size).toBe(connectionPids.length);
+    expect(
+      new Set(Object.values(observations).map((observation) => observation.stablePid)).size,
+    ).toBe(1);
+    expect(hookRuns("project")).toBeGreaterThanOrEqual(6);
+    expect(probeResult).toContain("plugin:ping");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 40000);
 
 it("loads its configured user instructions and reports unsupported settings without dropping known fields", () => {
   write("user/CLAUDE.md", "independent user instructions");

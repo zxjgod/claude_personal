@@ -1,5 +1,5 @@
-// Run an owned Bash job as a separate process so the CLI's IPC disconnect can
-// stop it even when the CLI never reaches its shutdown handlers.
+// Supervise an owned shell separately so the IPC disconnect can stop the
+// command even when the CLI never reaches its shutdown handlers.
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { join } from "node:path";
@@ -57,7 +57,7 @@ process.on("message", (message) => {
     return;
   }
   if (message?.type !== "start" || child || !process.connected) return;
-  child = spawn(message.command, [], {
+  child = spawn(message.command, message.args ?? [], {
     shell: message.shell, cwd: message.cwd, windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });

@@ -6,7 +6,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_MAX_RESULT_CHARS, SPILL_DIR, spillIfLarge } from "../tools/truncation.js";
+import {
+  DEFAULT_MAX_RESULT_CHARS,
+  SPILL_DIR,
+  spillIfLarge,
+  spillToolResultPreview,
+} from "../tools/truncation.js";
 
 describe("spillIfLarge (M30)", () => {
   let workspaceRoot: string;
@@ -69,6 +74,22 @@ describe("spillIfLarge (M30)", () => {
     expect(written).toBe(content);
     // The model-facing notice names the path.
     expect(out).toContain(path.join(dir, files[0]!));
+    expect(spillIfLarge(content, opts({ maxChars: 1000 }))).toBe(out);
+    expect(fs.readdirSync(dir)).toEqual(files);
+  });
+
+  it("keeps an archive inside the intended workspace directory even when it is redirected", () => {
+    const unrelated = path.join(workspaceRoot, "unrelated");
+    fs.mkdirSync(unrelated);
+    fs.symlinkSync(
+      unrelated,
+      path.join(workspaceRoot, ".ccr"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(
+      spillToolResultPreview("long output".repeat(500), opts({ maxChars: 1000 })),
+    ).toBeUndefined();
+    expect(fs.readdirSync(unrelated)).toEqual([]);
   });
 
   it("uses the default cap when maxChars is omitted", () => {

@@ -46,6 +46,44 @@ describe("createCliInputReader", () => {
     await expect(reader.readInput()).resolves.toBe("hello");
   });
 
+  it("removes a cancelled permission waiter before routing the next line", async () => {
+    const rl = new FakeReadline();
+    const reader = createCliInputReader(rl as any);
+    const scope = new AbortController();
+    const permission = reader.askQuestion("", scope.signal);
+    scope.abort();
+    const next = reader.readInput();
+    rl.line("next prompt");
+    rl.close();
+    await expect(permission).resolves.toBeNull();
+    await expect(next).resolves.toBe("next prompt");
+  });
+
+  it("keeps scheduled inputs out of permission and continuation prompts", async () => {
+    const rl = new FakeReadline();
+    const reader = createCliInputReader(rl as any);
+    const scheduled = {
+      registry: "cron" as const,
+      source: "cron" as const,
+      jobId: "scheduled-job",
+      prompt: "scheduled turn",
+      label: "scheduled turn",
+    };
+    const question = reader.askQuestion("");
+    reader.inject(scheduled);
+    rl.line("human answer");
+    await expect(question).resolves.toBe("human answer");
+    await expect(reader.readInput()).resolves.toBe(scheduled);
+
+    rl.line("first\\");
+    const multiline = reader.readInput();
+    await Promise.resolve();
+    reader.inject(scheduled);
+    rl.line("second");
+    await expect(multiline).resolves.toBe("first\nsecond");
+    await expect(reader.readInput()).resolves.toBe(scheduled);
+  });
+
   it("reads backslash-continuation multiline input", async () => {
     const rl = new FakeReadline();
     const reader = createCliInputReader(rl as any);

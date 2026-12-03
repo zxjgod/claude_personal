@@ -1,0 +1,5 @@
+{
+  "name": "@deployment/config-schema",
+  "private": true,
+  "exports": "./index.mjs"
+}

@@ -5,7 +5,6 @@
 // Windows users get a first-class PowerShell tool; the read-only/danger
 // detection lives in utils/command.ts and permissions.ts respectively.
 
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,6 +25,7 @@ import { absoluteWindowsBinary } from "../../utils/windows-bin.js";
 import { buildTool } from "../registry.js";
 import { getCwd, rememberCd } from "../session-cwd.js";
 import { powershellCommandIsReadOnly } from "../utils/command.js";
+import { startOwnedShell } from "../utils/shell-supervisor.js";
 
 const PowerShellSchema = z.strictObject({
   command: z.string().describe("The PowerShell command to execute"),
@@ -152,30 +152,10 @@ export const PowerShellTool: Tool = buildTool({
     // read-only classification and validation above saw the original command.
     const psCommand = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${input.command}`;
 
-    // Same process-tree-kill strategy as Bash (see bash.ts): spawn the shell
-    // ourselves and, on timeout/abort/overflow, kill the WHOLE tree so a
-    // grandchild can't hold the pipe open and deadlock the loop on Windows.
-    const child = spawn(shellFor(), shellArgs(psCommand), {
-      cwd,
-      windowsHide: true,
-      detached: process.platform !== "win32",
-    });
-
-    const killTree = () => {
-      if (child.pid === undefined) return;
-      try {
-        if (process.platform === "win32") {
-          spawn(absoluteWindowsBinary("taskkill"), ["/PID", String(child.pid), "/T", "/F"], {
-            windowsHide: true,
-            stdio: "ignore",
-          }).unref();
-        } else {
-          process.kill(-child.pid, "SIGKILL");
-        }
-      } catch {
-        // Process may already be gone.
-      }
-    };
+    const running = startOwnedShell({ command: shellFor(), args: shellArgs(psCommand), cwd });
+    if (!running)
+      return { content: "", error: "Shell supervisor missing; rebuild or reinstall CCR." };
+    const { child, killTree } = running;
 
     let stdout = "";
     let stderr = "";

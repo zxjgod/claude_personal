@@ -19,7 +19,7 @@ import type { SlashCommand } from "./types.js";
 
 export const pluginCommand: SlashCommand = {
   name: "plugin",
-  description: "List, install, or remove workspace plugins",
+  description: "Manage and reload workspace plugins",
   run: async (args, ctx): Promise<undefined> => {
     const trimmed = args.trim();
     const [op, firstValue] = trimmed.split(/\s+/, 2);
@@ -69,6 +69,7 @@ export const pluginCommand: SlashCommand = {
             installed = await installRemotePlugin(ctx.workspaceRoot, entry.source);
           }
         }
+        await ctx.reloadPlugins?.(installed.name);
         console.log(
           chalk.green(
             `  Installed plugin ${sanitizeTerminalText(installed.name)}@${sanitizeTerminalText(installed.version)}.`,
@@ -97,20 +98,25 @@ export const pluginCommand: SlashCommand = {
               : chalk.gray("  Marketplace is empty. Add one: /plugin marketplace add <url>"),
           );
         }
+      } else if (op === "reload" && !value && ctx.reloadPlugins) {
+        await ctx.reloadPlugins();
+        console.log(chalk.green("  Reloaded plugins in this session."));
       } else if ((op === "disable" || op === "enable") && value) {
-        setPluginDisabled(ctx.workspaceRoot, value, op === "disable");
+        const updated = setPluginDisabled(ctx.workspaceRoot, value, op === "disable");
+        await ctx.reloadPlugins?.(updated.name);
         console.log(
           chalk.green(
             `  ${op === "disable" ? "Disabled" : "Enabled"} plugin ${sanitizeTerminalText(value)}.`,
           ),
         );
       } else if ((op === "remove" || op === "uninstall") && value) {
-        removePlugin(ctx.workspaceRoot, value);
+        const removed = removePlugin(ctx.workspaceRoot, value);
+        await ctx.reloadPlugins?.(removed?.name ?? value);
         console.log(chalk.green(`  Removed plugin ${sanitizeTerminalText(value)}.`));
       } else
         console.log(
           chalk.yellow(
-            "  Usage: /plugin list | marketplace [add <url>|remove] | install <name|dir|url> | enable <name> | disable <name> | remove <name>",
+            "  Usage: /plugin list | marketplace [add <url>|remove] | install <name|dir|url> | enable <name> | disable <name> | remove <name> | reload",
           ),
         );
     } catch (e) {

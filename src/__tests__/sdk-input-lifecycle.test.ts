@@ -127,6 +127,7 @@ for await(const line of readline.createInterface({input:process.stdin})) {
   if(tagged) emit({type:'result',input_id:prompts[1].input_id,result:'out of order'});
   emit(first);
   emit({...first,uuid:tagged?'duplicate-with-new-uuid':first.uuid});
+  if(tagged) emit({type:'result',error_scope:'session',is_error:true,input_id:prompts[1].input_id,result:'contradictory session error'});
   if(tagged) emit({type:'result',result:'untagged'});
   process.stdin.destroy();
   break;
@@ -148,11 +149,90 @@ for await(const line of readline.createInterface({input:process.stdin})) {
       }
     }).rejects.toThrow("before all query results (1/2)");
     expect(results).toEqual(["first"]);
-    expect(diagnostics).toHaveLength(mode === "correlated" ? 3 : 1);
+    expect(diagnostics).toHaveLength(mode === "correlated" ? 4 : 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("stops the producer and rejects late control work after a session failure", async () => {
+  const { root, file } = fixture(`import readline from 'node:readline';
+const emit=frame=>console.log(JSON.stringify(frame));
+for await(const line of readline.createInterface({input:process.stdin})) {
+  const frame=JSON.parse(line);
+  if(frame.request?.subtype==='shutdown') process.exit(0);
+  if(frame.type==='user') emit({type:'system',subtype:'ready'});
+  if(frame.request?.subtype!=='set_permission_mode') continue;
+  emit({type:'result',error_scope:'session',is_error:true,result:'session failed'});
+  emit({type:'control_request',request_id:'late',request:{subtype:'can_use_tool',tool_name:'Read'}});
+  emit({type:'system',subtype:'after_failure'});
+}`);
+  const input = parkedInput();
+  const approvals: string[] = [];
+  const stream = query({
+    prompt: input.source,
+    options: {
+      cwd: root,
+      cliModule: file,
+      canUseTool: async (name) => {
+        approvals.push(name);
+        return { behavior: "deny", message: "test" };
+      },
+    },
+  });
+  try {
+    expect((await stream.next()).value).toMatchObject({ subtype: "ready" });
+    const pendingControl = expect(stream.setPermissionMode("default")).rejects.toThrow(
+      "CLI session failed before the control response arrived",
+    );
+    expect((await stream.next()).value).toMatchObject({
+      type: "result",
+      error_scope: "session",
+    });
+    await pendingControl;
+    expect((await stream.next()).value).toMatchObject({ subtype: "invalid_protocol_message" });
+    expect((await stream.next()).value).toMatchObject({ subtype: "after_failure" });
+    expect(input.returned()).toBe(true);
+    expect(approvals).toEqual([]);
+    await expect(stream.setModel("another-model")).rejects.toThrow("CLI session failed");
+    expect(await settlesWithin(stream.next())).toEqual({ settled: true, value: { done: true } });
+  } finally {
+    input.finishNext({ value: undefined, done: true });
+    await stream.return(undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("reaps a CLI that ignores shutdown after a session failure while the consumer is paused", async () => {
+  const { root, file } = fixture(`import readline from 'node:readline';
+for await(const line of readline.createInterface({input:process.stdin})) {
+  if(JSON.parse(line).type==='user')
+    console.log(JSON.stringify({type:'result',error_scope:'session',is_error:true,result:'fatal'}));
+}`);
+  let processClosed!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    processClosed = resolve;
+  });
+  const stream = query({
+    prompt: "start",
+    options: {
+      cwd: root,
+      cliModule: file,
+      onDiagnostic: (event) => {
+        if (event.type === "process_closed") processClosed();
+      },
+    },
+  });
+  try {
+    expect((await stream.next()).value).toMatchObject({ type: "result", error_scope: "session" });
+    expect((await settlesWithin(closed)).settled).toBe(true);
+    expect((await stream.next()).value?.subtype).toBe("abnormal_exit");
+    expect((await stream.next()).done).toBe(true);
+  } finally {
+    await stream.return(undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 15000);
 
 it("preserves an input producer failure as the query error", async () => {
   const { root, file } = fixture(`process.stdin.resume();`);

@@ -14,10 +14,11 @@ import {
   beginUserTurn,
   shadowBeforeWrite,
 } from "../checkpoint.js";
+import { COMPACT_BOUNDARY_MARKER, getMessagesAfterCompactBoundary } from "../context-pipeline.js";
 import { PersistenceManager } from "../persistence.js";
 import { SessionMemory } from "../session-memory.js";
 import { createRun, saveRun } from "../subagent-store.js";
-import type { Message } from "../types.js";
+import { type Message, UNKNOWN_TOOL_OUTCOME } from "../types.js";
 
 function userMsg(text: string): Message {
   return { role: "user", content: [{ type: "text", text }] };
@@ -217,6 +218,251 @@ describe("SessionMemory", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("checks for newly saved turns before starting a rewind and rejects queued pre-rewind saves", async () => {
+    const id = sm.generateId();
+    const original = [userMsg("first"), assistantMsg("reply")];
+    await sm.save(id, original);
+    const observer = new SessionMemory(tmpDir);
+    const old = (await observer.loadForResume(id))!.messages;
+    const later = [...original, userMsg("newly saved"), assistantMsg("new reply")];
+    await sm.save(id, later, { completed: true, lastTerminalReason: "end_turn" });
+
+    await expect(
+      observer.rewriteHistory(id, old, [], { turn: 1, visibleThrough: 1 }),
+    ).rejects.toThrow("Resume");
+    expect(fs.existsSync(path.join(tmpDir, ".claude", "sessions", `${id}.json.rewind`))).toBe(
+      false,
+    );
+    expect((await sm.load(id))?.messages).toEqual(later);
+
+    const rewinding = sm.rewriteHistory(id, later, original);
+    const staleSave = expect(sm.save(id, later)).rejects.toThrow("Resume");
+    await rewinding;
+    await staleSave;
+    const rewound = await sm.load(id);
+    expect(rewound).toMatchObject({ messages: original, taskState: "paused", completed: false });
+    expect(rewound?.lastTerminalReason).toBeUndefined();
+  });
+
+  it("continues both writers without losing a saved branch or separating tool results", async () => {
+    const id = sm.generateId();
+    const other = new SessionMemory(tmpDir);
+    const base = [userMsg("base"), assistantMsg("ready")];
+    const first: Message[] = [
+      ...base,
+      userMsg("first"),
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "first-call", type: "function", function: { name: "read", arguments: "{}" } },
+        ],
+      },
+    ];
+    const firstResult: Message = { role: "tool", tool_call_id: "first-call", content: "file data" };
+    const second = [...base, userMsg("second")];
+    await sm.save(id, base);
+    await other.loadForResume(id);
+    await sm.save(id, first);
+    await other.save(id, second);
+    expect((await other.load(id))?.messages).toEqual([...first, second.at(-1)]);
+    await other.save(id, [...second, assistantMsg("second reply")]);
+    await sm.save(id, [...first, firstResult, assistantMsg("first reply")]);
+    expect((await sm.load(id))?.messages).toEqual([
+      ...first,
+      firstResult,
+      assistantMsg("first reply"),
+      userMsg("second"),
+      assistantMsg("second reply"),
+    ]);
+  });
+
+  it("keeps the other writer's completed turn visible after compaction and subsequent saves", async () => {
+    const id = sm.generateId();
+    const compactor = new SessionMemory(tmpDir);
+    const staleReader = new SessionMemory(tmpDir);
+    const base = [userMsg("old request"), assistantMsg("old reply")];
+    const foreign = [userMsg("new requirement from the first CLI"), assistantMsg("acknowledged")];
+    const local = [userMsg("request from the second CLI"), assistantMsg("local reply")];
+    const summary: Message = {
+      role: "system",
+      content: `${COMPACT_BOUNDARY_MARKER}\nOld turn summarized.`,
+    };
+    await sm.save(id, base);
+    await compactor.loadForResume(id);
+    await staleReader.loadForResume(id);
+    await sm.save(id, [...base, ...foreign]);
+    await compactor.save(id, [summary, ...local]);
+    await compactor.save(id, [summary, ...local, userMsg("follow-up")]);
+    await sm.save(id, [...base, ...foreign, userMsg("the first CLI continues")]);
+    await staleReader.save(id, [...base, userMsg("new request from before compaction")]);
+    const saved = (await sm.load(id))?.messages ?? [];
+    expect(saved).toEqual([
+      summary,
+      ...local,
+      ...foreign,
+      userMsg("follow-up"),
+      userMsg("the first CLI continues"),
+      userMsg("new request from before compaction"),
+    ]);
+    expect(getMessagesAfterCompactBoundary(saved)).toEqual(saved);
+  });
+
+  it.each([
+    "export list",
+    "trimmed result",
+  ])("keeps both summaries and merges the shared tool batch with %s", async (resultText) => {
+    const id = sm.generateId();
+    const other = new SessionMemory(tmpDir);
+    const shared: Message[] = [
+      userMsg("keep the public exports"),
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "shared-read", type: "function", function: { name: "read", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "shared-read", content: "export list" },
+    ];
+    const base = [userMsg("implementation plan"), assistantMsg("done"), ...shared];
+    const first: Message[] = [
+      { role: "system", content: `${COMPACT_BOUNDARY_MARKER}\nReviewed compatibility.` },
+      ...shared,
+      userMsg("first new task"),
+      assistantMsg("done"),
+    ];
+    // The second compaction retained a different tail, including the same tool batch.
+    const second: Message[] = [
+      { role: "system", content: `${COMPACT_BOUNDARY_MARKER}\nReviewed validation.` },
+      shared[1],
+      { role: "tool", tool_call_id: "shared-read", content: resultText },
+      userMsg("second new task"),
+      assistantMsg("done"),
+    ];
+    await sm.save(id, base);
+    await other.loadForResume(id);
+    await sm.save(id, first);
+    await other.save(id, second);
+    await other.save(id, [...second, userMsg("follow-up after both compactions")]);
+
+    const saved = (await sm.load(id))?.messages ?? [];
+    const active = getMessagesAfterCompactBoundary(saved);
+    expect(active).toEqual(saved);
+    const summaries = active.filter((message) => message.role === "system");
+    expect(
+      summaries.filter((message) => message.content.startsWith(COMPACT_BOUNDARY_MARKER)),
+    ).toHaveLength(1);
+    expect(summaries.map((message) => message.content).join("\n")).toContain(
+      "Reviewed compatibility.",
+    );
+    expect(summaries.map((message) => message.content).join("\n")).toContain(
+      "Reviewed validation.",
+    );
+    expect(active.filter((message) => message.role !== "system")).toEqual([
+      ...shared,
+      ...first.slice(-2),
+      ...second.slice(-2),
+      userMsg("follow-up after both compactions"),
+    ]);
+  });
+
+  it.each([
+    "missing result",
+    "legacy placeholder",
+  ])("keeps known results after both writers compact a batch with a %s", async (format) => {
+    const id = sm.generateId();
+    const other = new SessionMemory(tmpDir);
+    const request = userMsg("prepare both files");
+    const batch: Message = {
+      role: "assistant",
+      content: null,
+      tool_calls: ["first", "second"].map((id) => ({
+        id,
+        type: "function",
+        function: { name: "write", arguments: "{}" },
+      })),
+    };
+    const first: Message = { role: "tool", tool_call_id: "first", content: "first file saved" };
+    const second: Message = { role: "tool", tool_call_id: "second", content: "second file saved" };
+    const partial: Message[] = [batch, first];
+    if (format === "legacy placeholder") {
+      partial.push({
+        ...second,
+        content: `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`,
+      });
+    }
+    const complete = [batch, first, second];
+    const diskSummary: Message = {
+      role: "system",
+      content: `${COMPACT_BOUNDARY_MARKER}\nFirst summary.`,
+    };
+    const localSummary: Message = {
+      role: "system",
+      content: `${COMPACT_BOUNDARY_MARKER}\nSecond summary.`,
+    };
+    await sm.save(id, [assistantMsg("history"), request, ...partial]);
+    await other.loadForResume(id);
+    const disk = [diskSummary, request, ...partial, userMsg("first request")];
+    await sm.save(id, disk);
+    await other.save(id, [localSummary, request, ...complete, userMsg("second request")]);
+    await sm.save(id, [...disk, userMsg("stale writer continues")]);
+
+    const saved = getMessagesAfterCompactBoundary((await sm.load(id))?.messages ?? []);
+    expect(saved.filter((message) => message.role === "system")).toHaveLength(2);
+    expect(saved.filter((message) => message.role !== "system")).toEqual([
+      request,
+      ...complete,
+      userMsg("first request"),
+      userMsg("second request"),
+      userMsg("stale writer continues"),
+    ]);
+  });
+
+  it.each([
+    true,
+    false,
+  ])("restores a completed batch omitted by compaction (compactor saved first = %s)", async (compactorFirst) => {
+    const id = sm.generateId();
+    const compactor = new SessionMemory(tmpDir);
+    const batch: Message = {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        { id: "write-once", type: "function", function: { name: "write", arguments: "{}" } },
+      ],
+    };
+    const result: Message = {
+      role: "tool",
+      tool_call_id: "write-once",
+      content: "confirmed write",
+    };
+    const history = [userMsg("prepare the file"), batch];
+    const summary: Message = {
+      role: "system",
+      content: `${COMPACT_BOUNDARY_MARKER}\nOld turns summarized.`,
+    };
+    const later = userMsg("later independent request");
+    const reply = assistantMsg("confirmed write finished");
+    await sm.save(id, [
+      ...history,
+      { ...result, content: `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>` },
+    ]);
+    await compactor.loadForResume(id);
+    const saveCompact = () => compactor.save(id, [summary, later]);
+    const saveResult = () => sm.save(id, [...history, result, reply]);
+    if (compactorFirst) {
+      await saveCompact();
+      await saveResult();
+    } else {
+      await saveResult();
+      await saveCompact();
+    }
+    const saved = (await sm.load(id))?.messages ?? [];
+    expect(saved).toEqual([summary, batch, result, reply, later]);
+    expect(getMessagesAfterCompactBoundary(saved)).toEqual(saved);
   });
 
   it("tracks pinned sessions in a sidecar catalog", async () => {

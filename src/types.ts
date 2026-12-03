@@ -29,8 +29,26 @@ export interface UserMessage {
   content: ContentBlock[];
   /** Local persistence metadata; provider adapters send only the content. */
   checkpoint?: { sessionId: string; turn: number };
+  /** Local identity of a scheduled firing, including its due slot when recurring. */
+  scheduledInputKey?: string;
   /** True for runtime-injected continuation/attachment messages, not human turns. */
   synthetic?: boolean;
+}
+
+/** Recognize runtime-injected messages, including history written before the synthetic flag. */
+export function isSyntheticUserMessage(message: Message): boolean {
+  if (message.role !== "user") return false;
+  if (message.synthetic) return true;
+  if (message.checkpoint) return false;
+  const first = message.content[0];
+  return (
+    first?.type === "text" &&
+    (first.text === "Attached image(s) from the tool result above:" ||
+      first.text.startsWith("[GOAL EVALUATOR]\n") ||
+      first.text.startsWith(
+        "Your previous response was interrupted by a transient network error right after the text above.",
+      ))
+  );
 }
 
 export interface AssistantMessage {
@@ -52,11 +70,34 @@ export interface ToolResultMessage {
   tool_call_id: string;
   name?: string;
   content: string;
+  /** A saved progress placeholder until this invocation has returned a result. */
+  outcomeUnknown?: true;
+  /** Local identity of an unresolved delegation, independent of provider call IDs. */
+  toolInvocationId?: string;
+}
+
+export const UNKNOWN_TOOL_OUTCOME =
+  "No result was saved before this session stopped. The outcome is unknown. Inspect current state before retrying this operation.";
+
+/** Old session snapshots stored the same uncertainty as a tool error without metadata. */
+export function isUnknownToolOutcome(message: ToolResultMessage): boolean {
+  return (
+    message.outcomeUnknown === true ||
+    message.content === `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`
+  );
 }
 
 export interface SystemMessage {
   role: "system";
   content: string;
+  /** Local archive references carried through compaction. */
+  toolResultArchives?: ToolResultArchive[];
+}
+
+export interface ToolResultArchive {
+  toolCallId: string;
+  toolName: string;
+  path: string;
 }
 
 // --- Content Blocks ---
@@ -154,6 +195,10 @@ export interface ToolResultMetadata {
   agentId?: string;
   /** True when the command exceeded its timeout and was force-killed. */
   timedOut?: boolean;
+  /** Cooperative Agent/Task invocation budget metadata, including resume. */
+  budgetExhausted?: boolean;
+  budgetMs?: number;
+  isolationEnforced?: boolean;
   /** Background job id (M38) — set when a tool (Bash) returns a job handle. */
   jobId?: string;
   /** Observed background lifecycle state, after actual producer settlement. */
@@ -279,6 +324,8 @@ export interface ToolContext extends ToolInteraction {
   permissionPolicy?: import("./permission-policy.js").PermissionPolicy;
   /** Call-specific user-memory approval; never inherited by deriveSubContext. */
   approvedUserMemoryWrite?: string;
+  /** Identifies this delegation invocation in the caller's progress snapshot. */
+  toolInvocationId?: string;
   /**
    * The current turn's AbortSignal (set when the agent loop is created). Tools
    * that spawn long-running subprocesses (Bash, Grep, ...) should observe it
@@ -411,7 +458,14 @@ export interface UserQuestion {
 
 export interface SubAgentProgress {
   subagentName: string;
-  phase: "tool_use" | "tool_results" | "done";
+  phase: "started" | "progress" | "tool_use" | "tool_results" | "done";
+  /** Stable identity and lifecycle metadata; resume preserves the same id. */
+  agentId?: string;
+  resumed?: boolean;
+  elapsedMs?: number;
+  budgetMs?: number;
+  budgetExhausted?: boolean;
+  isolationEnforced?: boolean;
   /** Terminal reason for a done event (end_turn, max_turns, model_error…). */
   reason?: string;
   toolName?: string;
@@ -608,6 +662,8 @@ export type StreamEvent =
         cache_creation_input_tokens?: number;
       };
       finish_reason: string;
+      /** Completion is confirmed, but the provider omitted token usage. */
+      usageIncomplete?: true;
       /**
        * Final, signed thinking blocks from the completed message (Anthropic
        * only). Delivered atomically on `done` because the signature arrives
@@ -655,6 +711,7 @@ export type LoopEvent =
   | { type: "model_switched"; from: string; to: string }
   | {
       type: "usage";
+      usageIncomplete?: true;
       usage: {
         input_tokens: number;
         output_tokens: number;
@@ -843,6 +900,7 @@ export interface LoopOptions {
     attempt: number;
     max: number;
     delayMs: number;
+    error: import("./model-error-diagnostics.js").ModelErrorDiagnostic;
   }) => void;
 }
 
@@ -888,6 +946,8 @@ export type AskUserFn = (
   riskHint?: string,
   requestContext?: {
     source: "permission" | "tool";
+    /** Cancels this approval even when there is no tool execution context yet. */
+    signal?: AbortSignal;
     /** Local execution scope for approval rewrites; never serialized to SDK peers. */
     toolContext?: ToolContext;
   },

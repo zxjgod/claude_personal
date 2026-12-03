@@ -14,8 +14,8 @@
 //     the model's read tool (workspace-confined) can open it. `.ccr/` is
 //     dot-prefixed, so Glob (dot:false) and ripgrep (hidden-skip) ignore it,
 //     and it is gitignored.
-//   - Read sets maxResultSizeChars = Infinity, so a Read result never spills —
-//     otherwise "Read → spill → Read the spill" would loop forever.
+//   - Read opts out of routine truncation. After a context overflow, the
+//     loop may archive a large Read result and ask the model to page it.
 //   - Write failures NEVER throw or lose the turn: we fall back to an in-memory
 //     head+tail truncation so the model still gets a bounded, usable result.
 //   - CRITICAL FIX (P0-1): truncation now happens at API call time, NOT in
@@ -24,8 +24,12 @@
 //     tool output for the next model call.
 // ============================================================
 
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ToolResultArchive } from "../types.js";
+import { renameSyncWithRetry } from "../utils/atomic-rename.js";
+import { resolveAllowedWorkspaceFile } from "./utils/path.js";
 
 /**
  * Default cap on model-facing result chars. Matches the old Bash hard-truncate
@@ -103,41 +107,107 @@ export function truncateToolResult(
  * head+tail truncation.
  *
  * NOTE: This function is kept for backward compatibility with any external
- * callers that still want a spill-to-disk path. For the agent loop's message
- * history, see the note in the file header — the loop now stores the FULL
- * result and the adapters call truncateToolResult() at API time instead.
+ * callers that still want a spill-to-disk path. The agent loop uses the
+ * strict archive helper below to keep the original available on recovery.
  */
 export function spillIfLarge(formatted: string, opts: SpillOptions): string {
   const maxChars = opts.maxChars ?? DEFAULT_MAX_RESULT_CHARS;
-  if (formatted.length <= maxChars) {
-    return formatted;
-  }
+  if (formatted.length <= maxChars) return formatted;
+  return (
+    spillToolResultPreview(formatted, opts)?.preview ??
+    preview(
+      formatted,
+      maxChars,
+      `result too long (${formatted.length} chars), shown head + tail only`,
+    )
+  );
+}
+
+/** Return a short model preview only after the exact original has been written. */
+export function spillToolResultPreview(
+  formatted: string,
+  opts: SpillOptions,
+): { preview: string; path: string } | undefined {
+  const maxChars = opts.maxChars ?? DEFAULT_MAX_RESULT_CHARS;
+  if (formatted.length <= maxChars) return undefined;
 
   const totalChars = formatted.length;
   try {
-    const dir = path.join(opts.workspaceRoot, SPILL_DIR);
-    fs.mkdirSync(dir, { recursive: true });
-    const safeName = opts.toolName.replace(/[^a-zA-Z0-9_-]/g, "_");
-    // sessionId comes from --session-id (caller-controlled CLI input) and is
-    // not validated upstream — sanitize it like toolName so a traversal value
-    // ("../../escape") cannot spill outside the tool-results directory.
-    const safeSession = opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const filePath = path.join(dir, `${safeSession}-${safeName}-${stamp}.txt`);
-    fs.writeFileSync(filePath, formatted, "utf-8");
-    return preview(
+    const safeName = opts.toolName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+    const safeSession = opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+    const bytes = Buffer.from(formatted, "utf8");
+    const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 32);
+    const relative = path.join(SPILL_DIR, `${safeSession}-${safeName}-${digest}.txt`);
+    const root = fs.realpathSync.native(opts.workspaceRoot);
+    const target = resolveAllowedWorkspaceFile(relative, opts.workspaceRoot);
+    if (!target.ok || path.relative(root, target.path) !== relative) return undefined;
+    const shortened = preview(
       formatted,
       maxChars,
-      `full ${totalChars}-char result written to ${filePath}; use the read tool on that path to view it in full`,
+      `full ${totalChars}-char result written to ${target.path}; use the read tool on that path with offset and limit to view it in sections`,
     );
+    if (shortened.length >= totalChars) return undefined;
+    const archived = { preview: shortened, path: target.path };
+    fs.mkdirSync(path.dirname(target.path), { recursive: true, mode: 0o700 });
+    const verified = resolveAllowedWorkspaceFile(relative, opts.workspaceRoot);
+    if (!verified.ok || verified.path !== target.path) return undefined;
+    try {
+      const stored = fs.lstatSync(target.path);
+      return stored.isFile() &&
+        stored.size === bytes.length &&
+        fs.readFileSync(target.path).equals(bytes)
+        ? archived
+        : undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+    }
+    const temp = `${target.path}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temp, bytes, { flag: "wx", mode: 0o600 });
+      renameSyncWithRetry(temp, target.path);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+    return archived;
   } catch {
-    // Disk spill failed (read-only fs, blocked path, quota…). Degrade to an
-    // in-memory truncation so the model still gets a bounded, usable result
-    // rather than losing the turn.
-    return preview(
-      formatted,
-      maxChars,
-      `result too long (${totalChars} chars), shown head + tail only`,
-    );
+    return undefined;
   }
+}
+
+/** Render only references to existing archives in the active workspace. */
+export function formatToolResultArchives(
+  entries: ToolResultArchive[],
+  workspaceRoot: string,
+): string {
+  let root: string;
+  try {
+    root = fs.realpathSync.native(workspaceRoot);
+  } catch {
+    return "";
+  }
+  const lines: string[] = [];
+  for (const entry of entries) {
+    if (!path.isAbsolute(entry.path)) continue;
+    const relative = path.relative(root, entry.path);
+    if (
+      path.dirname(relative) !== SPILL_DIR ||
+      !/^[\w-]+-[a-f0-9]{32}\.txt$/.test(path.basename(relative))
+    )
+      continue;
+    const target = resolveAllowedWorkspaceFile(relative, root);
+    if (!target.ok || target.path !== entry.path) continue;
+    try {
+      if (!fs.lstatSync(entry.path).isFile()) continue;
+      lines.push(
+        JSON.stringify({
+          toolCallId: entry.toolCallId.slice(0, 200),
+          toolName: entry.toolName.slice(0, 64),
+          path: entry.path,
+        }),
+      );
+    } catch {
+      // An archive may have been removed since the session was saved.
+    }
+  }
+  return lines.join("\n");
 }

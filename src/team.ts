@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { prepareAgentHooks, scopedHooks } from "./scoped-execution.js";
 // ============================================================
 // Team — stateful multi-agent collaboration (M10)
@@ -16,8 +18,13 @@ import { prepareAgentHooks, scopedHooks } from "./scoped-execution.js";
 // ============================================================
 
 import { agentLoop, WORKER_COMPACT_THRESHOLD } from "./agent-loop.js";
+import { delegationBudgetFromEnv, remainingInvocationBudget } from "./delegation-budget.js";
 import { createModelCaller } from "./llm-adapter.js";
-import { consumeSubagentLoop, subagentTerminalError } from "./subagent-outcome.js";
+import {
+  consumeSubagentLoop,
+  subagentFinishReason,
+  subagentTerminalError,
+} from "./subagent-outcome.js";
 import {
   buildSubagentSystemPrompt,
   extractLastAssistantText,
@@ -59,6 +66,8 @@ export type AgentStatus = "idle" | "running" | "done" | "error" | "stopped";
 
 export interface TeamAgent {
   id: string;
+  /** Distinguishes a new member from a previously deleted member with the same name. */
+  instanceId?: string;
   role: string;
   messages: Message[];
   status: AgentStatus;
@@ -104,44 +113,90 @@ export interface TeamRunContext {
 
 // sessionId -> (agentId -> agent)
 const teams = new Map<string, Map<string, TeamAgent>>();
+type StoredTeamMember = Omit<TeamAgent, "scope">;
+interface TeamTurnStorage {
+  begin(
+    member: TeamAgent,
+    input: Message,
+  ): {
+    member: StoredTeamMember;
+    checkpoint(messages: Message[]): void;
+    watchStop(stop: () => void): () => void;
+    finish(): void;
+  };
+  heldElsewhere(agentId: string): boolean;
+  requestStop(member: TeamAgent): boolean;
+  inspect(member: TeamAgent): StoredTeamMember | undefined;
+}
+const teamTurnStorage = new Map<string, TeamTurnStorage>();
+const activeTurns = new WeakSet<TeamAgent>();
+
+export function bindTeamTurnStorage(sessionId: string, storage?: TeamTurnStorage): void {
+  if (storage) teamTurnStorage.set(sessionId, storage);
+  else teamTurnStorage.delete(sessionId);
+}
+
+export function teamTurnHeldElsewhere(sessionId: string, agentId: string): boolean {
+  return teamTurnStorage.get(sessionId)?.heldElsewhere(normalizeId(agentId)) ?? false;
+}
+
+export function requestRemoteTeamStop(sessionId: string, agentId: string): boolean {
+  const agent = getAgent(sessionId, agentId);
+  return agent ? (teamTurnStorage.get(sessionId)?.requestStop(agent) ?? false) : false;
+}
+
+export function inspectTeamAgent(sessionId: string, agentId: string): StoredTeamMember | undefined {
+  const agent = getAgent(sessionId, agentId);
+  if (!agent || activeTurns.has(agent)) return agent;
+  const latest = teamTurnStorage.get(sessionId)?.inspect(agent);
+  return latest && latest.updatedAt >= agent.updatedAt ? latest : agent;
+}
+
+export function readTeamMember(value: unknown): StoredTeamMember | undefined {
+  if (!value || typeof value !== "object") return;
+  const entry = value as Partial<TeamAgent>;
+  if (
+    typeof entry.id !== "string" ||
+    typeof entry.role !== "string" ||
+    !Array.isArray(entry.messages)
+  )
+    return;
+  const interrupted = entry.status === "running";
+  return {
+    id: entry.id,
+    instanceId: typeof entry.instanceId === "string" ? entry.instanceId : undefined,
+    role: entry.role,
+    messages: entry.messages.filter(
+      (message) => message && ["user", "assistant", "system", "tool"].includes(message.role),
+    ),
+    status: interrupted
+      ? "stopped"
+      : ["idle", "done", "error", "stopped"].includes(String(entry.status))
+        ? entry.status!
+        : "idle",
+    lastOutput: entry.lastOutput ?? "",
+    toolCalls: entry.toolCalls ?? 0,
+    createdAt: entry.createdAt ?? 0,
+    updatedAt: entry.updatedAt ?? Date.now(),
+    error: interrupted
+      ? "The saved Team turn was interrupted or is held by another process. Send a follow-up when the member is available."
+      : entry.error,
+  };
+}
+
 export function restoreTeam(sessionId: string, values: unknown[]): void {
   const members = bucket(sessionId);
   for (const value of values) {
-    if (!value || typeof value !== "object") continue;
-    const entry = value as Partial<TeamAgent>;
-    if (
-      typeof entry.id !== "string" ||
-      typeof entry.role !== "string" ||
-      !Array.isArray(entry.messages)
-    )
-      continue;
+    const entry = readTeamMember(value);
+    if (!entry) continue;
     // Review fix ("同进程 /resume 覆盖仍在运行的 team agent"): the snapshot
     // was serialized when the session was switched away, but in THIS process
     // the agent's loop may still be running (holding its cancellation scope).
     // Replacing it with a scope-less "stopped" copy orphans the live loop —
     // keep the live entry instead.
     const live = members.get(entry.id);
-    if (live && live.status === "running" && live.scope) continue;
-    const interrupted = entry.status === "running";
-    members.set(entry.id, {
-      id: entry.id,
-      role: entry.role,
-      messages: entry.messages.filter(
-        (message) => message && ["user", "assistant", "system", "tool"].includes(message.role),
-      ),
-      status: interrupted
-        ? "stopped"
-        : ["idle", "done", "error", "stopped"].includes(String(entry.status))
-          ? entry.status!
-          : "idle",
-      lastOutput: entry.lastOutput ?? "",
-      toolCalls: entry.toolCalls ?? 0,
-      createdAt: entry.createdAt ?? Date.now(),
-      updatedAt: Date.now(),
-      error: interrupted
-        ? "Previous process ended during this agent turn; send a follow-up to continue."
-        : entry.error,
-    });
+    if (live && (activeTurns.has(live) || (live.status === "running" && live.scope))) continue;
+    members.set(entry.id, entry);
   }
 }
 
@@ -195,6 +250,7 @@ export function createAgents(sessionId: string, specs: CreateSpec[]): CreateResu
     const now = Date.now();
     m.set(id, {
       id,
+      instanceId: randomUUID(),
       role,
       messages: [],
       status: "idle",
@@ -245,6 +301,7 @@ export function deleteAgent(sessionId: string, id: string): boolean {
 /** Test/util. */
 export function resetTeams(): void {
   teams.clear();
+  teamTurnStorage.clear();
   // The semaphore is a module singleton, so a test whose turn was aborted
   // mid-flight (or that deliberately over-subscribes) would otherwise leak
   // slots into the next case and make later ones hang on acquire().
@@ -264,6 +321,9 @@ export interface TurnResult {
   output: string;
   toolCalls: number;
   error?: string;
+  timedOut?: boolean;
+  budgetExhausted?: boolean;
+  budgetMs?: number;
 }
 
 /**
@@ -271,28 +331,158 @@ export interface TurnResult {
  * message history accumulates in place (agentLoop pushes assistant/tool
  * messages), so subsequent calls continue the same conversation.
  */
-export async function runAgentTurn(
+export function startAgentTurn(
   ctx: TeamRunContext,
   agentId: string,
   message: string,
-): Promise<TurnResult> {
+): TurnResult | Promise<TurnResult> {
+  const startTime = Date.now();
+  const delegationBudget = delegationBudgetFromEnv();
   const agent = getAgent(ctx.sessionId, agentId);
   if (!agent) {
     return { output: "", toolCalls: 0, error: `No agent "${agentId}" in this team` };
+  }
+  if (agent.status === "running" || activeTurns.has(agent)) {
+    return { output: "", toolCalls: 0, error: `Agent "${agentId}" is busy (running).` };
   }
   const role = getSubagentType(agent.role);
   if (!role) {
     return { output: "", toolCalls: 0, error: `Agent role "${agent.role}" no longer registered` };
   }
+  if (remainingInvocationBudget(delegationBudget) <= 0) {
+    return {
+      output: "",
+      toolCalls: 0,
+      error: "no invocation budget remains; send a follow-up after more budget is available",
+      timedOut: true,
+      budgetExhausted: true,
+      budgetMs: 0,
+    };
+  }
 
+  const input: Message = { role: "user", content: [{ type: "text", text: message }] };
+  let started: ReturnType<TeamTurnStorage["begin"]> | undefined;
+  try {
+    started = teamTurnStorage.get(ctx.sessionId)?.begin(agent, input);
+  } catch (error) {
+    return {
+      output: "",
+      toolCalls: 0,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (started) Object.assign(agent, started.member);
+  activeTurns.add(agent);
+  return runStartedTurn(ctx, agent, role, input, startTime, delegationBudget, started)
+    .catch((error): TurnResult => {
+      agent.status = "error";
+      agent.error = error instanceof Error ? error.message : String(error);
+      return { output: "", toolCalls: 0, error: agent.error };
+    })
+    .then((result) => {
+      try {
+        started?.finish();
+      } catch (error) {
+        result = {
+          ...result,
+          error: `Team turn save failed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      if (ctx.notifyResults) {
+        pushTaskNotification(ctx.sessionId, {
+          id: `team-${agent.id}`,
+          kind: "team",
+          status: result.error ? "error" : "done",
+          summary: `team agent ${agent.id} ${result.error ? "incomplete" : "completed"}`,
+          outputTail: (result.error || result.output).slice(-500) || undefined,
+        });
+      }
+      return result;
+    })
+    .finally(() => activeTurns.delete(agent));
+}
+
+export async function runAgentTurn(
+  ctx: TeamRunContext,
+  agentId: string,
+  message: string,
+): Promise<TurnResult> {
+  return startAgentTurn(ctx, agentId, message);
+}
+
+function cancellableApproval(approve: AskUserFn, signal: AbortSignal): AskUserFn {
+  return async (tool, input, riskHint, requestContext) => {
+    const stopped = new Error("Team turn stopped before approval was completed");
+    if (signal.aborted) throw stopped;
+    let unsubscribe: (() => void) | undefined;
+    const cancelled = new Promise<never>((_, reject) => {
+      const listener = addAbortListener(signal, () => reject(stopped));
+      unsubscribe = () => listener[Symbol.dispose]();
+    });
+    try {
+      const decision = Promise.resolve().then(() => {
+        if (signal.aborted) throw stopped;
+        return approve(tool, input, riskHint, {
+          source: "tool",
+          ...requestContext,
+          signal,
+        });
+      });
+      return await Promise.race([cancelled, decision]);
+    } finally {
+      unsubscribe?.();
+    }
+  };
+}
+
+async function runStartedTurn(
+  ctx: TeamRunContext,
+  agent: TeamAgent,
+  role: NonNullable<ReturnType<typeof getSubagentType>>,
+  input: Message,
+  startTime: number,
+  delegationBudget: ReturnType<typeof delegationBudgetFromEnv>,
+  storedTurn?: ReturnType<TeamTurnStorage["begin"]>,
+): Promise<TurnResult> {
   const inherited = new Set(agent.messages);
-  agent.messages.push({ role: "user", content: [{ type: "text", text: message }] });
+  let budgetExhausted = false;
+  let effectiveBudgetMs: number | undefined;
+  let workerBudgetTimer: ReturnType<typeof setTimeout> | undefined;
+  let progressHeartbeat: ReturnType<typeof setInterval> | undefined;
+  let progressStarted = false;
+  let terminalProgressReason: string | undefined;
+  let checkpointError: string | undefined;
+  const emitProgress = (
+    phase: SubAgentProgress["phase"],
+    detail: Partial<SubAgentProgress> = {},
+  ) => {
+    try {
+      ctx.onProgress?.({
+        subagentName: agent.id,
+        phase,
+        agentId: agent.id,
+        resumed: inherited.size > 0,
+        elapsedMs: Date.now() - startTime,
+        budgetMs: effectiveBudgetMs,
+        budgetExhausted,
+        isolationEnforced: false,
+        ...detail,
+      });
+    } catch {
+      // Progress observers are diagnostic and cannot strand team slots/scopes.
+    }
+  };
+  agent.messages.push(input);
   agent.status = "running";
   agent.updatedAt = Date.now();
   // M35: fork the agent's scope from the parent signal so a parent abort
   // cascades; task_stop still cancels this scope directly.
   const scope = new CancellationScope(ctx.parentSignal);
   agent.scope = scope;
+  const stopWatching = storedTurn?.watchStop(() => {
+    agent.status = "stopped";
+    scope.cancel("hard", "stopped by task_stop in another process");
+  });
 
   // Bound the fan-out. Acquired AFTER the scope exists so a queued turn still
   // aborts cleanly (Ctrl+C / task_stop while waiting for a slot), and released
@@ -302,6 +492,7 @@ export async function runAgentTurn(
     await teamSlots.acquire(scope.signal);
     slotHeld = true;
   } catch (e) {
+    stopWatching?.();
     scope.dispose();
     agent.scope = undefined;
     agent.status = "stopped";
@@ -324,33 +515,65 @@ export async function runAgentTurn(
   try {
     const config = subagentModelConfig(role, ctx.modelConfig);
     const caller = createModelCaller(config);
+    const askUser = ctx.askUser && cancellableApproval(ctx.askUser, scope.signal);
     // Trust-gate the role's declared hooks (review fix: project agent hooks
     // registered with no gate); untrusted+unapproved hooks are dropped with a
     // note in the prompt instead of running repo shell silently.
-    const roleHooks = await prepareAgentHooks(role, ctx.askUser, ctx.workspaceRoot);
+    const roleHooks = await prepareAgentHooks(role, askUser, ctx.workspaceRoot);
     const systemPrompt = buildSubagentSystemPrompt(
       role,
       [
         role.systemPrompt,
         "",
         `You are team member "${agent.id}" (role: ${agent.role}).`,
-        await preloadAgentSkills(role, ctx.workspaceRoot, ctx.askUser),
+        await preloadAgentSkills(role, ctx.workspaceRoot, askUser),
         ...(roleHooks.note ? ["", roleHooks.note] : []),
       ].join("\n"),
       { workspaceRoot: ctx.workspaceRoot },
     );
     const coreTools = await getCoreToolsForSubagents();
     const tools = resolveSubagentTools(role, coreTools);
+    const remainingBudget = remainingInvocationBudget(delegationBudget);
+    effectiveBudgetMs = Number.isFinite(remainingBudget)
+      ? Math.max(0, Math.floor(remainingBudget))
+      : undefined;
+    if (remainingBudget <= 0) {
+      budgetExhausted = true;
+      scope.cancel("hard", "Team agent time budget exhausted before the first model turn");
+    } else if (Number.isFinite(remainingBudget)) {
+      workerBudgetTimer = setTimeout(() => {
+        budgetExhausted = true;
+        scope.cancel("hard", "Team agent time budget exhausted");
+      }, remainingBudget);
+    }
+    emitProgress("started", { reason: budgetExhausted ? "budget_exhausted" : "running" });
+    progressStarted = true;
+    if (delegationBudget.progressIntervalMs > 0 && !budgetExhausted) {
+      progressHeartbeat = setInterval(() => {
+        if (!scope.signal.aborted) emitProgress("progress", { reason: "running" });
+      }, delegationBudget.progressIntervalMs);
+    }
 
     // P0 Security Fix: Use restricted approver to prevent sub-agents
     // from bypassing permissions on dangerous tools (bash/write/edit)
-    const subApprover = createSubAgentApprover(ctx.askUser, true);
+    const subApprover = createSubAgentApprover(askUser, true);
 
     const loop = agentLoop(agent.messages, tools, caller, config, {
       systemPrompt,
       maxTurns: role.maxTurns ?? AGENT_MAX_TURNS,
       autoCompactThreshold: WORKER_COMPACT_THRESHOLD,
       abortSignal: scope.signal,
+      saveToolBatchProgress:
+        storedTurn &&
+        (async (messages) => {
+          try {
+            storedTurn.checkpoint(messages);
+          } catch (error) {
+            checkpointError = `Team tool checkpoint failed: ${error instanceof Error ? error.message : String(error)}`;
+            scope.cancel("hard", checkpointError);
+            throw error;
+          }
+        }),
       toolContext: deriveSubContext(ctx, {
         jobScopeKey: `team:${agent.id}`,
         modelConfig: config,
@@ -375,29 +598,26 @@ export async function runAgentTurn(
       switch (event.type) {
         case "tool_use":
           toolCalls++;
-          ctx.onProgress?.({
-            subagentName: agent.id,
-            phase: "tool_use",
+          emitProgress("tool_use", {
             toolName: event.name,
             input: event.input,
           });
           break;
         case "tool_results":
-          ctx.onProgress?.({
-            subagentName: agent.id,
-            phase: "tool_results",
-            results: event.results,
-          });
+          emitProgress("tool_results", { results: event.results });
           break;
         case "done":
-          ctx.onProgress?.({ subagentName: agent.id, phase: "done", reason: event.finishReason });
           break;
       }
     });
+    terminalProgressReason = subagentFinishReason(completion);
     error = subagentTerminalError(completion);
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   } finally {
+    stopWatching?.();
+    if (workerBudgetTimer) clearTimeout(workerBudgetTimer);
+    if (progressHeartbeat) clearInterval(progressHeartbeat);
     if (slotHeld) {
       teamSlots.release();
       slotHeld = false;
@@ -410,28 +630,30 @@ export async function runAgentTurn(
   // assistant text, not its accumulated turn-by-turn narration. agentLoop
   // mutated agent.messages in place, so the last assistant text lives there.
   const output = extractLastAssistantText(agent.messages.filter((entry) => !inherited.has(entry)));
+  if (checkpointError) {
+    error = checkpointError;
+  } else if (budgetExhausted) {
+    error = `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}; send a follow-up to continue`;
+  } else if (scope.signal.aborted && !error) {
+    error = "aborted";
+  }
   if (!error && !output) error = "no final report";
   agent.toolCalls += toolCalls;
   agent.lastOutput = output;
   agent.updatedAt = Date.now();
-  // A stop requested mid-run wins over done.
-  if ((agent.status as AgentStatus) !== "stopped") {
+  // A stop or local budget interruption wins over done and remains resumable.
+  if (budgetExhausted) {
+    agent.status = "stopped";
+  } else if ((agent.status as AgentStatus) !== "stopped") {
     agent.status = error ? "error" : "done";
   }
   agent.error = error;
+  terminalProgressReason = budgetExhausted
+    ? "budget_exhausted"
+    : scope.signal.aborted
+      ? "aborted"
+      : (terminalProgressReason ?? "model_error");
 
-  // M41: push, rather than requiring lead-side polling, when the turn was
-  // requested as a background handoff. Existing synchronous callers still
-  // receive the return value as before.
-  if (ctx.notifyResults) {
-    pushTaskNotification(ctx.sessionId, {
-      id: `team-${agent.id}`,
-      kind: "team",
-      status: error ? "error" : "done",
-      summary: `team agent ${agent.id} ${error ? "incomplete" : "completed"}`,
-      outputTail: (output || error || "").slice(-500) || undefined,
-    });
-  }
   if (agent.status === "done") {
     await ctx.hooks
       ?.runEvent?.("TeammateIdle", {
@@ -442,5 +664,17 @@ export async function runAgentTurn(
       .catch(() => {});
   }
 
-  return { output, toolCalls, error };
+  if (progressStarted) emitProgress("done", { reason: terminalProgressReason });
+  return {
+    output,
+    toolCalls,
+    error,
+    ...(budgetExhausted
+      ? {
+          timedOut: true,
+          budgetExhausted: true,
+          budgetMs: effectiveBudgetMs,
+        }
+      : {}),
+  };
 }

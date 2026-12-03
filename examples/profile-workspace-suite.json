@@ -1,0 +1,24 @@
+{
+  "version": "profile-workspace-v1",
+  "patchReplay": true,
+  "maxTurns": 24,
+  "maxOutputTokens": 4096,
+  "timeoutMs": 360000,
+  "allowedTools": ["Read", "Glob", "Grep", "Edit", "Write"],
+  "disallowedTools": ["Agent", "Task", "Workflow"],
+  "cases": [
+    {
+      "name": "workspace-config-profiles",
+      "fixture": "eval-fixtures/profile-workspace",
+      "initialEdits": [
+        {
+          "path": "notes.md",
+          "content": "# Maintainer notes\nKeep the staging confirmation out of this patch.\n"
+        }
+      ],
+      "shellCommands": ["node check.mjs"],
+      "prompt": "Implement named configuration profiles across the schema, resolver, and CLI packages in this workspace. First run the exact `node check.mjs` command and inspect the failing profile checks before editing. README.md defines the contract, including validation, inheritance, isolation, errors, and backward compatibility. Preserve the existing package entry points. Update README.md from its draft state with a fenced JSON example to save as settings.json, a command `node packages/cli/index.mjs settings.json --profile NAME` that uses a profile from that example, and the precedence and unset rules. Keep check.mjs, tests, package manifests, and the maintainer's existing notes.md edit intact. Add no dependencies or build steps. Run `node check.mjs` again after your changes and report the observed initial failure and final result. This is the only approved shell command.",
+      "assertions": [{ "type": "verifier", "path": "verify.mjs", "timeoutMs": 20000 }]
+    }
+  ]
+}

@@ -30,9 +30,8 @@ import {
   isRunActive,
   listRuns,
   loadRun,
-  markRunActive,
+  releaseRun,
   saveRun,
-  unmarkRunActive,
 } from "../subagent-store.js";
 import { TaskTool } from "../tools/extended/task.js";
 import type { ModelConfig, ToolContext } from "../types.js";
@@ -110,11 +109,11 @@ describe("subagent-store — record lifecycle", () => {
   });
 
   it("active-run markers guard in-process runs", () => {
-    expect(isRunActive(sessionId, "a-1")).toBe(false);
-    markRunActive(sessionId, "a-1");
-    expect(isRunActive(sessionId, "a-1")).toBe(true);
-    unmarkRunActive(sessionId, "a-1");
-    expect(isRunActive(sessionId, "a-1")).toBe(false);
+    expect(isRunActive(workspaceRoot, sessionId, "a-1")).toBe(false);
+    expect(claimRun(workspaceRoot, sessionId, "a-1")).toBe("claimed");
+    expect(isRunActive(workspaceRoot, sessionId, "a-1")).toBe(true);
+    releaseRun(workspaceRoot, sessionId, "a-1");
+    expect(isRunActive(workspaceRoot, sessionId, "a-1")).toBe(false);
   });
 });
 
@@ -184,12 +183,19 @@ describe("TaskTool — resume (拍板 #19)", () => {
     const run = createRun(workspaceRoot, sessionId, "general", "d", "p");
     run.status = "interrupted"; // disk state not "running"…
     saveRun(workspaceRoot, run);
-    markRunActive(sessionId, run.agentId); // …but live in THIS process
+    expect(
+      claimRun(
+        workspaceRoot,
+        sessionId,
+        run.agentId,
+        loadRun(workspaceRoot, sessionId, run.agentId),
+      ),
+    ).toBe("claimed");
     try {
       const r = await TaskTool.call({ description: "d", prompt: "p", resume: run.agentId }, ctx());
       expect(r.error).toContain("still running");
     } finally {
-      unmarkRunActive(sessionId, run.agentId);
+      releaseRun(workspaceRoot, sessionId, run.agentId);
     }
   });
 
@@ -227,14 +233,26 @@ describe("subagent-store — file-safe ids and run claims", () => {
   it("claimRun admits exactly one writer per run", () => {
     const run = createRun(workspaceRoot, sessionId, "general", "d", "p");
     try {
-      expect(claimRun(sessionId, run.agentId)).toBe(true);
-      expect(isRunActive(sessionId, run.agentId)).toBe(true);
-      expect(claimRun(sessionId, run.agentId)).toBe(false);
+      expect(claimRun(workspaceRoot, sessionId, run.agentId)).toBe("claimed");
+      expect(isRunActive(workspaceRoot, sessionId, run.agentId)).toBe(true);
+      expect(claimRun(workspaceRoot, sessionId, run.agentId)).toBe("busy");
     } finally {
-      unmarkRunActive(sessionId, run.agentId);
+      releaseRun(workspaceRoot, sessionId, run.agentId);
     }
-    expect(claimRun(sessionId, run.agentId)).toBe(true);
-    unmarkRunActive(sessionId, run.agentId);
+    expect(claimRun(workspaceRoot, sessionId, run.agentId)).toBe("claimed");
+    releaseRun(workspaceRoot, sessionId, run.agentId);
+  });
+
+  it("rejects a resume when another save changed the record before the claim", () => {
+    const run = createRun(workspaceRoot, sessionId, "general", "d", "p");
+    saveRun(workspaceRoot, run);
+    const earlier = loadRun(workspaceRoot, sessionId, run.agentId)!;
+    run.status = "completed";
+    run.report = "new report";
+    saveRun(workspaceRoot, run);
+    expect(claimRun(workspaceRoot, sessionId, run.agentId, earlier)).toBe("changed");
+    expect(isRunActive(workspaceRoot, sessionId, run.agentId)).toBe(false);
+    expect(loadRun(workspaceRoot, sessionId, run.agentId)?.report).toBe("new report");
   });
 
   it("deleteRunsInDir removes the session records (session-delete wiring)", () => {

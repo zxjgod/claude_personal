@@ -168,6 +168,29 @@ describe("TuiStore", () => {
     expect(store.getSnapshot().overlay).toBeNull();
   });
 
+  it("cancels only the requested permission and preserves the order of other overlays", async () => {
+    const store = new TuiStore("p/m");
+    const active = new AbortController();
+    const queued = new AbortController();
+    const first = store.askPermission("first", undefined, undefined, undefined, undefined, {
+      signal: active.signal,
+    });
+    const second = store.askPermission("second", undefined, undefined, undefined, undefined, {
+      signal: queued.signal,
+    });
+    const third = store.askPermission("third");
+    const original = store.getSnapshot().overlay;
+    queued.abort();
+    expect(store.getSnapshot().overlay).toBe(original);
+    active.abort();
+    expect(store.getSnapshot().overlay).toMatchObject({ kind: "permission", header: "third" });
+    if (original?.kind === "permission") original.resolve("always");
+    const visible = store.getSnapshot().overlay;
+    expect(visible).toMatchObject({ kind: "permission", header: "third" });
+    if (visible?.kind === "permission") visible.resolve("yes");
+    await expect(Promise.all([first, second, third])).resolves.toEqual(["no", "no", "yes"]);
+  });
+
   it("resolves a question overlay with selected labels", async () => {
     const store = new TuiStore("p/m");
     const p = store.askQuestion("Pick", "which?", [{ label: "A" }, { label: "B" }], true);

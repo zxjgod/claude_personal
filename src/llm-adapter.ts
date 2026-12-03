@@ -19,6 +19,10 @@ import {
   resolveEffortMaxTokens,
 } from "./effort.js";
 import {
+  IncompleteModelStreamError,
+  isTransientConnectionError,
+} from "./model-error-diagnostics.js";
+import {
   DEFAULT_ANTHROPIC_MODEL,
   isOpenAIReasoningModel,
   modelMaxOutput,
@@ -207,6 +211,8 @@ async function* openAICompatibleCaller(
   const STREAM_STALL_TIMEOUT_MS = 5 * 60 * 1000;
   const combined = createStallController(abortSignal, STREAM_STALL_TIMEOUT_MS);
   const combinedSignal = combined.signal;
+  let finishReason: string | undefined;
+  let usage: Extract<StreamEvent, { type: "done" }>["usage"] | undefined;
 
   try {
     const stream = await client.chat.completions.create(
@@ -232,11 +238,6 @@ async function* openAICompatibleCaller(
     // Parse streaming response
     const toolCallBuffers: Map<number, { id: string; name: string; arguments: string }> = new Map();
 
-    let usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number } = {
-      input_tokens: 0,
-      output_tokens: 0,
-    };
-    let finishReason = "stop";
     let toolCallsEmitted = false;
 
     const emitToolCalls = function* (): Generator<StreamEvent> {
@@ -273,6 +274,25 @@ async function* openAICompatibleCaller(
     for await (const chunk of stream) {
       combined.touch(); // stall watchdog: any stream activity rearms the timer
       if (abortSignal?.aborted) break;
+      // Usage may arrive with the terminal chunk or in its own trailer.
+      // OpenAI's prompt_tokens includes cached tokens; the breakdown is additional.
+      if (
+        chunk.usage &&
+        Number.isFinite(chunk.usage.prompt_tokens) &&
+        chunk.usage.prompt_tokens >= 0 &&
+        Number.isFinite(chunk.usage.completion_tokens) &&
+        chunk.usage.completion_tokens >= 0
+      ) {
+        usage = {
+          input_tokens: chunk.usage.prompt_tokens,
+          output_tokens: chunk.usage.completion_tokens,
+          cache_read_input_tokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
+        };
+      }
+      if (finishReason) {
+        if (usage) break;
+        continue;
+      }
       const delta = chunk.choices[0]?.delta;
 
       // Text delta
@@ -308,55 +328,38 @@ async function* openAICompatibleCaller(
         }
       }
 
-      // Usage — with stream_options.include_usage this arrives in a final
-      // chunk whose `choices` array is empty, AFTER the finish_reason chunk.
-      // OpenAI's prompt_tokens is the total input billed for the call; when the
-      // provider serves a prompt-cache hit it reports `prompt_tokens_details.
-      // cached_tokens` separately. We keep input_tokens == prompt_tokens (the
-      // non-cached + cached total billed) and surface cached_tokens as
-      // cache_read so /cost and autoCompact see a cache breakdown consistent
-      // with the Anthropic path. (input_tokens here is NOT double-counted:
-      // prompt_tokens already includes cached tokens, so we do not add
-      // cache_read on top — unlike Anthropic where input_tokens excludes them.)
-      if (chunk.usage) {
-        const cached = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
-        usage = {
-          input_tokens: chunk.usage.prompt_tokens || 0,
-          output_tokens: chunk.usage.completion_tokens || 0,
-          cache_read_input_tokens: cached,
-        };
-      }
-
-      // Finish reason — emit completed tool calls now, but defer the `done`
-      // event until the stream fully drains so the usage chunk is included.
+      // Confirm tool calls at the finish boundary and allow a usage trailer.
       if (chunk.choices[0]?.finish_reason) {
         finishReason = chunk.choices[0].finish_reason;
         yield* emitToolCalls();
+        if (usage) break;
       }
     }
-
-    // Stream drained — emit tool calls if finish_reason never fired, then done.
-    // If the caller aborted mid-stream, surface a recoverable error so the loop
-    // can stop cleanly instead of committing partial tool calls.
-    if (abortSignal?.aborted) {
-      yield { type: "error", error: new Error("Aborted") };
-      return;
-    }
-    yield* emitToolCalls();
-    yield { type: "done", usage, finish_reason: finishReason };
   } catch (error) {
-    // The SDK may normalize an AbortController timeout to a generic
-    // AbortError. Preserve a distinct TimeoutError so the agent loop retries a
-    // transient provider timeout instead of treating it as Ctrl+C.
-    if (combinedSignal.aborted && !abortSignal?.aborted) {
+    if (abortSignal?.aborted) throw error;
+    // A transport failure while waiting for optional usage does not undo an
+    // acknowledged response. Before confirmation the loop must retry it.
+    const stalled = combinedSignal.aborted;
+    if (!finishReason && stalled) {
       const timeoutError = new Error("Request timed out");
       timeoutError.name = "TimeoutError";
       throw timeoutError;
     }
-    throw error;
+    if (!finishReason || (!stalled && !isTransientConnectionError(error))) throw error;
   } finally {
     combined.cleanup();
   }
+  if (abortSignal?.aborted) {
+    yield { type: "error", error: new Error("Aborted") };
+    return;
+  }
+  if (!finishReason) throw new IncompleteModelStreamError("finish_reason");
+  yield {
+    type: "done",
+    usage: usage ?? { input_tokens: 0, output_tokens: 0 },
+    usageIncomplete: !usage || undefined,
+    finish_reason: finishReason,
+  };
 }
 
 // --- Format Tools for OpenAI ---

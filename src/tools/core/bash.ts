@@ -2,10 +2,7 @@
 // Bash Tool
 // ============================================================
 
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
-import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 import { z } from "zod";
 import { runWindowsSandbox } from "../../native-sandbox.js";
@@ -23,6 +20,7 @@ import { createContextJob, settleJob } from "../job-store.js";
 import { buildTool } from "../registry.js";
 import { getCwd, rememberCd } from "../session-cwd.js";
 import { bashCommandIsReadOnly } from "../utils/command.js";
+import { startOwnedShell } from "../utils/shell-supervisor.js";
 
 const BashSchema = z.strictObject({
   command: z.string().describe("The CLI command to execute"),
@@ -161,21 +159,11 @@ export const BashTool: Tool = buildTool({
 
     const abortSignal = context.abortSignal;
 
-    // IMPORTANT: We deliberately do NOT use `exec`/`execAsync` here.
-    //
-    // On Windows, `exec(cmd, { shell: 'cmd.exe' })` spawns cmd.exe as the
-    // direct child, and the real command runs as a *grandchild* of cmd.exe.
-    // When `exec`'s `timeout` (or AbortSignal) fires, Node only kills the
-    // direct child (cmd.exe). The grandchild becomes an orphan that keeps
-    // holding the stdout/stderr pipe write-ends. Because the pipe never
-    // closes, the `execAsync` promise never settles — the agent loop hangs
-    // forever (UI spinner never stops), and Ctrl+C is ineffective.
-    //
-    // Fix: spawn the shell ourselves and, on timeout/abort, kill the ENTIRE
-    // process tree with `taskkill /T /F` (Windows) or a process-group signal
-    // (Unix). This guarantees the pipe closes and the promise always settles.
-
-    const { child, killTree } = spawnShell(input.command, cwd);
+    // The supervisor owns both the shell and descendant output pipes even if the CLI dies.
+    const running = startOwnedShell({ command: input.command, args: [], cwd, shell: shellName() });
+    if (!running)
+      return { content: "", error: "Shell supervisor missing; rebuild or reinstall CCR." };
+    const { child, killTree } = running;
 
     let stdout = "";
     let stderr = "";
@@ -352,42 +340,6 @@ export function cmdQuoteToggles(command: string): number {
 }
 
 /**
- * Spawn the command in its own shell and return the child plus a killTree that
- * terminates the WHOLE process tree. This is the shared core of the foreground
- * and background paths — the tree kill is what prevents the Windows
- * orphan-deadlock described in `call` above.
- */
-function spawnShell(command: string, cwd: string): { child: ChildProcess; killTree: () => void } {
-  const child = spawn(command, [], {
-    cwd,
-    shell: shellName(),
-    windowsHide: true,
-    // On Unix, give the child its own process group so we can signal the
-    // whole tree via process.kill(-pid). On Windows we use taskkill /T.
-    detached: process.platform !== "win32",
-  });
-
-  const killTree = () => {
-    if (child.pid === undefined) return;
-    try {
-      if (process.platform === "win32") {
-        // /T = kill tree, /F = force
-        spawn(absoluteWindowsBinary("taskkill"), ["/PID", String(child.pid), "/T", "/F"], {
-          windowsHide: true,
-          stdio: "ignore",
-        }).unref();
-      } else {
-        process.kill(-child.pid, "SIGKILL");
-      }
-    } catch {
-      // Process may already be gone — ignore.
-    }
-  };
-
-  return { child, killTree };
-}
-
-/**
  * Background path (M38): spawn detached, register a session job, and return the
  * job id immediately. Output accumulates on the job; the job settles when the
  * process tree exits or is killed via job_kill.
@@ -399,30 +351,16 @@ function spawnShell(command: string, cwd: string): { child: ChildProcess; killTr
  * stop one is an explicit job_kill. This mirrors task/sub-agent semantics.
  */
 function runInBackground(input: BashInput, context: ToolContext, cwd: string): ToolResult {
-  const supervisor = [
-    "../../background-shell.mjs",
-    "../background-shell.mjs",
-    "./background-shell.mjs",
-  ]
-    .map((relative) => fileURLToPath(new URL(relative, import.meta.url)))
-    .find(existsSync);
-  if (!supervisor)
-    return { content: "", error: "Background shell supervisor missing; rebuild or reinstall CCR." };
+  const running = startOwnedShell({ command: input.command, args: [], cwd, shell: shellName() });
+  if (!running)
+    return { content: "", error: "Shell supervisor missing; rebuild or reinstall CCR." };
+  const { child, killTree } = running;
   const job = createContextJob(context, {
     kind: "bash",
     command: input.command,
     description: input.description,
   });
 
-  const child = spawn(process.execPath, [supervisor], {
-    detached: true,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
-  const send = (message: object) => {
-    if (child.connected) child.send(message, () => {});
-  };
-  const killTree = () => send({ type: "stop" });
   job.kill = killTree;
 
   // Decode incrementally (same multibyte-safety rationale as the foreground path).
@@ -496,8 +434,6 @@ function runInBackground(input: BashInput, context: ToolContext, cwd: string): T
     // "kill 提前 settle" 的另一半——settle 现在发生在真实退出处).
     settleJob(job, job.killReason ? "killed" : code === 0 ? "done" : "error", code);
   });
-  send({ type: "start", command: input.command, shell: shellName(), cwd });
-
   const preview = input.description || input.command;
   return {
     content:

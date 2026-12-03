@@ -17,7 +17,7 @@
 // what was appended since (see agent-loop), not a full re-tokenize each turn.
 // ============================================================
 
-import type { Message } from "./types.js";
+import { isUnknownToolOutcome, type Message, type ToolResultArchive } from "./types.js";
 
 /**
  * Marker embedded in the summary system message autoCompact produces. Layer 1
@@ -25,6 +25,38 @@ import type { Message } from "./types.js";
  * summary exists, the pre-summary history is physically gone from the window.
  */
 export const COMPACT_BOUNDARY_MARKER = "[CONVERSATION SUMMARY]";
+export const TOOL_RESULT_ARCHIVE_MARKER = "[TOOL RESULT ARCHIVE INDEX]";
+export const MAX_TOOL_RESULT_ARCHIVES = 16;
+
+/** Keep the newest distinct archives, including references held by an older summary. */
+export function collectToolResultArchives(messages: readonly Message[]): ToolResultArchive[] {
+  const recent = new Map<string, ToolResultArchive>();
+  for (
+    let index = messages.length - 1;
+    index >= 0 && recent.size < MAX_TOOL_RESULT_ARCHIVES;
+    index--
+  ) {
+    const message = messages[index];
+    if (message.role !== "system" || !Array.isArray(message.toolResultArchives)) continue;
+    const entries = message.toolResultArchives;
+    for (
+      let offset = entries.length - 1;
+      offset >= 0 && recent.size < MAX_TOOL_RESULT_ARCHIVES;
+      offset--
+    ) {
+      const entry = entries[offset];
+      if (
+        typeof entry?.toolCallId !== "string" ||
+        typeof entry.toolName !== "string" ||
+        typeof entry.path !== "string"
+      )
+        continue;
+      const key = JSON.stringify([entry.toolCallId, entry.path]);
+      if (!recent.has(key)) recent.set(key, entry);
+    }
+  }
+  return [...recent.values()].reverse();
+}
 
 /**
  * Short stub left in place of an evicted tool result (kept tiny, content-free).
@@ -179,6 +211,7 @@ export function dedupeToolResults(
     if (protectedRecent.has(i)) continue;
     const m = out[i];
     if (m.role !== "tool" || typeof m.content !== "string") continue;
+    if (isUnknownToolOutcome(m)) continue;
     if (!COMPACTABLE_TOOLS.has(m.name ?? "")) continue;
     if (m.content.length < minChars) continue;
     if (m.content.startsWith("[evicted:") || m.content.startsWith("[duplicate of")) continue; // idempotent
@@ -265,6 +298,7 @@ export function applyToolResultBudget(
     if (total <= maxTotalChars) break;
     const m = out[i];
     if (m.role !== "tool" || typeof m.content !== "string") continue;
+    if (isUnknownToolOutcome(m)) continue;
     if (!COMPACTABLE_TOOLS.has(m.name ?? "")) continue; // protect semantic tools
     const content = m.content;
     if (content.length <= headChars + tailChars) continue; // not worth trimming
@@ -328,6 +362,7 @@ export function microcompact(
   for (const i of evictable) {
     const m = out[i];
     if (m.role !== "tool" || typeof m.content !== "string") continue;
+    if (isUnknownToolOutcome(m)) continue;
     if (!COMPACTABLE_TOOLS.has(m.name ?? "")) continue; // protect semantic tools
     const stub = evictionStub(m.name, m.content.length, m.tool_call_id);
     // Already evicted (idempotent) or too small to bother.

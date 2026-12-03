@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { recordChange } from "../../change-tracker.js";
-import { shadowBeforeWrite } from "../../checkpoint.js";
+import { withCheckpointedFileEdit } from "../../checkpoint.js";
 import { checkDangerousPattern, isBlockedPath } from "../../permissions.js";
 import { checkReadBeforeEdit, refreshRead } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
@@ -69,53 +69,54 @@ export const WriteTool: Tool = buildTool({
     }
 
     try {
-      // Overwriting an existing file without having read it silently clobbers
-      // unseen content — enforce the same read-before-write gate the Edit
-      // tools use (new files pass unconditionally).
-      const existed = fs.existsSync(filePath);
-      if (existed) {
-        const gate = checkReadBeforeEdit(context.sessionId, filePath, statMtimeMs(filePath));
-        if (!gate.ok) {
-          return { content: "", error: gate.reason! };
+      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+        // Overwriting an existing file without having read it silently clobbers
+        // unseen content — enforce the same read-before-write gate the Edit
+        // tools use (new files pass unconditionally).
+        const existed = fs.existsSync(filePath);
+        if (existed) {
+          const gate = checkReadBeforeEdit(context.sessionId, filePath, statMtimeMs(filePath));
+          if (!gate.ok) {
+            return { content: "", error: gate.reason! };
+          }
         }
-      }
 
-      // Create parent directories
-      const dir = path.dirname(filePath);
-      fs.mkdirSync(dir, { recursive: true });
+        // Create parent directories
+        const dir = path.dirname(filePath);
+        fs.mkdirSync(dir, { recursive: true });
 
-      shadowBeforeWrite(context.sessionId, filePath); // P0-3: shadow for rewind
-      fs.writeFileSync(filePath, input.content, "utf-8");
-      invalidateToolWritableScopes(context); // M3: listing cache
+        write(input.content);
+        invalidateToolWritableScopes(context); // M3: listing cache
 
-      // Keep the read tracker current so a follow-up Edit sees fresh state.
-      const after = statMtimeMs(filePath);
-      if (after !== undefined) refreshRead(context.sessionId, filePath, after);
+        // Keep the read tracker current so a follow-up Edit sees fresh state.
+        const after = statMtimeMs(filePath);
+        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
 
-      const size = Buffer.byteLength(input.content, "utf-8");
-      const action = existed ? "Updated" : "Created";
-      const lines = input.content.split("\n");
-      const preview = lines.slice(0, 10).join("\n");
+        const size = Buffer.byteLength(input.content, "utf-8");
+        const action = existed ? "Updated" : "Created";
+        const lines = input.content.split("\n");
+        const preview = lines.slice(0, 10).join("\n");
 
-      recordChange(
-        context.sessionId,
-        relForDisplay(filePath, context.workspaceRoot),
-        existed ? "modified" : "created",
-        formatSize(size),
-      );
+        recordChange(
+          context.sessionId,
+          relForDisplay(filePath, context.workspaceRoot),
+          existed ? "modified" : "created",
+          formatSize(size),
+        );
 
-      return {
-        content: `${action} file: ${input.filePath} (${formatSize(size)})`,
-        metadata: {
-          fileSize: size,
-          codePreview: {
-            filePath: input.filePath,
-            text: preview.slice(0, 4000),
-            totalLines: lines.length,
-            truncated: preview.length > 4000,
+        return {
+          content: `${action} file: ${input.filePath} (${formatSize(size)})`,
+          metadata: {
+            fileSize: size,
+            codePreview: {
+              filePath: input.filePath,
+              text: preview.slice(0, 4000),
+              totalLines: lines.length,
+              truncated: preview.length > 4000,
+            },
           },
-        },
-      };
+        };
+      });
     } catch (error) {
       return {
         content: "",

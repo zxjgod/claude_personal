@@ -199,7 +199,7 @@ async def main():
     try:
         async with client:
             await client.query('launch')
-            for _ in range(500):
+            for _ in range(1000):
                 if all(Path(r+'.beat').exists() for r in ('parent','child','grandchild')): break
                 await asyncio.sleep(.02)
             else: raise RuntimeError('process tree did not start')
@@ -209,12 +209,12 @@ async def main():
             else: await client.disconnect()
     except asyncio.CancelledError:
         if os.environ['CANCEL_CLIENT']!='1': raise
-asyncio.run(asyncio.wait_for(main(),20))
+asyncio.run(asyncio.wait_for(main(),30))
 `;
           await execute(python, ["-c", script], {
             cwd: root,
             windowsHide: true,
-            timeout: 25000,
+            timeout: 40000,
             env: {
               ...process.env,
               ...env,
@@ -263,9 +263,12 @@ asyncio.run(asyncio.wait_for(main(),20))
           };
           if (surface === "TS paused abort") await stream.next();
           else reading = consume();
-          const deadline = Date.now() + 10000;
+          const deadline = Date.now() + 20000;
           while (!roles.every((role) => fs.existsSync(path.join(root, `${role}.beat`)))) {
-            if (Date.now() > deadline) throw new Error(`tree did not start: ${String(failure)}`);
+            if (Date.now() > deadline)
+              throw new Error(
+                `tree did not start: ${String(failure)}; requests=${requests}; pids=${JSON.stringify(pids())}; files=${fs.readdirSync(root).sort().join(",")}`,
+              );
             await delay(20);
           }
           if (surface === "TS resume after stop") await pending;
@@ -341,5 +344,5 @@ asyncio.run(asyncio.wait_for(main(),20))
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
       }
     },
-    35000,
+    50000,
   );

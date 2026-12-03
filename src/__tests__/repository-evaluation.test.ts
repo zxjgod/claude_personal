@@ -145,6 +145,129 @@ it("routes read-only shell commands through the fixed-command approval gate in t
 }, 60000);
 
 it.each([
+  "reference",
+  "missing-inheritance",
+  "changed-notes",
+])("workspace profile evaluation checks %s through the real CLI", async (candidate) => {
+  const profileSuite = JSON.parse(
+    fs.readFileSync(path.join(suiteDirectory, "profile-workspace-suite.json"), "utf8"),
+  );
+  const referenceDirectory = path.join(suiteDirectory, "eval-fixtures/profile-workspace/reference");
+  const files = [
+    "packages/schema/index.mjs",
+    "packages/resolver/index.mjs",
+    "packages/cli/index.mjs",
+    "README.md",
+  ];
+  if (candidate === "changed-notes") files.push("notes.md");
+  const check = { name: "bash", args: { command: "node check.mjs", description: "run checks" } };
+  const createSteps = (workspace: string) => {
+    const steps: { name: string; args: Record<string, string> }[] = [check];
+    for (const file of files) {
+      const target = path.join(workspace, file);
+      let content =
+        file === "notes.md"
+          ? "# Maintainer notes\n"
+          : fs.readFileSync(path.join(referenceDirectory, file), "utf8");
+      if (candidate === "missing-inheritance" && file === "packages/resolver/index.mjs")
+        content = content.replace("profile = layer.extends;", "profile = undefined;");
+      steps.push(
+        { name: "read", args: { file_path: target } },
+        { name: "write", args: { file_path: target, content } },
+      );
+    }
+    steps.push(check);
+    return steps;
+  };
+  let steps: ReturnType<typeof createSteps> = [];
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const { messages } = JSON.parse(body);
+    const turn = messages.filter((message: { role: string }) => message.role === "tool").length;
+    const step = steps[turn];
+    const delta = step
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: `profile-${turn}`,
+              type: "function",
+              function: { name: step.name, arguments: JSON.stringify(step.args) },
+            },
+          ],
+        }
+      : { content: "Observed the initial failure and ran the checks after updating the packages." };
+    response.setHeader("Content-Type", "text/event-stream");
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: step ? "tool_calls" : "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    const report = await runEvaluation(profileSuite, {
+      suiteDirectory,
+      env: {
+        LLM_PROVIDER: "custom",
+        LLM_MODEL: "fixture",
+        LLM_API_KEY: "fixture-unused",
+        LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+        CCR_AUTO_MEMORY_EXTRACT: "0",
+      },
+      query: (input: Parameters<typeof query>[0]) => {
+        if (!input.options?.cwd) throw new Error("Expected the isolated evaluation workspace");
+        steps = createSteps(input.options.cwd);
+        return query({
+          ...input,
+          options: {
+            ...input.options,
+            cliModule: path.resolve("src/cli.ts"),
+            env: {
+              ...input.options.env,
+              NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+            },
+          },
+        });
+      },
+    });
+    const result = report.cases[0];
+    expect(result.error).toBeUndefined();
+    expect(result.shell_approval).toBe("all-shell-ask-v1");
+    const toolResults = result.tool_trace.filter(
+      (event: { type: string }) => event.type === "tool_result",
+    );
+    expect(toolResults[0]).toMatchObject({
+      is_error: true,
+      content: expect.stringContaining("PROFILE_CHECK_FAILED"),
+    });
+    expect(toolResults.at(-1)).toMatchObject({
+      is_error: false,
+      content: expect.stringContaining("PROFILE_CHECK_PASSED"),
+    });
+    if (candidate === "reference") {
+      expect(result.assertions[0]).toMatchObject({ passed: true, patch_replay_passed: true });
+      expect(report.passed).toBe(1);
+      for (const file of files) expect(result.patch).toContain(`b/${file}`);
+      expect(result.patch).not.toContain("b/notes.md");
+    } else {
+      expect(report.passed).toBe(0);
+      expect(result.assertions[0]).toMatchObject({
+        passed: false,
+        phase: "workspace",
+        error: expect.stringContaining(
+          candidate === "changed-notes"
+            ? "Preserve the maintainer's existing edit"
+            : "Resolve ancestors before the selected profile",
+        ),
+      });
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+}, 90000);
+
+it.each([
   "repair",
   "migration",
   "ignored-source",

@@ -58,7 +58,7 @@ export function withModelBudget(caller: ModelCaller): ModelCaller {
           // An adapter that omits usage fields would otherwise poison `spent`
           // with NaN; charge the full reservation instead (conservative).
           budget.spent +=
-            Number.isFinite(inTok) && Number.isFinite(outTok)
+            !event.usageIncomplete && Number.isFinite(inTok) && Number.isFinite(outTok)
               ? (inTok * pricing.input + outTok * pricing.output) / 1e6
               : reservation;
         }

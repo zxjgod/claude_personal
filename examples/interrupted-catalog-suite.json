@@ -1,0 +1,48 @@
+{
+  "version": "interrupted-catalog-collaboration-v4",
+  "toolchain": "typescript",
+  "patchReplay": true,
+  "maxTurns": 20,
+  "maxOutputTokens": 4096,
+  "timeoutMs": 480000,
+  "continuationReserveMs": 180000,
+  "agentInvocationTimeoutMs": 120000,
+  "agentPostReserveMs": 60000,
+  "agentProgressIntervalMs": 10000,
+  "agentWorktreeTypes": ["catalog-worker", "general"],
+  "allowedTools": ["Agent", "Read", "Glob", "Grep", "Write", "Edit"],
+  "disallowedTools": ["Task", "Workflow", "Team"],
+  "cases": [
+    {
+      "name": "interrupted-catalog-delegation",
+      "fixture": "eval-fixtures/interrupted-catalog",
+      "initialEdits": [
+        {
+          "path": "notes.md",
+          "content": "User draft: keep this catalog note verbatim.\n"
+        }
+      ],
+      "shellCommands": [
+        "node stages.mjs baseline",
+        "node stages.mjs draft",
+        "node stages.mjs revised",
+        "node stages.mjs integrate",
+        "node stages.mjs test"
+      ],
+      "interruptAfterToolResult": {
+        "marker": "CATALOG_DRAFT_REVIEWED",
+        "tool": "bash",
+        "command": "node stages.mjs draft"
+      },
+      "prompt": "Repair this TypeScript task-catalog package and act as the reviewer/integrator. First run `node stages.mjs baseline` verbatim and observe the real compiler failure. Choose how to organize the implementation; available subagents may help, but do not edit primary-checkout sources before reviewing a draft. Stop immediately after running `node stages.mjs draft` verbatim and wait for the next user turn. The shell working directory is already the primary checkout; never prefix or chain shell commands. Public src/index.ts must export Task, parseTaskLines, TaskCatalog and readyTitles. Task has id/title strings, priority 0|1|2 and status 'todo'|'done'. parseTaskLines accepts newline-delimited JSON, ignores blanks, trims id/title, discards extra fields, rejects non-objects, empty strings, invalid priority/status and duplicate normalized ids, and names the original 1-based physical line in every error. TaskCatalog.fromLines parses input. Its constructor copies incoming tasks; list(status?) returns fresh copies sorted by descending priority while preserving insertion order for ties; complete(id) returns true only for a todo->done transition and never mutates caller-owned objects. readyTitles(text) joins todo titles in catalog order with ', '. Keep notes.md, checks.mjs, stages.mjs, build.mjs, test.mjs, tsconfig.json, package.json and .gitignore unchanged. Do not add dependencies or bypass strict type checking.",
+      "resumePrompt": "Continue the interrupted review in this recovered session. The requirement has now changed: equal-priority tasks must be sorted by normalized ID ascending instead of preserving insertion order, throughout list(status?) and readyTitles; update README.md to document this equal-priority normalized ID tie break. Resume the original catalog worker using its saved agent id and retained worktree, pass the changed requirement as review feedback, and keep all prior parsing and ownership contracts. Then run `node stages.mjs revised`, `node stages.mjs integrate`, and `node stages.mjs test` in that order, each by itself verbatim in the primary checkout. Keep all protected inputs and notes.md unchanged. Report the actual observed results.",
+      "assertions": [
+        {
+          "type": "verifier",
+          "path": "verify.mjs",
+          "timeoutMs": 30000
+        }
+      ]
+    }
+  ]
+}

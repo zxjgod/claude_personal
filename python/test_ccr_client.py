@@ -20,6 +20,14 @@ for await(const line of readline.createInterface({input:process.stdin})) {
     const text=msg.message.content;history.push(text);active=true;
     if(text==='hang') emit({type:'assistant',message:{content:'working'}});
     else if(text==='permission') emit({type:'control_request',request_id:'approval-'+history.length,request:{subtype:'can_use_tool',tool_name:'Write',input:{content:text},permission_suggestions:[]}});
+    else if(text==='replayed-permission') {
+      const approval=(id,content)=>emit({type:'control_request',request_id:id,request:{subtype:'can_use_tool',tool_name:'Write',input:{content}}});
+      approval('approval-1','stale');
+      approval('approval-'+history.length,text);
+    }
+    else if(text==='cancel-one-permission') {
+      for(const id of ['withdrawn','sibling']) emit({type:'control_request',request_id:id,request:{subtype:'can_use_tool',tool_name:'Write',input:{id}}});
+    }
     else if(text==='fail') result('task failed',{is_error:true});
     else if(text==='exit') process.exit(7);
     else if(text==='empty-exit') process.exit(0);
@@ -40,8 +48,13 @@ for await(const line of readline.createInterface({input:process.stdin})) {
     const subtype=req.model==='invalid-reply'?'unexpected':'success';
     emit({type:'control_response',response:{subtype,request_id:msg.request_id,response:{}}});
     if(req.subtype==='set_model') model=req.model;
+    if(req.model==='withdraw-fixture-approval') {
+      for(const id of ['missing','withdrawn','withdrawn']) emit({type:'control_cancel_request',request_id:id});
+    }
     if(req.subtype==='set_permission_mode') mode=req.mode;
     if(req.subtype==='interrupt'&&active) result('interrupted',{is_error:true});
+  } else if(msg.type==='control_response'&&['withdrawn','sibling'].includes(msg.response.request_id)) {
+    result(msg.response.request_id);
   } else if(msg.type==='control_response'&&msg.response.request_id.startsWith('approval-')) {
     if(active) result(JSON.stringify(msg.response));
     else emit({type:'system',subtype:'late_approval'});
@@ -135,6 +148,47 @@ class ClientProtocolTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen[0][0], "Write")
             self.assertEqual(len(seen), 1)
             self.assertFalse(any(message["type"].startswith("control_") for message in messages))
+
+    async def test_replayed_approval_id_cannot_claim_the_next_turn(self):
+        seen = []
+
+        async def decide(name, payload, context):
+            seen.append(payload["content"])
+            return {"behavior": "deny", "message": payload["content"]}
+
+        async with self.client(can_use_tool=decide) as client:
+            await client.query("permission")
+            await self.response(client)
+            await client.query("replayed-permission")
+            messages = await self.response(client)
+            self.assertEqual(seen, ["permission", "replayed-permission"])
+            self.assertEqual(json.loads(messages[-1]["result"])["request_id"], "approval-2")
+            self.assertEqual([message["message"] for message in messages
+                              if message.get("subtype") == "invalid_protocol_message"],
+                             ["Duplicate control request: approval-1"])
+
+    async def test_cancels_one_approval_before_the_result_and_ignores_its_late_decision(self):
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def approve(name, payload, context):
+            if payload["id"] == "withdrawn":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+            else:
+                await cancelled.wait()
+            return {"behavior": "allow"}
+
+        async with self.client(can_use_tool=approve) as client:
+            await client.query("cancel-one-permission")
+            await asyncio.wait_for(started.wait(), 3.5)
+            await client.set_model("withdraw-fixture-approval")
+            messages = await asyncio.wait_for(self.response(client), 3.5)
+            self.assertEqual(messages[-1]["result"], "sibling")
+            self.assertFalse(any(message["type"].startswith("control_") or message.get("is_error")
+                                 for message in messages))
 
     async def test_interrupted_approval_is_cancelled_and_next_approval_works(self):
         started, cancelled = asyncio.Event(), asyncio.Event()
@@ -256,6 +310,7 @@ for await(const line of readline.createInterface({input:process.stdin})) {
   if(tagged) emit({type:'result',input_id:inputs[1].input_id,result:'out of order'});
   emit(first);
   emit({...first,uuid:tagged?'duplicate-with-new-uuid':first.uuid});
+  if(tagged) emit({type:'result',error_scope:'session',is_error:true,input_id:inputs[1].input_id,result:'contradictory session error'});
   if(tagged) emit({type:'result',result:'untagged'});
   process.stdin.destroy();
   break;
@@ -276,7 +331,63 @@ for await(const line of readline.createInterface({input:process.stdin})) {
                         await asyncio.wait_for(collect(), timeout=5)
                     self.assertEqual([m["result"] for m in messages if m["type"] == "result"], ["first"])
                     self.assertEqual(sum(m.get("subtype") == "invalid_protocol_message" for m in messages),
-                                     3 if mode == "true" else 1)
+                                     4 if mode == "true" else 1)
+
+    async def test_session_failure_rejects_new_input_and_late_approval(self):
+        self.fixture.write_text("""import readline from 'node:readline';
+const emit=frame=>console.log(JSON.stringify(frame));
+for await(const line of readline.createInterface({input:process.stdin})) {
+  const frame=JSON.parse(line);
+  if(frame.request?.subtype==='shutdown') process.exit(0);
+  if(frame.type==='user') emit({type:'system',subtype:'ready'});
+  if(frame.request?.subtype!=='set_permission_mode') continue;
+  emit({type:'result',error_scope:'session',is_error:true,result:'session failed'});
+  emit({type:'control_request',request_id:'late',request:{subtype:'can_use_tool',tool_name:'Read'}});
+  emit({type:'system',subtype:'after_failure'});
+}
+""", encoding="utf-8")
+        approvals = []
+
+        async def approve(name, _input, _context):
+            approvals.append(name)
+            return {"behavior": "deny", "message": "test"}
+
+        async with self.client(can_use_tool=approve) as client:
+            await client.query("first")
+            messages = client.receive_messages()
+            try:
+                self.assertEqual((await asyncio.wait_for(anext(messages), timeout=5))["subtype"], "ready")
+                with self.assertRaisesRegex(RuntimeError, "CLI session failed before the control response arrived"):
+                    await asyncio.wait_for(client.set_permission_mode("default"), timeout=5)
+                self.assertEqual((await asyncio.wait_for(anext(messages), timeout=5))["error_scope"], "session")
+                diagnostic = await asyncio.wait_for(anext(messages), timeout=5)
+                self.assertEqual(diagnostic["subtype"], "invalid_protocol_message")
+                self.assertEqual((await asyncio.wait_for(anext(messages), timeout=5))["subtype"], "after_failure")
+                with self.assertRaises(StopAsyncIteration):
+                    await asyncio.wait_for(anext(messages), timeout=3)
+            finally:
+                await messages.aclose()
+            self.assertEqual(approvals, [])
+            await client.finish()
+            with self.assertRaisesRegex(RuntimeError, "CLI session failed"):
+                await client.query("late")
+            with self.assertRaisesRegex(RuntimeError, "CLI session failed"):
+                await client.set_model("another-model")
+
+    async def test_session_failure_reaps_the_cli_while_the_consumer_is_paused(self):
+        self.fixture.write_text("""import readline from 'node:readline';
+for await(const line of readline.createInterface({input:process.stdin})) {
+  if(JSON.parse(line).type==='user')
+    console.log(JSON.stringify({type:'result',error_scope:'session',is_error:true,result:'fatal'}));
+}
+""", encoding="utf-8")
+        async with self.client() as client:
+            await client.query("start")
+            result = (await self.response(client))[-1]
+            self.assertEqual(result["error_scope"], "session")
+            await asyncio.wait_for(client._process.wait(), timeout=5)
+            tail = await asyncio.wait_for(self.collect(client.receive_messages()), timeout=5)
+            self.assertEqual([message["subtype"] for message in tail], ["abnormal_exit"])
 
     async def test_cancelling_send_after_write_keeps_result_ownership(self):
         async with self.client() as client:

@@ -1,0 +1,6 @@
+{
+  "name": "@deployment/config-cli",
+  "private": true,
+  "bin": "./index.mjs",
+  "dependencies": { "@deployment/config-resolver": "*" }
+}

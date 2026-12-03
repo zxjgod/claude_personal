@@ -10,6 +10,11 @@ import { prepareAgentHooks, scopedHooks } from "../../scoped-execution.js";
 import { z } from "zod";
 import { agentLoop } from "../../agent-loop.js";
 import { type AgentMcpHandle, prepareAgentMcpServers } from "../../agents/agent-mcp.js";
+import {
+  delegationBudgetFromEnv,
+  remainingInvocationBudget,
+  requiredWorktreeTypesFromEnv,
+} from "../../delegation-budget.js";
 import { createModelCaller } from "../../llm-adapter.js";
 import { policyDecision } from "../../permission-policy.js";
 import { recordSidechainReport } from "../../sidechain-transcript.js";
@@ -24,9 +29,9 @@ import {
   createRun,
   isRunActive,
   loadRun,
+  releaseRun,
   type SubagentRunRecord,
   saveRun,
-  unmarkRunActive,
 } from "../../subagent-store.js";
 import {
   buildSubagentSystemPrompt,
@@ -44,9 +49,11 @@ import {
   deriveSubContext,
   type Message,
   type PermissionMode,
+  type SubAgentProgress,
   type Tool,
   type ToolResult,
 } from "../../types.js";
+import { CancellationScope } from "../../utils/cancellation.js";
 import { Semaphore } from "../../utils/semaphore.js";
 import { createSubAgentApprover } from "../../utils/subagent-security.js";
 import {
@@ -213,6 +220,14 @@ export const AgentTool: Tool = buildTool({
     if (context.permissionMode === "plan")
       return { content: "", error: "Plan mode: Agent execution is disabled" };
     const startTime = Date.now();
+    const delegationBudget = delegationBudgetFromEnv();
+    let workerScope: CancellationScope | undefined;
+    let workerBudgetTimer: ReturnType<typeof setTimeout> | undefined;
+    let progressHeartbeat: ReturnType<typeof setInterval> | undefined;
+    let budgetExhausted = false;
+    let effectiveBudgetMs: number | undefined;
+    let progressStarted = false;
+    let progressDone = false;
 
     // Validate model config
     if (!context.modelConfig) {
@@ -362,15 +377,12 @@ export const AgentTool: Tool = buildTool({
           error: `No stored agent run "${resumeId}" for this session (see /agents history).`,
         };
       }
-      if (isRunActive(context.sessionId, resumeId)) {
+      if (isRunActive(context.workspaceRoot, context.sessionId, resumeId)) {
         return {
           content: "",
           error: `Agent run "${resumeId}" is still running — wait for it or job_kill it first.`,
         };
       }
-      // A record stuck at "running" on disk belongs to a DEAD process — an
-      // orphan, exactly what resume exists for. Heal before reactivation.
-      if (resumeRecord.status === "running") resumeRecord.status = "interrupted";
       if (
         requestedType &&
         normalizeSubagentTypeName(requestedType) !==
@@ -406,6 +418,20 @@ export const AgentTool: Tool = buildTool({
     const subagentType = resolution?.kind === "found" ? resolution.type : undefined;
     // The resumed run's own type name wins for display/progress too.
     const displayName = resumeRecord?.typeName ?? subagentName;
+    const requiredWorktreeTypes = requiredWorktreeTypesFromEnv();
+    const normalizedEffectiveName = normalizeSubagentTypeName(subagentType?.name ?? effectiveName);
+    const canonicalPolicyName = (name: string) => {
+      const resolved = resolveSubagentType(name);
+      return normalizeSubagentTypeName(resolved.kind === "found" ? resolved.type.name : name);
+    };
+    const isolationEnforced =
+      resumeRecord?.isolationEnforced === true ||
+      (!resumeRecord &&
+        input.isolation === undefined &&
+        subagentType?.isolation !== "worktree" &&
+        requiredWorktreeTypes.some(
+          (name) => name === "*" || canonicalPolicyName(name) === normalizedEffectiveName,
+        ));
 
     // Official "Disable specific subagents": `permissions.deny` may name a
     // type (`Agent(code-explorer)`). The generic permission gate also denies
@@ -421,6 +447,37 @@ export const AgentTool: Tool = buildTool({
         error:
           `Sub-agent type "${subagentType.name}" is denied by permissions.deny ` +
           `(e.g. Agent(${subagentType.name})). Remove the rule or pick another type.`,
+      };
+    }
+
+    if (remainingInvocationBudget(delegationBudget) <= 0) {
+      const retained = resumeRecord?.worktree;
+      return {
+        content:
+          (retained
+            ? `Worktree retained: ${retained.path}\nBranch: ${retained.branch}${isolationEnforced ? "\nIsolation enforced by delegation policy." : ""}\n\n`
+            : "") +
+          (resumeRecord
+            ? `(Agent id: ${resumeRecord.agentId} — continue this agent only after more invocation budget is available)`
+            : ""),
+        error:
+          "Agent incomplete: no invocation budget remains; validate the retained worktree or finish in the parent query",
+        metadata: {
+          durationMs: Date.now() - startTime,
+          incomplete: true,
+          timedOut: true,
+          budgetExhausted: true,
+          budgetMs: 0,
+          isolationEnforced,
+          ...(resumeRecord ? { agentId: resumeRecord.agentId } : {}),
+          ...(retained
+            ? {
+                worktreePath: retained.path,
+                worktreeBranch: retained.branch,
+                worktreeRetained: true,
+              }
+            : {}),
+        },
       };
     }
 
@@ -440,6 +497,27 @@ export const AgentTool: Tool = buildTool({
     // Only the CLAIMANT persists the terminal record and releases the marker.
     let runClaimed = false;
     let runStarted = false;
+    let terminalProgressReason: string | undefined;
+    const emitProgress = (
+      phase: SubAgentProgress["phase"],
+      detail: Partial<SubAgentProgress> = {},
+    ) => {
+      try {
+        context.onSubAgentProgress?.({
+          subagentName: displayName,
+          phase,
+          agentId: runRecord?.agentId,
+          resumed: Boolean(resumeRecord),
+          elapsedMs: Date.now() - startTime,
+          budgetMs: effectiveBudgetMs,
+          budgetExhausted,
+          isolationEnforced,
+          ...detail,
+        });
+      } catch {
+        // Progress observers are diagnostic and cannot strand claims or slots.
+      }
+    };
     try {
       if (!isFork) {
         runRecord =
@@ -451,13 +529,27 @@ export const AgentTool: Tool = buildTool({
             input.description || "Sub-agent task",
             input.prompt,
           );
-        if (!claimRun(context.sessionId, runRecord.agentId)) {
+        const claim = claimRun(
+          context.workspaceRoot,
+          context.sessionId,
+          runRecord.agentId,
+          resumeRecord,
+        );
+        if (claim !== "claimed") {
           return {
             content: "",
-            error: `Agent run "${runRecord.agentId}" is already running in this session.`,
+            error:
+              claim === "busy"
+                ? `Agent run "${runRecord.agentId}" is already running in this session.`
+                : `Agent run "${runRecord.agentId}" changed before it could be claimed. Retry with the latest record.`,
           };
         }
         runClaimed = true;
+        if (context.toolInvocationId)
+          runRecord.toolInvocationIds = [
+            ...(runRecord.toolInvocationIds ?? []),
+            context.toolInvocationId,
+          ];
       }
       // Trust-gate + connect the agent's declared MCP servers BEFORE any
       // resource acquisition — a denial/errors out without leaking slots.
@@ -491,7 +583,11 @@ export const AgentTool: Tool = buildTool({
           return { content: "", error: `Cannot resume agent worktree: ${String(error)}` };
         }
         effectiveWorkspaceRoot = worktree.path;
-      } else if (input.isolation === "worktree" || subagentType?.isolation === "worktree") {
+      } else if (
+        input.isolation === "worktree" ||
+        subagentType?.isolation === "worktree" ||
+        isolationEnforced
+      ) {
         const result = await createWorktree(context.workspaceRoot, context.sessionId);
         if ("error" in result) {
           return { content: "", error: result.error };
@@ -500,6 +596,7 @@ export const AgentTool: Tool = buildTool({
         effectiveWorkspaceRoot = worktree.path;
         if (runRecord) {
           runRecord.worktree = worktree;
+          runRecord.isolationEnforced = isolationEnforced;
           runRecord.status = "running";
           runStarted = true;
           saveRun(context.workspaceRoot, runRecord);
@@ -589,15 +686,44 @@ export const AgentTool: Tool = buildTool({
         saveRun(context.workspaceRoot, runRecord);
       }
 
+      const remainingBudget = remainingInvocationBudget(delegationBudget);
+      effectiveBudgetMs = Number.isFinite(remainingBudget)
+        ? Math.max(0, Math.floor(remainingBudget))
+        : undefined;
+      workerScope = new CancellationScope(context.abortSignal);
+      if (remainingBudget <= 0) {
+        budgetExhausted = true;
+        workerScope.cancel("hard", "Agent time budget exhausted before the first model turn");
+      } else if (Number.isFinite(remainingBudget)) {
+        workerBudgetTimer = setTimeout(() => {
+          budgetExhausted = true;
+          workerScope?.cancel("hard", "Agent time budget exhausted");
+        }, remainingBudget);
+      }
+      emitProgress("started", { reason: budgetExhausted ? "budget_exhausted" : "running" });
+      progressStarted = true;
+      if (delegationBudget.progressIntervalMs > 0 && !budgetExhausted) {
+        progressHeartbeat = setInterval(() => {
+          if (!workerScope?.signal.aborted) emitProgress("progress", { reason: "running" });
+        }, delegationBudget.progressIntervalMs);
+      }
+
       // Run agent loop
       const approver = createSubAgentApprover(context.askUser);
+      const progressRunRecord = runRecord;
 
       const loop = agentLoop(messages, tools, modelCaller, modelConfig, {
         systemPrompt,
         applyEffortInstruction: !isFork,
         maxTurns: isFork ? FORK_MAX_TURNS : (subagentType?.maxTurns ?? 20),
         autoCompactThreshold: 50_000,
-        abortSignal: context.abortSignal,
+        abortSignal: workerScope.signal,
+        saveToolBatchProgress: progressRunRecord
+          ? async (progressMessages) => {
+              progressRunRecord.messages = progressMessages;
+              saveRun(context.workspaceRoot, progressRunRecord);
+            }
+          : undefined,
         // Explicit allow-list, not a spread: a spread would hand the worker
         // the parent's fork hooks (making a typed Agent able to re-fork) and
         // its unrestricted approver.
@@ -613,7 +739,7 @@ export const AgentTool: Tool = buildTool({
           // not reach siblings or the parent (fork inherits the parent's).
           skillScopeId: isFork ? context.skillScopeId : `agent-${Date.now().toString(36)}`,
           askUser: approver,
-          abortSignal: context.abortSignal,
+          abortSignal: workerScope.signal,
           onSubAgentProgress: context.onSubAgentProgress,
           hooks: scopedHooks(
             context.hooks,
@@ -638,16 +764,12 @@ export const AgentTool: Tool = buildTool({
       // Consume loop events
       const completion = await consumeSubagentLoop(loop, (event) => {
         if (event.type === "tool_use") {
-          context.onSubAgentProgress?.({
-            subagentName: displayName,
-            phase: "tool_use",
+          emitProgress("tool_use", {
             toolName: event.name,
             input: event.input,
           });
         } else if (event.type === "tool_results") {
-          context.onSubAgentProgress?.({
-            subagentName: displayName,
-            phase: "tool_results",
+          emitProgress("tool_results", {
             results: event.results,
           });
         }
@@ -665,20 +787,15 @@ export const AgentTool: Tool = buildTool({
               modelCaller,
               modelConfig,
               systemPrompt,
-              context.abortSignal,
+              workerScope.signal,
             )
           : "";
-      context.onSubAgentProgress?.({
-        subagentName: displayName,
-        phase: "done",
-        reason: context.abortSignal?.aborted ? "aborted" : (terminal?.reason ?? "model_error"),
-      });
-      await context.hooks
-        ?.runEvent?.("SubagentStop", {
-          subagent_name: displayName,
-          reason: context.abortSignal?.aborted ? "aborted" : (terminal?.reason ?? "model_error"),
-        })
-        .catch(() => {});
+      const progressReason = budgetExhausted
+        ? "budget_exhausted"
+        : workerScope.signal.aborted
+          ? "aborted"
+          : (terminal?.reason ?? "model_error");
+      terminalProgressReason = progressReason;
 
       // Extract final output — the last assistant message the sub-agent itself
       // produced. Compaction keeps surviving messages by reference, so identity
@@ -690,7 +807,7 @@ export const AgentTool: Tool = buildTool({
       // 拍板 #19: terminal status for the run record (persisted in finally).
       if (runRecord) {
         runRecord.status =
-          context.abortSignal?.aborted || terminal?.reason.startsWith("aborted")
+          context.abortSignal?.aborted || budgetExhausted || terminal?.reason.startsWith("aborted")
             ? "interrupted"
             : terminal?.reason === "end_turn" && finalText
               ? "completed"
@@ -700,23 +817,33 @@ export const AgentTool: Tool = buildTool({
         runRecord.messages = messages;
       }
 
-      // Clean up worktree if successful
+      // A typed run advertises resume by agent id, so its original worktree
+      // must survive even when clean. Only an ephemeral fork can be removed.
       if (worktree && terminal?.reason === "end_turn") {
-        worktreeRetained = !(await finishIsolatedWorktree(worktree));
+        worktreeRetained = runRecord ? true : !(await finishIsolatedWorktree(worktree));
       }
       const worktreeMetadata = worktree
         ? {
             worktreePath: worktree.path,
             worktreeBranch: worktree.branch,
             worktreeRetained: terminal?.reason !== "end_turn" || worktreeRetained,
+            isolationEnforced,
           }
         : {};
       const worktreeNotice =
         worktree && worktreeMetadata.worktreeRetained
-          ? `\n\nWorktree retained: ${worktree.path}\nBranch: ${worktree.branch}`
+          ? `\n\nWorktree retained: ${worktree.path}\nBranch: ${worktree.branch}${isolationEnforced ? "\nIsolation enforced by delegation policy." : ""}`
           : "";
+      const agentNotice = runRecord
+        ? `\n\n(Agent id: ${runRecord.agentId} — continue this agent with resume:"${runRecord.agentId}")`
+        : "";
 
-      if (terminal?.reason === "max_turns" && !context.abortSignal?.aborted) {
+      if (
+        terminal?.reason === "max_turns" &&
+        !context.abortSignal?.aborted &&
+        !workerScope.signal.aborted &&
+        !budgetExhausted
+      ) {
         // The bounded handoff call can come back empty (timeout, refusal, or
         // the model tried a tool); the sub-agent's own final text is the
         // next-best report. Either way the result stays labeled incomplete —
@@ -731,7 +858,7 @@ export const AgentTool: Tool = buildTool({
             duration,
           );
           return {
-            content: `[Agent partial report — turn budget reached; task incomplete]\n${report}${worktreeNotice}`,
+            content: `[Agent partial report — turn budget reached; task incomplete]\n${report}${worktreeNotice}${agentNotice}`,
             metadata: {
               durationMs: duration,
               incomplete: true,
@@ -741,7 +868,12 @@ export const AgentTool: Tool = buildTool({
           };
         }
       }
-      if (terminal?.reason !== "end_turn" || !finalText) {
+      if (
+        terminal?.reason !== "end_turn" ||
+        !finalText ||
+        workerScope.signal.aborted ||
+        budgetExhausted
+      ) {
         recordSidechainReport(
           context.workspaceRoot,
           context.sessionId,
@@ -749,11 +881,33 @@ export const AgentTool: Tool = buildTool({
           finalText || `ERROR: ${terminal?.error || terminal?.reason || "no terminal event"}`,
           duration,
         );
+        const incompleteReason = budgetExhausted
+          ? `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}; work is resumable`
+          : workerScope.signal.aborted
+            ? "aborted"
+            : terminal?.error || terminal?.reason || "no terminal event";
+        terminalProgressReason = budgetExhausted
+          ? "budget_exhausted"
+          : workerScope.signal.aborted
+            ? "aborted"
+            : terminalProgressReason;
+        if (runRecord && (budgetExhausted || workerScope.signal.aborted)) {
+          runRecord.status = "interrupted";
+          runRecord.report = incompleteReason;
+        }
         return {
-          content: (finalText || "") + worktreeNotice,
-          error: `Agent incomplete: ${terminal?.error || terminal?.reason || "no terminal event"}${!finalText ? "; no final report" : ""}`,
+          content: (finalText || "") + worktreeNotice + agentNotice,
+          error: `Agent incomplete: ${incompleteReason}${!finalText ? "; no final report" : ""}`,
           metadata: {
             durationMs: duration,
+            incomplete: true,
+            ...(budgetExhausted
+              ? {
+                  timedOut: true,
+                  budgetExhausted: true,
+                  budgetMs: effectiveBudgetMs,
+                }
+              : {}),
             ...(runRecord ? { agentId: runRecord.agentId } : {}),
             ...worktreeMetadata,
           },
@@ -771,7 +925,34 @@ export const AgentTool: Tool = buildTool({
         finalText,
         duration,
       );
-      const scan = await scanSubagentOutput(finalText, modelConfig, context.abortSignal);
+      const scan = await scanSubagentOutput(finalText, modelConfig, workerScope.signal);
+      if (workerScope.signal.aborted || budgetExhausted) {
+        const reason = budgetExhausted
+          ? `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}; work is resumable`
+          : "aborted during output processing";
+        terminalProgressReason = budgetExhausted ? "budget_exhausted" : "aborted";
+        if (runRecord) {
+          runRecord.status = "interrupted";
+          runRecord.report = reason;
+        }
+        return {
+          content: finalText + worktreeNotice + agentNotice,
+          error: `Agent incomplete: ${reason}`,
+          metadata: {
+            durationMs: duration,
+            incomplete: true,
+            ...(budgetExhausted
+              ? {
+                  timedOut: true,
+                  budgetExhausted: true,
+                  budgetMs: effectiveBudgetMs,
+                }
+              : {}),
+            ...(runRecord ? { agentId: runRecord.agentId } : {}),
+            ...worktreeMetadata,
+          },
+        };
+      }
       if (scan.blocked) {
         return {
           content: blockedOutputNotice(displayName) + worktreeNotice,
@@ -785,12 +966,7 @@ export const AgentTool: Tool = buildTool({
       }
 
       return {
-        content:
-          (finalText || "(Agent completed with no output)") +
-          worktreeNotice +
-          (runRecord
-            ? `\n\n(Agent id: ${runRecord.agentId} — continue this agent with resume:"${runRecord.agentId}")`
-            : ""),
+        content: (finalText || "(Agent completed with no output)") + worktreeNotice + agentNotice,
         metadata: {
           durationMs: duration,
           outputScan: scan.status,
@@ -799,19 +975,26 @@ export const AgentTool: Tool = buildTool({
         },
       };
     } catch (error) {
+      terminalProgressReason = "error";
       if (worktree) {
         return {
-          content: `Worktree retained: ${worktree.path}\nBranch: ${worktree.branch}`,
+          content: `Worktree retained: ${worktree.path}\nBranch: ${worktree.branch}${isolationEnforced ? "\nIsolation enforced by delegation policy." : ""}${runRecord ? `\n\n(Agent id: ${runRecord.agentId} — continue this agent with resume:"${runRecord.agentId}")` : ""}`,
           error: String(error),
           metadata: {
+            incomplete: true,
+            ...(runRecord ? { agentId: runRecord.agentId } : {}),
             worktreePath: worktree.path,
             worktreeBranch: worktree.branch,
             worktreeRetained: true,
+            isolationEnforced,
           },
         };
       }
       throw error;
     } finally {
+      if (workerBudgetTimer) clearTimeout(workerBudgetTimer);
+      if (progressHeartbeat) clearInterval(progressHeartbeat);
+      workerScope?.dispose();
       // 拍板 #19: persist the terminal record (crash leaves "running", which
       // listRuns reports as "interrupted") and release the active marker.
       if (runRecord && runClaimed) {
@@ -819,11 +1002,35 @@ export const AgentTool: Tool = buildTool({
           if (runRecord.status === "running") runRecord.status = "interrupted";
           saveRun(context.workspaceRoot, runRecord);
         }
-        unmarkRunActive(context.sessionId, runRecord.agentId);
       }
       // 拍板 #14-B: agent-scoped MCP connections live exactly one run.
-      await agentMcpHandle?.close();
-      if (slotAcquired) agentSlots.release();
+      try {
+        await agentMcpHandle?.close();
+      } finally {
+        if (runRecord && runClaimed)
+          releaseRun(context.workspaceRoot, context.sessionId, runRecord.agentId);
+        if (slotAcquired) agentSlots.release();
+        if (progressStarted && !progressDone) {
+          // "done" is a terminal lifecycle event, not merely the model's
+          // end_turn. Output scanning and worktree/MCP cleanup can still abort
+          // or exhaust the budget after the model has stopped.
+          const reason =
+            terminalProgressReason ??
+            (budgetExhausted
+              ? "budget_exhausted"
+              : workerScope?.signal.aborted || context.abortSignal?.aborted
+                ? "aborted"
+                : "error");
+          emitProgress("done", { reason });
+          progressDone = true;
+          await context.hooks
+            ?.runEvent?.("SubagentStop", {
+              subagent_name: displayName,
+              reason,
+            })
+            .catch(() => {});
+        }
+      }
     }
   },
   formatResult: (result) =>

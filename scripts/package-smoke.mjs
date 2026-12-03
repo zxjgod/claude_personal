@@ -257,6 +257,47 @@ for await (const message of query({prompt:'offline entry check',options:{maxBudg
 }
 if (!rejectedBudget) throw new Error('SDK default CLI did not reach local budget validation');`,
     ]);
+    phase = "sdk-supervised-shell";
+    run([
+      "--input-type=module",
+      "-e",
+      `import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { query } from './dist/sdk.js';
+let toolOutput;
+const server = createServer(async (request, response) => {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+  const tool = messages.find(message => message.role === 'tool');
+  if (tool) toolOutput = tool.content;
+  const delta = tool ? { content: 'shell smoke completed' } : {
+    tool_calls: [{ index: 0, id: 'check-shell', type: 'function', function: {
+      name: 'bash', arguments: JSON.stringify({ command: 'echo CCR_PACKAGE_SHELL_OK', description: 'verify shell output' }),
+    } }],
+  };
+  response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  response.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] }) +
+    '\\n\\ndata: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: tool ? 'stop' : 'tool_calls' }] }) +
+    '\\n\\ndata: [DONE]\\n\\n');
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+try {
+  let result;
+  for await (const frame of query({ prompt: 'Run the shell smoke command', options: {
+    signal: AbortSignal.timeout(12000),
+    env: { LLM_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/v1', PERMISSION_MODE: 'bypassPermissions' },
+  } })) {
+    if (frame.type === 'result') result = frame;
+  }
+  assert.equal(result?.result, 'shell smoke completed');
+  assert.equal(result?.is_error, false);
+  assert.match(toolOutput, /^CCR_PACKAGE_SHELL_OK\\r?$/m);
+} finally {
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+}`,
+    ]);
     phase = "python-sdk-client";
     const python = process.platform === "win32" ? "python" : "python3";
     if (spawnSync(python, ["--version"], { windowsHide: true }).status === 0) {

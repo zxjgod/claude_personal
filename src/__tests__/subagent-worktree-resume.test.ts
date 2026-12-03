@@ -9,15 +9,67 @@ import { registerSubagentType, setCoreToolsForSubagents } from "../subagents.js"
 import { AgentTool } from "../tools/extended/agent.js";
 import { TaskTool } from "../tools/extended/task.js";
 import { buildTool } from "../tools/registry.js";
-import type { Message, ToolContext } from "../types.js";
+import type { Message, SubAgentProgress, ToolContext } from "../types.js";
 
+const state = vi.hoisted(() => ({
+  delayScan: false,
+  pauseTool: false,
+  delayMcpClose: false,
+  modelStarted: undefined as (() => void) | undefined,
+  scanStarted: undefined as (() => void) | undefined,
+  mcpCloseStarted: undefined as (() => void) | undefined,
+  toolStarted: undefined as (() => void) | undefined,
+  toolCancelled: undefined as (() => void) | undefined,
+}));
 vi.mock("../llm-adapter.js", () => ({
   createModelCaller: () =>
-    async function* (messages: Message[]) {
+    async function* (
+      messages: Message[],
+      _tools: unknown,
+      _prompt: string,
+      _config: unknown,
+      signal?: AbortSignal,
+    ) {
       let start = messages.length - 1;
       while (start >= 0 && messages[start].role !== "user") start--;
-      const reviewing = JSON.stringify(messages[start].content).includes("REVIEW");
-      if (!messages.slice(start + 1).some((message) => message.role === "tool")) {
+      const user = JSON.stringify(messages[start].content);
+      const reviewing = user.includes("REVIEW");
+      const hasResult = messages.slice(start + 1).some((message) => message.role === "tool");
+      if (user.includes("security classifier") && state.delayScan) {
+        yield { type: "text_delta", delta: "SAFE" };
+        state.scanStarted?.();
+        if (!signal) throw new Error("scan abort signal is required");
+        await new Promise<never>((_resolve, reject) => {
+          const abort = () => reject(new DOMException("The operation was aborted", "AbortError"));
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+        });
+      }
+      if (user.includes("PAUSE_MODEL")) {
+        yield { type: "text_delta", delta: "partial worker report" };
+        state.modelStarted?.();
+        if (!signal) throw new Error("worker abort signal is required");
+        await new Promise<never>((_resolve, reject) => {
+          const abort = () => reject(new DOMException("The operation was aborted", "AbortError"));
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+        });
+      }
+      if (user.includes("EXHAUST") && hasResult) {
+        yield { type: "text_delta", delta: "revision still running" };
+        if (!signal) throw new Error("worker abort signal is required");
+        await new Promise<never>((_resolve, reject) => {
+          const abort = () => reject(new DOMException("The operation was aborted", "AbortError"));
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort, { once: true });
+        });
+      }
+      if (user.includes("REPORT_ONLY")) {
+        yield { type: "text_delta", delta: "report without edits" };
+        yield { type: "done", finish_reason: "stop", usage: { input_tokens: 1, output_tokens: 1 } };
+        return;
+      }
+      if (!hasResult) {
         yield {
           type: "tool_use",
           id: reviewing ? "review" : "draft",
@@ -38,6 +90,25 @@ vi.mock("../llm-adapter.js", () => ({
       }
     },
 }));
+vi.mock("../agents/agent-mcp.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../agents/agent-mcp.js")>();
+  return {
+    ...actual,
+    prepareAgentMcpServers: async (...args: Parameters<typeof actual.prepareAgentMcpServers>) => {
+      if (!state.delayMcpClose) return actual.prepareAgentMcpServers(...args);
+      return {
+        kind: "ready" as const,
+        handle: {
+          tools: [],
+          close: async () => {
+            state.mcpCloseStarted?.();
+            await Promise.resolve();
+          },
+        },
+      };
+    },
+  };
+});
 
 let root: string;
 let contexts: ToolContext[];
@@ -52,6 +123,14 @@ const context = (): ToolContext => ({
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-worker-review-"));
   contexts = [];
+  state.delayScan = false;
+  state.pauseTool = false;
+  state.delayMcpClose = false;
+  state.modelStarted = undefined;
+  state.scanStarted = undefined;
+  state.mcpCloseStarted = undefined;
+  state.toolStarted = undefined;
+  state.toolCancelled = undefined;
   vi.stubEnv("CCR_USER_CONFIG_DIR", path.join(root, "user"));
   git(["init", "--quiet", "--template="]);
   git(["config", "core.autocrlf", "false"]);
@@ -91,6 +170,22 @@ beforeEach(() => {
       call: async ({ reviewing }, ctx) => {
         contexts.push(ctx);
         const file = path.join(ctx.workspaceRoot, "feature.txt");
+        if (state.pauseTool) {
+          state.pauseTool = false;
+          fs.writeFileSync(file, "worker draft");
+          state.toolStarted?.();
+          const signal = ctx.abortSignal;
+          if (!signal) throw new Error("tool abort signal is required");
+          await new Promise<void>((resolve) => {
+            const abort = () => {
+              state.toolCancelled?.();
+              resolve();
+            };
+            if (signal.aborted) abort();
+            else signal.addEventListener("abort", abort, { once: true });
+          });
+          return { content: "", error: "tool cancelled" };
+        }
         if (reviewing && fs.readFileSync(file, "utf8") !== "worker draft")
           return { content: "", error: "retained draft missing" };
         fs.writeFileSync(file, reviewing ? "worker draft\nreviewed" : "worker draft");
@@ -146,6 +241,509 @@ it.each([
   expect(
     loadRun(root, "review-owner", id)?.messages.filter((message) => message.role === "user"),
   ).toHaveLength(2);
+});
+
+it("enforces the delegation worktree policy when the model omits isolation", async () => {
+  vi.stubEnv("CCR_AGENT_WORKTREE_TYPES", "review-worker");
+  const progress: SubAgentProgress[] = [];
+  const ctx: ToolContext = {
+    ...context(),
+    onSubAgentProgress: (event) => progress.push(event),
+  };
+  const first = await AgentTool.call({ prompt: "DRAFT", subagent_type: "review-worker" }, ctx);
+  expect(first.error).toBeUndefined();
+  const id = String(first.metadata?.agentId);
+  const directory = String(first.metadata?.worktreePath);
+  expect(first.metadata).toMatchObject({ isolationEnforced: true, worktreeRetained: true });
+  expect(first.content).toContain("Isolation enforced by delegation policy");
+  expect(contexts[0].workspaceRoot).toBe(directory);
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe("worker draft");
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+  expect(loadRun(root, "review-owner", id)).toMatchObject({ isolationEnforced: true });
+  expect(progress[0]).toMatchObject({ phase: "started", isolationEnforced: true });
+
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() - 1));
+  const noBudget = await AgentTool.call({ prompt: "REVIEW", resume: id }, ctx);
+  expect(noBudget.metadata).toMatchObject({ isolationEnforced: true, worktreePath: directory });
+  expect(noBudget.content).toContain("Isolation enforced by delegation policy");
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+
+  const second = await AgentTool.call({ prompt: "REVIEW", resume: id }, ctx);
+  expect(second.error).toBeUndefined();
+  expect(second.metadata).toMatchObject({ worktreePath: directory, isolationEnforced: true });
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+});
+
+it("applies worktree policy to canonical agent aliases", async () => {
+  vi.stubEnv("CCR_AGENT_WORKTREE_TYPES", "general");
+  const result = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "general-purpose" },
+    context(),
+  );
+  expect(result.error).toBeUndefined();
+  expect(result.metadata).toMatchObject({ isolationEnforced: true });
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+});
+
+it("applies wildcard worktree policy to forks", async () => {
+  vi.stubEnv("CCR_AGENT_WORKTREE_TYPES", "*");
+  const ctx: ToolContext = {
+    ...context(),
+    parentSystemPrompt: "parent fixture",
+    getParentMessages: () => [],
+  };
+  const result = await AgentTool.call({ prompt: "DRAFT", subagent_type: "fork" }, ctx);
+  expect(result.error).toBeUndefined();
+  expect(result.metadata).toMatchObject({ isolationEnforced: true });
+  expect(String(result.metadata?.worktreePath)).not.toBe(root);
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+});
+
+it("does not return success when the budget expires during output scanning", async () => {
+  state.delayScan = true;
+  vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "2000");
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+  const progress: SubAgentProgress[] = [];
+  const stopReasons: unknown[] = [];
+  let scanObserved = false;
+  state.scanStarted = () => {
+    scanObserved = true;
+  };
+  const result = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    {
+      ...context(),
+      onSubAgentProgress: (event) => progress.push(event),
+      hooks: {
+        runPre: async () => ({}),
+        runPost: async ({ result }) => ({ result }),
+        runEvent: async (event, payload) => {
+          if (event === "SubagentStop") stopReasons.push(payload.reason);
+        },
+      },
+    },
+  );
+  expect(result.error).toContain("time budget exhausted");
+  expect(result.metadata).toMatchObject({ incomplete: true, timedOut: true });
+  const id = String(result.metadata?.agentId);
+  expect(loadRun(root, "review-owner", id)?.status).toBe("interrupted");
+  expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "budget_exhausted" });
+  expect(stopReasons).toEqual(["budget_exhausted"]);
+  expect(scanObserved).toBe(true);
+});
+
+it("keeps Task interrupted when the parent aborts during output scanning", async () => {
+  const first = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    context(),
+  );
+  const id = String(first.metadata?.agentId);
+  const directory = String(first.metadata?.worktreePath);
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  let scanObserved = false;
+  state.delayScan = true;
+  state.scanStarted = () => {
+    scanObserved = true;
+    parent.abort("cancel output scan");
+  };
+  const cancelled = await TaskTool.call(
+    { prompt: "REVIEW", description: "late cancellation", resume: id },
+    {
+      ...context(),
+      abortSignal: parent.signal,
+      onSubAgentProgress: (event) => progress.push(event),
+    },
+  );
+  expect(scanObserved).toBe(true);
+  expect(cancelled.error).toContain("aborted during output processing");
+  expect(cancelled.metadata).toMatchObject({
+    agentId: id,
+    worktreePath: directory,
+    worktreeRetained: true,
+    incomplete: true,
+  });
+  expect(loadRun(root, "review-owner", id)?.status).toBe("interrupted");
+  expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "aborted" });
+});
+
+it.each([
+  "Agent",
+  "Task",
+])("%s late cancellation retains a clean worktree for resume", async (entry) => {
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  let id = "";
+  let directory = "";
+  if (entry === "Task") {
+    const first = await AgentTool.call(
+      { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+      context(),
+    );
+    id = String(first.metadata?.agentId);
+    directory = String(first.metadata?.worktreePath);
+    fs.writeFileSync(path.join(directory, "feature.txt"), "base");
+  }
+  state.delayScan = true;
+  state.scanStarted = () => parent.abort("cancel clean output scan");
+  const cancelled =
+    entry === "Agent"
+      ? await AgentTool.call(
+          { prompt: "REPORT_ONLY", subagent_type: "review-worker", isolation: "worktree" },
+          {
+            ...context(),
+            abortSignal: parent.signal,
+            onSubAgentProgress: (event) => progress.push(event),
+          },
+        )
+      : await TaskTool.call(
+          { prompt: "REPORT_ONLY", description: "clean late cancellation", resume: id },
+          {
+            ...context(),
+            abortSignal: parent.signal,
+            onSubAgentProgress: (event) => progress.push(event),
+          },
+        );
+  id = String(cancelled.metadata?.agentId);
+  directory = String(cancelled.metadata?.worktreePath);
+  expect(cancelled.error).toContain("aborted during output processing");
+  expect(cancelled.metadata).toMatchObject({ incomplete: true, worktreeRetained: true });
+  expect(fs.existsSync(directory)).toBe(true);
+  expect(loadRun(root, "review-owner", id)?.status).toBe("interrupted");
+  expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "aborted" });
+
+  state.delayScan = false;
+  const recovered = await AgentTool.call({ prompt: "DRAFT", resume: id }, context());
+  expect(recovered.error).toBeUndefined();
+  expect(recovered.metadata).toMatchObject({ agentId: id, worktreePath: directory });
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe("worker draft");
+});
+
+it.each([
+  "Agent",
+  "Task",
+])("%s keeps a committed outcome stable during asynchronous MCP cleanup", async (entry) => {
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  let id = "";
+  if (entry === "Task") {
+    const first = await AgentTool.call(
+      { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+      context(),
+    );
+    id = String(first.metadata?.agentId);
+  }
+  let closeObserved = false;
+  state.delayMcpClose = true;
+  state.mcpCloseStarted = () => {
+    closeObserved = true;
+    parent.abort("cancel during MCP cleanup");
+  };
+  const result =
+    entry === "Agent"
+      ? await AgentTool.call(
+          { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+          {
+            ...context(),
+            abortSignal: parent.signal,
+            onSubAgentProgress: (event) => progress.push(event),
+          },
+        )
+      : await TaskTool.call(
+          { prompt: "REVIEW", description: "MCP cleanup cancellation", resume: id },
+          {
+            ...context(),
+            abortSignal: parent.signal,
+            onSubAgentProgress: (event) => progress.push(event),
+          },
+        );
+  id = String(result.metadata?.agentId);
+  expect(closeObserved).toBe(true);
+  expect(result.error).toBeUndefined();
+  expect(loadRun(root, "review-owner", id)?.status).toBe("completed");
+  expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "end_turn" });
+});
+
+it("isolates terminal progress observers from Agent lifecycle cleanup", async () => {
+  const ctx: ToolContext = {
+    ...context(),
+    onSubAgentProgress: (event) => {
+      if (event.phase === "done") throw new Error("observer failed");
+    },
+  };
+  const first = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    ctx,
+  );
+  expect(first.error).toBeUndefined();
+  const id = String(first.metadata?.agentId);
+  const second = await AgentTool.call({ prompt: "REVIEW", resume: id }, ctx);
+  expect(second.error).toBeUndefined();
+  expect(second.metadata?.agentId).toBe(id);
+});
+
+it("resumes an isolated Agent after the parent aborts its active model stream", async () => {
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  state.modelStarted = markStarted;
+  const pending = AgentTool.call(
+    { prompt: "PAUSE_MODEL", subagent_type: "review-worker", isolation: "worktree" },
+    {
+      ...context(),
+      abortSignal: parent.signal,
+      onSubAgentProgress: (event) => progress.push(event),
+    },
+  );
+  await started;
+  parent.abort("cancel active model");
+  const cancelled = await pending;
+  expect(cancelled.error).toContain("aborted");
+  expect(cancelled.metadata).toMatchObject({ incomplete: true, worktreeRetained: true });
+  const id = String(cancelled.metadata?.agentId);
+  const directory = String(cancelled.metadata?.worktreePath);
+  expect(loadRun(root, "review-owner", id)?.status).toBe("interrupted");
+  expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "aborted" });
+
+  const recovered = await AgentTool.call({ prompt: "DRAFT", resume: id }, context());
+  expect(recovered.error).toBeUndefined();
+  expect(recovered.metadata).toMatchObject({ agentId: id, worktreePath: directory });
+  expect(loadRun(root, "review-owner", id)?.status).toBe("completed");
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe("worker draft");
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+});
+
+it("propagates a parent abort into an active tool and preserves a resumable batch", async () => {
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let toolCancelled = false;
+  state.pauseTool = true;
+  state.toolStarted = markStarted;
+  state.toolCancelled = () => {
+    toolCancelled = true;
+  };
+  const pending = AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    {
+      ...context(),
+      abortSignal: parent.signal,
+      onSubAgentProgress: (event) => progress.push(event),
+    },
+  );
+  await started;
+  parent.abort("cancel active tool");
+  const cancelled = await pending;
+  expect(toolCancelled).toBe(true);
+  expect(cancelled.error).toContain("aborted");
+  expect(cancelled.metadata).toMatchObject({ incomplete: true, worktreeRetained: true });
+  const id = String(cancelled.metadata?.agentId);
+  const directory = String(cancelled.metadata?.worktreePath);
+  const interrupted = loadRun(root, "review-owner", id);
+  expect(interrupted?.status).toBe("interrupted");
+  expect(interrupted?.messages.some((message) => message.role === "tool")).toBe(true);
+  expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "aborted" });
+
+  const recovered = await AgentTool.call({ prompt: "REVIEW", resume: id }, context());
+  expect(recovered.error).toBeUndefined();
+  expect(recovered.metadata).toMatchObject({ agentId: id, worktreePath: directory });
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe(
+    "worker draft\nreviewed",
+  );
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+});
+
+it("keeps a resumed Agent recoverable when its invocation budget expires", async () => {
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  const ctx: ToolContext = {
+    ...context(),
+    abortSignal: parent.signal,
+    onSubAgentProgress: (event) => progress.push(event),
+  };
+  const first = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    ctx,
+  );
+  const id = String(first.metadata?.agentId);
+  const directory = String(first.metadata?.worktreePath);
+  progress.length = 0;
+  vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "80");
+  vi.stubEnv("CCR_AGENT_PROGRESS_INTERVAL_MS", "10");
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+  const exhausted = await AgentTool.call({ prompt: "REVIEW EXHAUST", resume: id }, ctx);
+  expect(exhausted.error).toContain("time budget exhausted");
+  expect(exhausted.metadata).toMatchObject({
+    agentId: id,
+    worktreePath: directory,
+    worktreeRetained: true,
+    incomplete: true,
+    timedOut: true,
+    budgetExhausted: true,
+  });
+  expect(exhausted.content).toContain(id);
+  expect(parent.signal.aborted).toBe(false);
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe(
+    "worker draft\nreviewed",
+  );
+  const interrupted = loadRun(root, "review-owner", id);
+  expect(interrupted?.status).toBe("interrupted");
+  expect(
+    interrupted?.messages.some(
+      (message) =>
+        message.role === "tool" && JSON.stringify(message.content).includes("revision written"),
+    ),
+  ).toBe(true);
+  expect(progress[0]).toMatchObject({ phase: "started", agentId: id, resumed: true });
+  expect(progress.some((event) => event.phase === "progress")).toBe(true);
+  expect(progress.at(-1)).toMatchObject({ phase: "done", reason: "budget_exhausted" });
+
+  const savedMessageCount = interrupted?.messages.length;
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() - 1));
+  const noBudget = await AgentTool.call({ prompt: "REVIEW EXHAUST", resume: id }, ctx);
+  expect(noBudget.error).toContain("no invocation budget remains");
+  expect(noBudget.metadata).toMatchObject({ agentId: id, worktreePath: directory, budgetMs: 0 });
+  expect(loadRun(root, "review-owner", id)?.messages.length).toBe(savedMessageCount);
+
+  vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "1000");
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+  const recovered = await AgentTool.call({ prompt: "FINISH", resume: id }, ctx);
+  expect(recovered.error).toBeUndefined();
+  expect(recovered.metadata?.worktreePath).toBe(directory);
+  expect(loadRun(root, "review-owner", id)?.status).toBe("completed");
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+});
+
+it("does not return Task success when its budget expires during output scanning", async () => {
+  const first = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    context(),
+  );
+  const id = String(first.metadata?.agentId);
+  const directory = String(first.metadata?.worktreePath);
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  let scanObserved = false;
+  state.delayScan = true;
+  state.scanStarted = () => {
+    scanObserved = true;
+  };
+  vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "2000");
+  vi.stubEnv("CCR_AGENT_PROGRESS_INTERVAL_MS", "10");
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 10000));
+  const guard = setTimeout(() => parent.abort("Task scan budget test guard"), 5000);
+  const result = await TaskTool.call(
+    { prompt: "REVIEW", description: "bounded Task output scan", resume: id },
+    {
+      ...context(),
+      abortSignal: parent.signal,
+      onSubAgentProgress: (event) => progress.push(event),
+    },
+  ).finally(() => clearTimeout(guard));
+  expect(scanObserved).toBe(true);
+  expect(result.error).toContain("time budget exhausted");
+  expect(result.metadata).toMatchObject({
+    agentId: id,
+    worktreePath: directory,
+    worktreeRetained: true,
+    incomplete: true,
+    timedOut: true,
+    budgetExhausted: true,
+  });
+  expect(parent.signal.aborted).toBe(false);
+  expect(loadRun(root, "review-owner", id)?.status).toBe("interrupted");
+  expect(progress.at(-1)).toMatchObject({
+    phase: "done",
+    reason: "budget_exhausted",
+    budgetExhausted: true,
+  });
+});
+
+it("keeps a resumed Task recoverable when its invocation budget expires", async () => {
+  const parent = new AbortController();
+  const progress: SubAgentProgress[] = [];
+  const ctx: ToolContext = {
+    ...context(),
+    abortSignal: parent.signal,
+    onSubAgentProgress: (event) => progress.push(event),
+  };
+  const first = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    ctx,
+  );
+  const id = String(first.metadata?.agentId);
+  const directory = String(first.metadata?.worktreePath);
+  progress.length = 0;
+  vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "200");
+  vi.stubEnv("CCR_AGENT_PROGRESS_INTERVAL_MS", "10");
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 5000));
+  const guard = setTimeout(() => parent.abort("Task budget test guard"), 2000);
+  const exhausted = await TaskTool.call(
+    { prompt: "REVIEW EXHAUST", description: "bounded Task revision", resume: id },
+    ctx,
+  ).finally(() => clearTimeout(guard));
+  expect(exhausted.error).toContain("time budget exhausted");
+  expect(exhausted.metadata).toMatchObject({
+    agentId: id,
+    worktreePath: directory,
+    worktreeRetained: true,
+    incomplete: true,
+    timedOut: true,
+    budgetExhausted: true,
+  });
+  expect(parent.signal.aborted).toBe(false);
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe(
+    "worker draft\nreviewed",
+  );
+  const interrupted = loadRun(root, "review-owner", id);
+  expect(interrupted?.status).toBe("interrupted");
+  expect(
+    interrupted?.messages.some(
+      (message) =>
+        message.role === "tool" && JSON.stringify(message.content).includes("revision written"),
+    ),
+  ).toBe(true);
+  expect(progress[0]).toMatchObject({
+    phase: "started",
+    agentId: id,
+    resumed: true,
+    budgetMs: 200,
+  });
+  expect(progress.some((event) => event.phase === "progress")).toBe(true);
+  expect(progress.at(-1)).toMatchObject({
+    phase: "done",
+    reason: "budget_exhausted",
+    budgetExhausted: true,
+  });
+
+  const savedMessageCount = interrupted?.messages.length;
+  const savedProgressCount = progress.length;
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() - 1));
+  const noBudget = await TaskTool.call(
+    { prompt: "REVIEW EXHAUST", description: "zero budget revision", resume: id },
+    ctx,
+  );
+  expect(noBudget.error).toContain("no invocation budget remains");
+  expect(noBudget.metadata).toMatchObject({ agentId: id, worktreePath: directory, budgetMs: 0 });
+  expect(loadRun(root, "review-owner", id)?.messages.length).toBe(savedMessageCount);
+  expect(progress.length).toBe(savedProgressCount);
+
+  vi.stubEnv("CCR_AGENT_INVOCATION_TIMEOUT_MS", "2000");
+  vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() + 10000));
+  const recovered = await TaskTool.call(
+    { prompt: "FINISH", description: "finish bounded Task", resume: id },
+    ctx,
+  );
+  expect(recovered.error).toBeUndefined();
+  expect(recovered.metadata?.worktreePath).toBe(directory);
+  expect(loadRun(root, "review-owner", id)?.status).toBe("completed");
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
 });
 
 it.each([
