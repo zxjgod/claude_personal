@@ -1,4 +1,5 @@
 import { type ChildProcess, execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { absoluteWindowsBinary } from "./windows-bin.js";
 
@@ -11,6 +12,29 @@ export function processIsAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
+}
+
+function canContinueRunning(pid: number): boolean {
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // A killed child can remain in the process table while awaiting reaping.
+      return stat[stat.lastIndexOf(")") + 2] !== "Z";
+    } catch {
+      // Fall back to the signal probe if the process or /proc is unavailable.
+    }
+  }
+  return processIsAlive(pid);
+}
+
+async function waitForProcessesToStop(pids: Iterable<number>): Promise<boolean> {
+  const deadline = Date.now() + 1000;
+  let running = [...pids].filter(canContinueRunning);
+  while (running.length && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    running = running.filter(canContinueRunning);
+  }
+  return running.length === 0;
 }
 
 /** taskkill reports target PID first on each action line; later PIDs are
@@ -31,10 +55,7 @@ async function alreadyStopped(error: unknown, rootPid: number): Promise<boolean>
   if (!targets.length && result.stderr?.includes(`"${rootPid}"`)) targets.push(rootPid);
   if (!targets.length || targets.some((pid) => !Number.isSafeInteger(pid) || pid <= 0))
     return false;
-  const deadline = Date.now() + 1000;
-  while (targets.some(processIsAlive) && Date.now() < deadline)
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  return !targets.some(processIsAlive);
+  return waitForProcessesToStop(targets);
 }
 
 /** Stop descendants while their parent is still reachable. Shell tools may
@@ -73,6 +94,8 @@ export async function terminateOwnedProcess(child: ChildProcess): Promise<void> 
           if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
         }
       }
+      if (!(await waitForProcessesToStop(descendants)))
+        throw new Error("Signalled processes did not stop before the termination deadline");
     }
   } catch (error) {
     if (process.platform === "win32" && (await alreadyStopped(error, child.pid))) return;
