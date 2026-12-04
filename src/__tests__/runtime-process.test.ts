@@ -282,7 +282,9 @@ if (${partial}) {
     if (to === ${JSON.stringify(sessionFile)} && JSON.parse(fs.readFileSync(from, 'utf8')).historyRevision) {
       if (${historyPublished}) await rename(from, to);
       process.stderr.write('REWIND_PARKED\\n');
-      await new Promise(() => {});
+      await new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('Rewind fixture was not stopped')), 25000);
+      });
     }
     return rename(from, to);
   };
@@ -333,6 +335,7 @@ await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
         continue;
       }
       parked = true;
+      clearTimeout(timer);
       expect(paths.map((file) => fs.readFileSync(file, "utf8"))).toEqual([
         "original",
         partial ? "revised" : "original",
