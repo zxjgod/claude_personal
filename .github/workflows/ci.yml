@@ -57,7 +57,7 @@ jobs:
         run: npm run check
 
       - name: Unit tests
-        run: npm test
+        run: npm test ${{ runner.os == 'Windows' && '-- --maxWorkers=2' || '' }}
 
       - name: Smoke (build, start, graceful exit without an API key)
         run: npm run smoke

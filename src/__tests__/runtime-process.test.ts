@@ -66,7 +66,7 @@ function restore(mode = "restore", sessionId = "owner", runId = "", value = "ori
     execFileSync(process.execPath, args(mode, sessionId, runId, value), {
       env: env(),
       windowsHide: true,
-      timeout: 15000,
+      timeout: 30000,
       encoding: "utf8",
     }).trim(),
   );

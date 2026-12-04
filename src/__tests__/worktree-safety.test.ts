@@ -18,18 +18,35 @@ import {
 } from "../worktrees.js";
 
 let root: string;
+function commitFixture(cwd: string, message: string) {
+  return worktreeGit(
+    [
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      `core.hooksPath=${path.join(root, ".git", "no-hooks")}`,
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--quiet",
+      "-m",
+      message,
+    ],
+    cwd,
+  );
+}
 beforeEach(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-wt-safe-"));
-  await worktreeGit(["init"], root);
-  await worktreeGit(["config", "user.name", "Fixture"], root);
-  await worktreeGit(["config", "user.email", "fixture@example.invalid"], root);
+  await worktreeGit(["init", "--quiet", "--template="], root);
   fs.writeFileSync(path.join(root, "a.txt"), "main");
   await worktreeGit(["add", "a.txt"], root);
-  await worktreeGit(["commit", "-m", "base"], root);
-});
+  await commitFixture(root, "base");
+}, 30000);
 afterEach(() => {
   resetWorktrees("safe-wt");
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 it.skipIf(process.platform !== "win32")(
   "reopens and safely cleans worktrees created through a Windows short path",
@@ -78,7 +95,7 @@ it("keeps edits and independent commits while cleaning truly empty workers", asy
   expect(await finishIsolatedWorktree(modified)).toBe(false);
   expect(fs.readFileSync(path.join(modified.path, "a.txt"), "utf8")).toBe("worker result");
   await worktreeGit(["add", "a.txt"], modified.path);
-  await worktreeGit(["commit", "-m", "worker result"], modified.path);
+  await commitFixture(modified.path, "worker result");
   await expect(removeIsolatedWorktree(modified)).rejects.toThrow("unmerged commits");
   expect(await finishIsolatedWorktree(modified)).toBe(false);
   const empty = await createIsolatedWorktree(root, "empty");

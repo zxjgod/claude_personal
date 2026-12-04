@@ -3,7 +3,7 @@
 // ============================================================
 
 import { render } from "ink-testing-library";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { StatusLine, shimmerParts } from "../tui/StatusLine.js";
 
 describe("shimmerParts", () => {
@@ -16,19 +16,21 @@ describe("shimmerParts", () => {
 
 describe("StatusLine", () => {
   it("renders the label, an elapsed clock, and a token count", () => {
-    const startedAt = Date.now() - 16_000; // ~16s ago
-    const { lastFrame } = render(
-      <StatusLine
-        label="Reading App.tsx"
-        startedAt={startedAt}
-        tokens={1234}
-        activityAt={Date.now()}
-      />,
-    );
-    const frame = lastFrame()!;
-    expect(frame).toContain("Reading App.tsx");
-    expect(frame).toMatch(/1[56]s/); // ~16s (allow tiny timing slack)
-    expect(frame).toContain("1.2k tokens");
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const { lastFrame } = render(
+        <StatusLine
+          label="Reading App.tsx"
+          startedAt={now - 16_000}
+          tokens={1234}
+          activityAt={now}
+        />,
+      );
+      expect(lastFrame()).toContain("Reading App.tsx (16s · ↑ 1.2k tokens)");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("omits the token suffix when tokens is zero", () => {
