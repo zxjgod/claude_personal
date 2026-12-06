@@ -137,7 +137,12 @@ describe("Root submission ownership", () => {
     const id = deps.sessionId;
     deps.tools = [WriteTool];
     deps.permissionMode = "bypassPermissions";
-    deps.onSave = (taskState) => persistence.save(id, messages, { taskState });
+    let initialSave: Promise<void> | undefined;
+    deps.onSave = (taskState) => {
+      const saved = persistence.save(id, messages, { taskState });
+      if (taskState === "waiting_for_model") initialSave ??= saved;
+      return saved;
+    };
     deps.toolCheckpoint = createInteractiveToolCheckpoint({ persistence, session: { id } });
     const save = persistence.save.bind(persistence);
     const saveSpy = vi
@@ -178,6 +183,9 @@ describe("Root submission ownership", () => {
     try {
       await submit(view, "Write the draft and a follow-up");
       await waitFor(() => expect(calls).toBe(1));
+      // Establish a durable baseline before the model can trigger the failing checkpoint.
+      expect(initialSave).toBeDefined();
+      await initialSave;
       await submit(view, "!echo queued input");
       await waitFor(() => expect(store.getSnapshot().queuedInputs).toBe(1));
       emitTools();

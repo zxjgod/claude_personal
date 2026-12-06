@@ -95,7 +95,7 @@ it.skipIf(process.platform !== "win32")(
     expect(resolveInWorkspace(path.join(fullRoot, "a.txt"), shortRoot).ok).toBe(true);
     const tree = await createIsolatedWorktree(shortRoot, "short-path");
     const fullPath = fs.realpathSync.native(tree.path);
-    expect((await openExistingWorktree(shortRoot, tree.path)).path).toBe(fullPath);
+    expect(await openExistingWorktree(shortRoot, tree.path)).toEqual(tree);
     expect(isRegisteredWorktree(fullPath)).toBe(true);
     await expect(openExistingWorktree(shortRoot, fs.realpathSync.native(root))).rejects.toThrow(
       "primary checkout",

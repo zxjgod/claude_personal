@@ -132,7 +132,7 @@ export async function openExistingWorktree(
       .replace(/^refs\/heads\//, "") ?? "";
   const baseCommit = await worktreeGit(["rev-parse", "HEAD"], repository);
   registeredRoots.add(rootKey(resolved));
-  return { path: resolved, branch, repository: path.resolve(repository), baseCommit };
+  return { path: resolved, branch, repository: fs.realpathSync.native(repository), baseCommit };
 }
 
 export async function inspectWorktree(
