@@ -26,6 +26,7 @@ import {
   recordSidechainToolResult,
   recordSidechainToolUse,
 } from "../../sidechain-transcript.js";
+import { withSubagentCheckpoints } from "../../subagent-checkpoints.js";
 import {
   consumeSubagentLoop,
   subagentFinishReason,
@@ -35,12 +36,17 @@ import { blockedOutputNotice, scanSubagentOutput } from "../../subagent-output-s
 import {
   claimRun,
   createRun,
+  findLegacySubagentRuns,
+  getSubagentForkMessages,
+  getSubagentResumeMessages,
   isRunActive,
   loadRun,
+  loadSubagentRunForResume,
+  missingSubagentWorktreeError,
   releaseRun,
   type SubagentRunRecord,
   type SubagentRunStatus,
-  saveRun,
+  subagentWorkerSessionId,
 } from "../../subagent-store.js";
 import {
   buildSubagentSystemPrompt,
@@ -54,6 +60,7 @@ import {
   resolveSubagentType,
   setAgentMemoryLoader,
   subagentModelConfig,
+  worktreeRequiredForSubagent,
 } from "../../subagents.js";
 import {
   deriveSubContext,
@@ -65,7 +72,12 @@ import {
 import { CancellationScope } from "../../utils/cancellation.js";
 import { Semaphore } from "../../utils/semaphore.js";
 import { createSubAgentApprover } from "../../utils/subagent-security.js";
-import { finishIsolatedWorktree, reopenAgentWorktree, type WorktreeInfo } from "../../worktrees.js";
+import {
+  createAgentWorktree,
+  finishIsolatedWorktree,
+  reopenAgentWorktree,
+  type WorktreeInfo,
+} from "../../worktrees.js";
 import { buildTool } from "../registry.js";
 import { collectPartialReport } from "./subagent-report.js";
 
@@ -167,7 +179,7 @@ export const TaskTool: Tool = buildTool({
   isConcurrencySafe: true,
   timeoutMs: 15 * 60 * 1000,
 
-  async call(input, context): Promise<ToolResult> {
+  call: withSubagentCheckpoints(async (input, context, checkpoints): Promise<ToolResult> => {
     const startTime = Date.now();
     const delegationBudget = delegationBudgetFromEnv();
     // --- Setup sub-agent ---
@@ -227,14 +239,14 @@ export const TaskTool: Tool = buildTool({
       if (requestedName && normalizeSubagentTypeName(requestedName) === "fork") {
         return { content: "", error: `resume cannot be combined with subagent_name "fork".` };
       }
-      resumeRecord = loadRun(context.workspaceRoot, context.sessionId, resumeId);
+      resumeRecord = loadSubagentRunForResume(context, resumeId);
       if (!resumeRecord) {
         return {
           content: "",
           error: `No stored sub-agent run "${resumeId}" for this session (see /agents history).`,
         };
       }
-      if (isRunActive(context.workspaceRoot, context.sessionId, resumeId)) {
+      if (isRunActive(context.workspaceRoot, resumeRecord.sessionId, resumeId)) {
         return {
           content: "",
           error: `Sub-agent run "${resumeId}" is still running — wait for it or job_kill it first.`,
@@ -277,7 +289,12 @@ export const TaskTool: Tool = buildTool({
       };
     }
     const subagentType = resolution?.kind === "found" ? resolution.type : undefined;
-    const isolationEnforced = resumeRecord?.isolationEnforced === true;
+    const configuredWorktree = subagentType?.isolation === "worktree";
+    const policyRequiresWorktree = worktreeRequiredForSubagent(subagentType?.name ?? subagentName);
+    const useWorktree = configuredWorktree || policyRequiresWorktree;
+    const isolationEnforced =
+      resumeRecord?.isolationEnforced === true ||
+      (!resumeRecord && !configuredWorktree && policyRequiresWorktree);
 
     let agentMcpHandle: AgentMcpHandle | undefined;
     // 拍板 #19: hoisted so the outer finally (after the try) can persist the
@@ -293,6 +310,7 @@ export const TaskTool: Tool = buildTool({
     let finalMessages: Message[] = [];
     let workerScope: CancellationScope | undefined;
     let finishReason: string | undefined;
+    let continuedResponse: string | undefined;
     let errorMessage: string | undefined;
     let terminalProgressReason: string | undefined;
     let progressStarted = false;
@@ -333,6 +351,10 @@ export const TaskTool: Tool = buildTool({
             `(e.g. Task(${subagentType.name})). Remove the rule or pick another type.`,
         };
       }
+      if (resumeRecord && !resumeRecord.worktree && useWorktree)
+        return { content: "", error: missingSubagentWorktreeError(resumeRecord) };
+      if (useWorktree && context.permissionMode === "plan")
+        return { content: "", error: "Plan mode: task tool is disabled." };
       if (!context.modelConfig) {
         return {
           content: "",
@@ -382,7 +404,7 @@ export const TaskTool: Tool = buildTool({
           );
         const claim = claimRun(
           context.workspaceRoot,
-          context.sessionId,
+          runRecord.sessionId,
           runRecord.agentId,
           resumeRecord,
         );
@@ -409,27 +431,25 @@ export const TaskTool: Tool = buildTool({
         } catch (error) {
           return { content: "", error: `Cannot resume agent worktree: ${String(error)}` };
         }
+      } else if (useWorktree) {
+        try {
+          worktree = await createAgentWorktree(context.workspaceRoot);
+        } catch (error) {
+          return { content: "", error: String(error) };
+        }
       }
       const workspaceRoot = worktree?.path ?? context.workspaceRoot;
-      const workerSessionId =
-        worktree && runRecord
-          ? `${context.sessionId}-agent-${runRecord.agentId}`
-          : context.sessionId;
-      const agentMcp =
-        subagentType && !isFork ? await prepareAgentMcpServers(subagentType, context) : undefined;
-      if (agentMcp?.kind === "error") return { content: "", error: agentMcp.error };
-      if (agentMcp?.kind === "ready") agentMcpHandle = agentMcp.handle;
-      const agentHooks =
-        subagentType && !isFork
-          ? await prepareAgentHooks(subagentType, context.askUser, workspaceRoot)
-          : {};
-
+      // Unisolated Task historically shares the owner's tools and task state.
+      // Preserve that scope on a fresh run, or use the recorded origin on resume.
+      const workerSessionId = runRecord
+        ? subagentWorkerSessionId(runRecord, true)
+        : context.sessionId;
       // Fork seeds the sub-loop with a copy of the parent's history (inherit
       // context) then appends the fork task; a typed sub-agent starts clean —
       // or with the stored conversation when resuming (拍板 #19).
       const seed: Message[] = isFork
-        ? context.getParentMessages!()
-        : (resumeRecord?.messages ?? []);
+        ? getSubagentForkMessages(context.getParentMessages!())
+        : getSubagentResumeMessages(resumeRecord);
       const subMessages: Message[] = [
         ...seed,
         { role: "user", content: [{ type: "text", text: input.prompt }] },
@@ -440,26 +460,34 @@ export const TaskTool: Tool = buildTool({
       const seedSet = new Set<Message>(seed);
       finalMessages = subMessages; // same reference — the loop mutates in place
 
-      const config = subagentModelConfig(isFork ? undefined : subagentType, context.modelConfig);
-      const subCaller = createModelCaller(config);
-
-      // 拍板 #19: one run record per typed sub-agent (forks excluded — their
-      // history is the parent's). Persisted "running" now; the finally below
-      // writes the terminal status + full messages (the resume seed). A crash
-      // leaves "running", which listRuns reports as "interrupted" (orphan).
+      // Publish the continuation before setup can wait on approval or a connection.
       if (runRecord) {
-        // Seed the record with the live conversation BEFORE the first save:
-        // a crash before the terminal finally used to leave an orphan whose
-        // messages were empty, so a resume knew nothing about the original
-        // task (review fix). The loop mutates this array in place; the
-        // terminal finally persists the same reference again.
         runRecord.messages = subMessages;
+        if (worktree) {
+          runRecord.worktree = worktree;
+          runRecord.isolationEnforced = isolationEnforced;
+        }
+        runRecord.workerSessionId = workerSessionId;
         runRecord.status = "running";
         runStarted = true;
-        saveRun(context.workspaceRoot, runRecord);
+        const failed = checkpoints.save(runRecord);
+        if (failed) return failed;
       }
-      // Fork reuses the parent prompt verbatim (shared cache); a typed sub-agent
-      // gets its own type-specific prompt + env footnote.
+      const agentMcp =
+        subagentType && !isFork
+          ? await prepareAgentMcpServers(subagentType, context, worktree?.path)
+          : undefined;
+      if (agentMcp?.kind === "error") return { content: "", error: agentMcp.error };
+      if (agentMcp?.kind === "ready") agentMcpHandle = agentMcp.handle;
+      const agentHooks =
+        subagentType && !isFork
+          ? await prepareAgentHooks(subagentType, context.askUser, workspaceRoot)
+          : {};
+
+      const config = subagentModelConfig(isFork ? undefined : subagentType, context.modelConfig);
+      const subCaller = createModelCaller(config);
+      // A fork inherits the entire base prompt, including its cacheable prefix.
+      // Typed agents use their own instructions and workspace context.
       const subSystemPrompt = isFork
         ? context.parentSystemPrompt!
         : buildSubagentSystemPrompt(
@@ -530,24 +558,24 @@ export const TaskTool: Tool = buildTool({
         // Dangerous tools (bash/write/edit) require parent approval
         const subApprover = createSubAgentApprover(context.askUser, true);
 
-        const progressRunRecord = runRecord;
         const loop = agentLoop(subMessages, subagentTools, subCaller, config, {
           systemPrompt: subSystemPrompt,
-          // Forks must preserve the parent's prompt byte-for-byte for prompt
-          // cache reuse. The parent loop already applied the effort contract.
+          // The parent already applied effort. The loop adds the fork's own
+          // countdown after the cache boundary for each model request.
           applyEffortInstruction: !isFork,
           maxTurns: isFork ? FORK_MAX_TURNS : (subagentType?.maxTurns ?? SUBAGENT_MAX_TURNS),
           autoCompactThreshold: SUBAGENT_COMPACT_THRESHOLD,
           abortSignal: scope.signal,
-          saveToolBatchProgress: progressRunRecord
-            ? async (progressMessages) => {
-                progressRunRecord.messages = progressMessages;
-                saveRun(context.workspaceRoot, progressRunRecord);
-              }
-            : undefined,
+          requireToolBatchCheckpoint: runRecord ? true : undefined,
+          saveToolBatchProgress: checkpoints.toolBatchWriter(runRecord, scope),
           toolContext: deriveSubContext(context, {
             workspaceRoot,
             sessionId: workerSessionId,
+            legacySubagentRuns:
+              resumeRecord && findLegacySubagentRuns(context.workspaceRoot, resumeRecord),
+            checkpointSessionId: worktree
+              ? undefined
+              : (context.checkpointSessionId ?? context.sessionId),
             jobScopeKey: runRecord ? `subagent:${runRecord.agentId}` : undefined,
             modelConfig: config,
             // Restricted approver: a sub-agent must not bypass permissions.
@@ -617,6 +645,7 @@ export const TaskTool: Tool = buildTool({
           }
         });
         finishReason = subagentFinishReason(completion);
+        continuedResponse = completion.continuedResponse;
         errorMessage = subagentTerminalError(completion);
         if (finishReason === "max_turns" && !scope.signal.aborted) {
           partialReport = await collectPartialReport(
@@ -634,6 +663,7 @@ export const TaskTool: Tool = buildTool({
         else clearSkillActivation(context.sessionId);
         if (slotAcquired) releaseSlot();
       }
+      if (checkpoints.failure) return checkpoints.failure;
 
       const duration = Date.now() - startTime;
       let worktreeRetained = finishReason !== "end_turn";
@@ -652,12 +682,27 @@ export const TaskTool: Tool = buildTool({
         : {};
       const worktreeNotice =
         worktree && worktreeMetadata.worktreeRetained
-          ? `\n\nWorktree retained: ${worktree.path}\nBranch: ${worktree.branch}`
+          ? `\n\nWorktree retained: ${worktree.path}\nBranch: ${worktree.branch}${isolationEnforced ? "\nIsolation enforced by delegation policy." : ""}`
           : "";
+      const incompleteRecovery = () => {
+        if (!runRecord) return { notice: "" };
+        const saved = loadRun(context.workspaceRoot, runRecord.sessionId, runRecord.agentId);
+        if (!saved)
+          return {
+            notice:
+              "\n\nNo readable Task checkpoint is available. Inspect the workspace before retrying.",
+          };
+        return {
+          notice:
+            `\n\nAgent id: ${saved.agentId} (resume in this session with Task or Agent using resume:"${saved.agentId}").` +
+            " Inspect any unconfirmed tool outcomes before repeating those calls.",
+          agentId: saved.agentId,
+        };
+      };
       // 拍板 #22: the final report line is recorded in BOTH sidechain modes
       // ("audit" detail + "report" 仅最终报告回流).
       const own = subMessages.filter((m) => !seedSet.has(m));
-      const output = extractLastAssistantText(own);
+      const output = extractLastAssistantText(own, continuedResponse);
       // 拍板 #19: terminal status for the run record (persisted in finally).
       if (
         context.abortSignal?.aborted ||
@@ -698,14 +743,15 @@ export const TaskTool: Tool = buildTool({
         const report = partialReport || output;
         if (report) {
           terminalProgressReason = "max_turns";
+          const { notice, ...recoveryMetadata } = incompleteRecovery();
           return {
-            content: `[Sub-agent "${subagentName}" partial report — turn budget reached; task incomplete]\n${report}${worktreeNotice}`,
+            content: `[Sub-agent "${subagentName}" partial report — turn budget reached; task incomplete]\n${report}${worktreeNotice}${notice}`,
             metadata: {
               durationMs: duration,
               linesRead: toolCallCount,
               incomplete: true,
               ...worktreeMetadata,
-              ...(runRecord ? { agentId: runRecord.agentId } : {}),
+              ...recoveryMetadata,
             },
           };
         }
@@ -713,7 +759,7 @@ export const TaskTool: Tool = buildTool({
 
       if (finishReason !== "end_turn" || !output || scope.signal.aborted || budgetExhausted) {
         const incompleteReason = budgetExhausted
-          ? `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}; work is resumable`
+          ? `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}`
           : scope.signal.aborted
             ? "aborted"
             : errorMessage || finishReason || "no terminal event";
@@ -723,9 +769,12 @@ export const TaskTool: Tool = buildTool({
             ? "aborted"
             : (finishReason ?? "model_error");
         runReport = output || incompleteReason;
+        const { notice, ...recoveryMetadata } = incompleteRecovery();
         return {
           content:
-            (output ? `Partial output (not a completed report):\n${output}` : "") + worktreeNotice,
+            (output ? `Partial output (not a completed report):\n${output}` : "") +
+            worktreeNotice +
+            notice,
           error: `${isFork ? "Fork" : "Sub-agent"} incomplete: ${incompleteReason}${!output ? "; no final report" : ""}`,
           metadata: {
             durationMs: duration,
@@ -738,7 +787,7 @@ export const TaskTool: Tool = buildTool({
                 }
               : {}),
             ...worktreeMetadata,
-            ...(runRecord ? { agentId: runRecord.agentId } : {}),
+            ...recoveryMetadata,
           },
         };
       }
@@ -764,14 +813,17 @@ export const TaskTool: Tool = buildTool({
       const scan = await scanSubagentOutput(output, config, scope.signal);
       if (context.abortSignal?.aborted || scope.signal.aborted || budgetExhausted) {
         const reason = budgetExhausted
-          ? `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}; work is resumable`
+          ? `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}`
           : "aborted during output processing";
         terminalProgressReason = budgetExhausted ? "budget_exhausted" : "aborted";
         runStatus = "interrupted";
         runReport = output || reason;
+        const { notice, ...recoveryMetadata } = incompleteRecovery();
         return {
           content:
-            (output ? `Partial output (not a completed report):\n${output}` : "") + worktreeNotice,
+            (output ? `Partial output (not a completed report):\n${output}` : "") +
+            worktreeNotice +
+            notice,
           error: `Sub-agent incomplete: ${reason}`,
           metadata: {
             durationMs: duration,
@@ -784,7 +836,7 @@ export const TaskTool: Tool = buildTool({
                 }
               : {}),
             ...worktreeMetadata,
-            ...(runRecord ? { agentId: runRecord.agentId } : {}),
+            ...recoveryMetadata,
           },
         };
       }
@@ -827,7 +879,7 @@ export const TaskTool: Tool = buildTool({
           runRecord.status = runStatus === "running" ? "interrupted" : runStatus;
           runRecord.report = runReport;
           runRecord.messages = finalMessages;
-          saveRun(context.workspaceRoot, runRecord);
+          checkpoints.save(runRecord);
         }
       }
       // 拍板 #14-B: agent-scoped MCP connections live exactly one run.
@@ -835,10 +887,10 @@ export const TaskTool: Tool = buildTool({
         await agentMcpHandle?.close();
       } finally {
         if (runRecord && runClaimed)
-          releaseRun(context.workspaceRoot, context.sessionId, runRecord.agentId);
+          releaseRun(context.workspaceRoot, runRecord.sessionId, runRecord.agentId);
         if (progressStarted) {
           const reason =
-            terminalProgressReason ??
+            (checkpoints.failure ? "error" : terminalProgressReason) ??
             (budgetExhausted
               ? "budget_exhausted"
               : context.abortSignal?.aborted || workerScope?.signal.aborted
@@ -848,7 +900,7 @@ export const TaskTool: Tool = buildTool({
         }
       }
     }
-  },
+  }),
 
   formatResult: (result) =>
     result.error

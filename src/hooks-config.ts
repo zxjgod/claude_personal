@@ -47,9 +47,11 @@ import type { Hook, HookRegistry } from "./hooks.js";
 import { readProjectSettings } from "./settings.js";
 import { hookToolInput } from "./tools/utils/official-params.js";
 import { sanitizeTerminalText } from "./tui/terminal-width.js";
+import { awaitAbortable } from "./utils/cancellation.js";
+import { unknownConfigKeys } from "./utils/config-diagnostics.js";
 import { sanitizeChildEnv } from "./utils/env-sanitize.js";
 import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
-import { absoluteWindowsBinary } from "./utils/windows-bin.js";
+import { terminateOwnedProcess } from "./utils/owned-process.js";
 import { ccrPath } from "./workspace-config.js";
 
 export interface HookCommandSpec {
@@ -74,8 +76,13 @@ export interface HookServices {
     prompt: string,
     input: Record<string, unknown>,
     agent: boolean,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>>;
-  callMcpTool?(tool: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  callMcpTool?(
+    tool: string,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>;
 }
 let services: HookServices = {};
 export function configureHookServices(next: HookServices): void {
@@ -183,6 +190,8 @@ const KNOWN_SETTINGS_KEYS = new Set([
   "telemetry",
   "env",
   "model",
+  "theme",
+  "loop",
   // Official nests the screen-reader switch under a `screenReader` object
   // (screenReader.axScreenReader); read by ax-screen-reader.ts.
   "screenReader",
@@ -200,10 +209,66 @@ const KNOWN_SETTINGS_KEYS = new Set([
   "disabledMcpjsonServers",
 ]);
 
+const SETTINGS_SECTION_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["permissions", ["allow", "deny", "ask", "defaultMode"]],
+  ["model", ["provider", "name"]],
+  ["telemetry", ["enabled"]],
+  ["screenReader", ["axScreenReader"]],
+  ["memory", ["requireApproval"]],
+  ["subagents", ["thinking", "sidechainMode"]],
+  ["loop", ["selectedProfile", "profiles"]],
+]);
+
+const HOOK_TYPE_FIELDS = {
+  command: ["command"],
+  http: ["url", "headers"],
+  prompt: ["prompt"],
+  agent: ["prompt"],
+  mcp_tool: ["tool", "server", "input"],
+} as const satisfies Record<HookCommandSpec["type"], readonly string[]>;
+const COMMON_HOOK_FIELDS = ["type", "timeout", "async"];
+
+function isHookType(value: unknown): value is HookCommandSpec["type"] {
+  return typeof value === "string" && Object.hasOwn(HOOK_TYPE_FIELDS, value);
+}
+
+function unknownHookKeys(value: unknown): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const unknown = unknownConfigKeys(value, PHASES).map((key) => `hooks.${key}`);
+  const hooks = value as Record<string, unknown>;
+  for (const phase of PHASES) {
+    const entries = hooks[phase];
+    if (!Array.isArray(entries)) continue;
+    for (const [index, entry] of entries.entries()) {
+      const prefix = `hooks.${phase}[${index}]`;
+      for (const key of unknownConfigKeys(entry, ["matcher", "hooks"]))
+        unknown.push(`${prefix}.${key}`);
+      if (!Array.isArray(entry?.hooks)) continue;
+      for (const [specIndex, spec] of entry.hooks.entries()) {
+        const type: unknown = spec?.type;
+        if (!isHookType(type)) continue;
+        const allowed = [...COMMON_HOOK_FIELDS, ...HOOK_TYPE_FIELDS[type]];
+        for (const key of unknownConfigKeys(spec, allowed))
+          unknown.push(`${prefix}.hooks[${specIndex}].${key}`);
+      }
+    }
+  }
+  return unknown;
+}
+
 /** Emit diagnostics for settings keys that this replica does not consume. */
 export function warnUnknownSettings(settings: Record<string, unknown> | null): string[] {
   if (!settings) return [];
-  const unknown = Object.keys(settings).filter((key) => !KNOWN_SETTINGS_KEYS.has(key));
+  const unknown: string[] = [];
+  for (const [key, value] of Object.entries(settings)) {
+    if (!KNOWN_SETTINGS_KEYS.has(key)) unknown.push(key);
+    else if (key === "hooks") unknown.push(...unknownHookKeys(value));
+    else {
+      const fields = SETTINGS_SECTION_KEYS.get(key);
+      if (fields)
+        unknown.push(...unknownConfigKeys(value, fields).map((field) => `${key}.${field}`));
+    }
+  }
   for (const key of unknown)
     console.warn(`Warning: unsupported settings key ignored: ${sanitizeTerminalText(key)}`);
   return unknown;
@@ -233,18 +298,11 @@ export function parseHooksConfig(
       for (const spec of specs) {
         if (typeof spec !== "object" || spec === null) continue;
         const s = spec as Record<string, unknown>;
-        if (!["command", "http", "prompt", "agent", "mcp_tool"].includes(String(s.type))) continue;
-        const required =
-          s.type === "command"
-            ? "command"
-            : s.type === "http"
-              ? "url"
-              : s.type === "mcp_tool"
-                ? "tool"
-                : "prompt";
+        if (!isHookType(s.type)) continue;
+        const [required] = HOOK_TYPE_FIELDS[s.type];
         if (typeof s[required] !== "string" || !s[required]) continue;
         const parsed: HookCommandSpec = {
-          type: s.type as HookCommandSpec["type"],
+          type: s.type,
           timeout: typeof s.timeout === "number" && s.timeout > 0 ? s.timeout : undefined,
         };
         if (typeof s.command === "string") parsed.command = s.command;
@@ -295,6 +353,7 @@ function runCommandHook(
   cwd: string,
   timeoutMs: number,
   onOutput?: (snapshot: { stdout: string; stderr: string }) => void,
+  signal?: AbortSignal,
 ): Promise<HookRunResult> {
   return new Promise((resolve) => {
     // `shell: true` lets the platform shell (sh on Unix, cmd.exe on Windows)
@@ -313,14 +372,12 @@ function runCommandHook(
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
-    const killTree = (): void => {
+    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    const killTree = async (): Promise<void> => {
       if (child.pid === undefined) return;
       try {
         if (process.platform === "win32") {
-          spawn(absoluteWindowsBinary("taskkill"), ["/PID", String(child.pid), "/T", "/F"], {
-            windowsHide: true,
-            stdio: "ignore",
-          }).unref();
+          await terminateOwnedProcess(child);
         } else {
           process.kill(-child.pid, "SIGKILL");
         }
@@ -331,6 +388,8 @@ function runCommandHook(
     let stdout = "";
     let stderrText = "";
     let settled = false;
+    let stopping = false;
+    let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (
       result: Record<string, unknown>,
       status: HookRunStatus,
@@ -339,6 +398,8 @@ function runCommandHook(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(cleanupTimer);
+      signal?.removeEventListener("abort", cancel);
       resolve({
         result,
         status,
@@ -348,10 +409,27 @@ function runCommandHook(
         ...(exitCode !== undefined && { exitCode }),
       });
     };
-    const timer = setTimeout(() => {
-      killTree();
-      finish({}, "cancelled");
-    }, timeoutMs);
+    const stop = (status: "cancelled" | "malformed") => {
+      if (stopping || settled) return;
+      stopping = true;
+      clearTimeout(timer);
+      // A descendant beyond the shell's ownership may still hold an output pipe.
+      // Bound that wait after allowing the normal tree termination to settle.
+      cleanupTimer = setTimeout(() => {
+        stderrText = [stderrText, "Hook process cleanup could not be confirmed."]
+          .filter(Boolean)
+          .join("\n");
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        finish({}, status);
+      }, 7000);
+      void Promise.all([killTree(), closed]).then(() => finish({}, status));
+    };
+    const cancel = () => stop("cancelled");
+    const timer = setTimeout(cancel, timeoutMs);
+    signal?.addEventListener("abort", cancel, { once: true });
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (stdout.length >= MAX_STDOUT_BYTES) return;
@@ -359,10 +437,7 @@ function runCommandHook(
       const remaining = MAX_STDOUT_BYTES - stdout.length;
       stdout += text.slice(0, remaining);
       onOutput?.({ stdout, stderr: stderrText });
-      if (text.length > remaining) {
-        killTree();
-        finish({}, "malformed");
-      }
+      if (text.length > remaining) stop("malformed");
     });
     // stderr carries the exit-2 block reason; capture it, bounded like stdout.
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -371,8 +446,11 @@ function runCommandHook(
       stderrText += text.slice(0, MAX_STDOUT_BYTES - stderrText.length);
       onOutput?.({ stdout, stderr: stderrText });
     });
-    child.on("error", () => finish({}, "malformed"));
+    child.on("error", () => {
+      if (!stopping) finish({}, "malformed");
+    });
     child.on("close", (code) => {
+      if (stopping) return;
       const parsed = parseJson(stdout);
       // Exit 2 is the official blocking path, so a crash on any OTHER non-zero
       // code with unreadable output is what "the hook misbehaved" looks like.
@@ -431,10 +509,13 @@ async function runSpecs(
   stdin: Record<string, unknown>,
   cwd: string,
   matcher?: string,
+  abortSignal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const eventName = String(stdin.hook_event_name ?? "");
   let merged: Record<string, unknown> = {};
   for (const spec of specs) {
+    abortSignal?.throwIfAborted();
+    const signal = spec.async ? undefined : abortSignal;
     const id = hookIdentity(eventName, matcher, crypto.randomUUID());
     const startedAt = Date.now();
     const execute = async (): Promise<HookRunResult> => {
@@ -449,14 +530,16 @@ async function runSpecs(
         emitHookProgress(id, snapshot);
       };
       try {
+        signal?.throwIfAborted();
         if (spec.type === "command")
-          return await runCommandHook(spec.command!, stdin, cwd, timeoutMs, onOutput);
+          return await runCommandHook(spec.command!, stdin, cwd, timeoutMs, onOutput, signal);
         if (spec.type === "http") {
+          const timeoutSignal = AbortSignal.timeout(timeoutMs);
           const response = await fetch(spec.url!, {
             method: "POST",
             headers: { "Content-Type": "application/json", ...spec.headers },
             body: JSON.stringify(stdin),
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
           });
           if (!response.ok || !response.body) throw new Error(`Hook HTTP ${response.status}`);
           const reader = response.body.getReader();
@@ -497,23 +580,28 @@ async function runSpecs(
                     : JSON.stringify(item);
               })
             : value;
-        const invocation =
-          spec.type === "mcp_tool"
-            ? services.callMcpTool?.(
-                spec.server ? `mcp__${spec.server}__${spec.tool}` : spec.tool!,
-                Object.fromEntries(
-                  Object.entries(spec.input ?? {}).map(([key, value]) => [key, expand(value)]),
-                ),
-              )
-            : services.evaluate?.(spec.prompt!, stdin, spec.type === "agent");
-        if (!invocation) throw new Error(`Hook ${spec.type} service is unavailable`);
         try {
-          const out = await Promise.race([
-            invocation,
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(HOOK_TIMEOUT), timeoutMs);
-            }),
-          ]);
+          const out = await awaitAbortable(async () => {
+            // Keep the existing callback arity for events without a cancellation signal.
+            const cancellation: [AbortSignal?] = signal ? [signal] : [];
+            const invocation =
+              spec.type === "mcp_tool"
+                ? services.callMcpTool?.(
+                    spec.server ? `mcp__${spec.server}__${spec.tool}` : spec.tool!,
+                    Object.fromEntries(
+                      Object.entries(spec.input ?? {}).map(([key, value]) => [key, expand(value)]),
+                    ),
+                    ...cancellation,
+                  )
+                : services.evaluate?.(spec.prompt!, stdin, spec.type === "agent", ...cancellation);
+            if (!invocation) throw new Error(`Hook ${spec.type} service is unavailable`);
+            return await Promise.race([
+              invocation,
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(HOOK_TIMEOUT), timeoutMs);
+              }),
+            ]);
+          }, signal);
           return {
             result: out,
             status: "ok",
@@ -525,11 +613,11 @@ async function runSpecs(
           clearTimeout(timer);
         }
       } catch (error) {
-        console.warn(`Hook failed: ${String(error)}`);
-        const stderr = String(error);
+        if (!signal?.aborted) console.warn(`Hook failed: ${String(error)}`);
+        const stderr = signal?.aborted ? "" : String(error);
         return {
           result: {},
-          status: error === HOOK_TIMEOUT ? "cancelled" : "transport_error",
+          status: signal?.aborted || error === HOOK_TIMEOUT ? "cancelled" : "transport_error",
           stdout: "",
           stderr,
           output: stderr,
@@ -573,6 +661,10 @@ async function runSpecs(
       continue;
     }
     const run = await execute();
+    if (signal?.aborted) {
+      report({ ...run, status: "cancelled" }, undefined);
+      signal.throwIfAborted();
+    }
     const out = run.result;
     const specific =
       out.hookSpecificOutput && typeof out.hookSpecificOutput === "object"
@@ -671,7 +763,7 @@ function buildPhaseHook(
     case "PostToolUse":
       return {
         matcher: entry.matcher,
-        post: async ({ toolName, input, result }) => {
+        post: async ({ toolName, input, result, abortSignal }) => {
           const out = await runSpecs(
             entry.hooks,
             {
@@ -682,6 +774,7 @@ function buildPhaseHook(
             },
             cwd(),
             entry.matcher,
+            abortSignal,
           );
           if (out.decision === "block") {
             return {
@@ -701,12 +794,14 @@ function buildPhaseHook(
     case "Stop":
       return {
         matcher: entry.matcher,
-        stop: async ({ stopHookActive }) => {
+        stopMayBlock: entry.hooks.some((spec) => !spec.async),
+        stop: async ({ stopHookActive, abortSignal }) => {
           const out = await runSpecs(
             entry.hooks,
             { ...envelope(), stop_hook_active: stopHookActive },
             cwd(),
             entry.matcher,
+            abortSignal,
           );
           if (out.decision === "block") {
             return { blockingError: (out.reason as string) || "stop hook requested more work" };
@@ -718,13 +813,14 @@ function buildPhaseHook(
       return {
         matcher: entry.matcher,
         eventName: phase,
-        event: async (payload) => {
+        event: async (payload, abortSignal) => {
           if (payload.event !== phase) return;
           const out = await runSpecs(
             entry.hooks,
             { ...envelope(), ...payload },
             cwd(),
             entry.matcher,
+            abortSignal,
           );
           const extra = (out.hookSpecificOutput as { additionalContext?: unknown })
             ?.additionalContext;

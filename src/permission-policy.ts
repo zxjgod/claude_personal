@@ -384,20 +384,23 @@ function workspaceStoreKey(): string {
   return process.platform === "win32" ? root.toLowerCase() : root;
 }
 
+/** MCP grants expire with their live tool connection. */
+export function isPersistentAlwaysAllowKey(value: unknown): value is string {
+  return typeof value === "string" && !value.startsWith("mcp__");
+}
+
 export function loadPersistentAlwaysAllow(): Set<string> {
   try {
     const parsed = JSON.parse(fs.readFileSync(storePath(), "utf8")) as unknown;
     if (Array.isArray(parsed)) {
       // Flat format: CCR_PERMISSION_STORE override (operator-chosen file).
-      return new Set(parsed.filter((x): x is string => typeof x === "string"));
+      return new Set(parsed.filter(isPersistentAlwaysAllowKey));
     }
     if (parsed && typeof parsed === "object") {
       // Default format: { [workspaceRoot]: string[] } — only THIS workspace's
       // grants load; another workspace's approvals never apply here.
       const scoped = (parsed as Record<string, unknown>)[workspaceStoreKey()];
-      return new Set(
-        Array.isArray(scoped) ? scoped.filter((x): x is string => typeof x === "string") : [],
-      );
+      return new Set(Array.isArray(scoped) ? scoped.filter(isPersistentAlwaysAllowKey) : []);
     }
     return new Set();
   } catch {
@@ -407,10 +410,11 @@ export function loadPersistentAlwaysAllow(): Set<string> {
 
 export function savePersistentAlwaysAllow(values: ReadonlySet<string>): void {
   try {
+    const persistent = [...values].filter(isPersistentAlwaysAllowKey).sort();
     const file = storePath();
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (process.env.CCR_PERMISSION_STORE) {
-      fs.writeFileSync(file, JSON.stringify([...values].sort(), null, 2));
+      fs.writeFileSync(file, JSON.stringify(persistent, null, 2));
       return;
     }
     // The read-merge-write runs under the store's lock (self-review fix):
@@ -426,7 +430,7 @@ export function savePersistentAlwaysAllow(values: ReadonlySet<string>): void {
       } catch {
         /* missing/corrupt store — start this workspace's section fresh */
       }
-      all[workspaceStoreKey()] = [...values].sort();
+      all[workspaceStoreKey()] = persistent;
       fs.writeFileSync(file, JSON.stringify(all, null, 2));
     });
   } catch {

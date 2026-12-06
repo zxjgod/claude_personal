@@ -57,9 +57,8 @@ const STOPWORDS = new Set([
 ]);
 
 /**
- * Two-character Chinese function words that carry no retrieval signal. Only
- * matters for the bigram fallback (the segmenter already emits whole words);
- * kept conservative — content-bearing words like 问题/文件 are NOT here.
+ * Two-character Chinese function words that carry no retrieval signal.
+ * Both tokenizers filter them, keeping content words such as 问题/文件.
  */
 const CJK_STOPWORDS = new Set([
   "我们",
@@ -91,19 +90,28 @@ const CJK_STOPWORDS = new Set([
   "时候",
 ]);
 
-/** Word segmenter for CJK runs. Feature-detected: older runtimes fall back. */
-let zhSegmenter: Intl.Segmenter | null = null;
-try {
-  zhSegmenter = new Intl.Segmenter("zh", { granularity: "word" });
-} catch {
-  zhSegmenter = null;
+function createChineseSegmenter(): Intl.Segmenter | undefined {
+  try {
+    const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+    // Reduced ICU data can expose Segmenter but return one whole run or only
+    // single characters. Choose one tokenizer for all queries and candidates.
+    for (const sample of ["数据库查询需要优化", "今天开始集成测试"]) {
+      for (const { segment, isWordLike } of segmenter.segment(sample)) {
+        if (isWordLike && segment.length >= 2 && segment.length < sample.length) return segmenter;
+      }
+    }
+  } catch {
+    // Runtimes without Intl.Segmenter also use the bigram fallback.
+  }
+  return undefined;
 }
 
+const zhSegmenter = createChineseSegmenter();
+
 /**
- * Split a run of CJK characters into word tokens of length ≥ 2. Prefers
- * Intl.Segmenter word boundaries; when unavailable, falls back to bigrams —
- * overlapping pairs still capture enough compound-word signal for overlap
- * scoring because query and candidate text degrade the same way.
+ * Split a run of CJK characters into word tokens of length ≥ 2. Use
+ * Intl.Segmenter word boundaries when available. Without a usable dictionary,
+ * overlapping pairs capture compound-word signal for queries and candidates.
  */
 function cjkTokens(run: string): string[] {
   const out: string[] = [];

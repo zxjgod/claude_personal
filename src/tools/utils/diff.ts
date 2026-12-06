@@ -125,19 +125,19 @@ export function spliceAll(content: string, oldStr: string, newStr: string): stri
  * caller retry. Surgical: only the matched region is rewritten with CRLF —
  * lone-LF lines elsewhere in a mixed-ending file are untouched.
  *
- * Returns the ORIGINAL pair unchanged when upconversion doesn't apply (exact
- * match already works, file is LF-only, or old_string already carries `\r`).
+ * With an index, test the exact match at that index before trying CRLF.
  */
 export function crlfTolerantPair(
   content: string,
   oldStr: string,
   newStr: string,
+  index?: number,
 ): { oldStr: string; newStr: string } {
   if (
     oldStr.includes("\n") &&
     !oldStr.includes("\r") &&
     content.includes("\r\n") &&
-    !content.includes(oldStr)
+    !(index === undefined ? content.includes(oldStr) : content.startsWith(oldStr, index))
   ) {
     return {
       oldStr: oldStr.replace(/\n/g, "\r\n"),

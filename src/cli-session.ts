@@ -22,6 +22,7 @@ import { resetNotifications } from "./tools/notifications.js";
 import { SessionStats } from "./tui/session-stats.js";
 import { SessionTranscript } from "./tui/session-transcript.js";
 import type { Message } from "./types.js";
+import { activeWorkspace } from "./worktrees.js";
 
 export interface SessionState {
   persistence: PersistenceManager;
@@ -33,6 +34,37 @@ export interface SessionState {
   /** Best-effort append to the M19.2 event log; a write failure warns but never blocks. */
   recordTranscript: (entry: Parameters<SessionTranscript["append"]>[1]) => void;
 }
+
+export function createInteractiveToolCheckpoint({
+  persistence,
+  session,
+}: Pick<SessionState, "persistence" | "session">) {
+  let failure: Error | undefined;
+  const save = async (snapshot: Message[], required?: true): Promise<void> => {
+    if (!required) return;
+    if (failure) throw failure;
+    try {
+      await persistence.save(session.id, snapshot, {
+        taskState: "waiting_for_tool",
+        requireLock: true,
+      });
+    } catch (cause) {
+      failure = new Error(
+        `Failed to save the tool batch checkpoint. Resume the session and verify existing effects before retrying (--resume ${session.id}). ${String(cause)}`,
+        { cause },
+      );
+      throw failure;
+    }
+  };
+  return {
+    get failure() {
+      return failure;
+    },
+    save,
+  };
+}
+
+export type InteractiveToolCheckpoint = ReturnType<typeof createInteractiveToolCheckpoint>;
 
 /** Track every conversation visited by this CLI, without guessing ID prefixes. */
 export function createSessionIdentity(initialId: string): {
@@ -133,9 +165,13 @@ export async function initSession(deps: {
     if (existing) {
       // F5: a session resumed after a long idle starts cheaper — old
       // compactable tool results are cleared (config-gated, idempotent).
-      messages.push(
-        ...microCompactByTime(existing.messages, Date.parse(existing.updatedAt)).messages,
-      );
+      const history = cliArgs.noSessionPersistence
+        ? existing.messages
+        : microCompactByTime(existing.messages, Date.parse(existing.updatedAt), {
+            workspaceRoot,
+            sessionId,
+          }).messages;
+      messages.push(...history);
       if (cliArgs.forkSession) {
         const sourceId = sessionId;
         sessionId = persistence.generateId();
@@ -219,7 +255,10 @@ export function createResumeSession(deps: {
     messages.length = 0;
     // F5: same idle-time clearing as startup resume.
     messages.push(
-      ...microCompactByTime(existing.messages, Date.parse(existing.updatedAt)).messages,
+      ...microCompactByTime(existing.messages, Date.parse(existing.updatedAt), {
+        workspaceRoot: activeWorkspace(session.id, persistence.workspaceRoot),
+        sessionId: session.id,
+      }).messages,
     );
     console.log(
       chalk.gray(`  Resumed session ${session.id.slice(0, 8)}... (${messages.length} messages)`),

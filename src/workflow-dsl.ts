@@ -306,7 +306,7 @@ function parseStep(
 /** Callbacks the interpreter needs from its host. */
 export interface WorkflowHost {
   /** Run one worker sub-agent; resolves to its final report. */
-  agent(prompt: string, label?: string, stepPath?: string): Promise<string>;
+  agent(prompt: string, label: string | undefined, stepPath: string): Promise<string>;
   /** Progress line surfaced in the workflow log. */
   log(line: string): void;
   /** Aborts long-running fan-outs. */
@@ -376,12 +376,12 @@ async function runStep(
   if ("if" in step) {
     if (step.if.from >= prior.length)
       throw new WorkflowDslError(`${where}: conditional input has not completed`);
-    const branch = collectText(prior[step.if.from]).includes(step.if.includes)
-      ? step.if.then
-      : (step.if.else ?? []);
+    const matched = collectText(prior[step.if.from]).includes(step.if.includes);
+    const branch = matched ? step.if.then : (step.if.else ?? []);
+    const branchPath = `${where}.${matched ? "then" : "else"}`;
     const output: StepResult[] = [];
     for (const [index, child] of branch.entries())
-      output.push(await runStep(child, `${where}.branch[${index}]`, host, [...prior, ...output]));
+      output.push(await runStep(child, `${branchPath}[${index}]`, host, [...prior, ...output]));
     return output;
   }
 

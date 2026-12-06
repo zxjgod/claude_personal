@@ -2,18 +2,220 @@
 // Read Tool
 // ============================================================
 
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
+import { StringDecoder } from "node:string_decoder";
 import chalk from "chalk";
 import { z } from "zod";
 import { supportsImageInput } from "../../multimodal.js";
 import { MAX_PDF_BYTES, readPdf } from "../../pdf.js";
-import { markRead } from "../../read-tracker.js";
+import {
+  digestReadBytes,
+  markRead,
+  READ_DIGEST_BYTES,
+  readFileVersion,
+} from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
 import { InputValidator } from "../../utils/input-validator.js";
 import { buildTool } from "../registry.js";
 import { imageMediaType, isBinary, MAX_IMAGE_BYTES } from "../utils/file.js";
 import { resolveAllowedWorkspaceFile } from "../utils/path.js";
+
+const DEFAULT_TEXT_LINES = 2000;
+const MAX_LINE_CHARS = 2000;
+const MAX_BUFFERED_TEXT_BYTES = 10 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+const TEXT_COLUMNS_ONLY = "column is only supported for text files.";
+
+function previewLength(prefix: string, length: number): number {
+  if (length <= MAX_LINE_CHARS) return length;
+  const last = prefix.charCodeAt(MAX_LINE_CHARS - 1);
+  // Keep UTF-16 surrogate pairs intact at the preview boundary.
+  return last >= 0xd800 && last <= 0xdbff ? MAX_LINE_CHARS - 1 : MAX_LINE_CHARS;
+}
+
+function numberedLine(lineNumber: number, prefix: string, length: number): string {
+  const cut = previewLength(prefix, length);
+  const suffix = cut < length ? ` …[+${length - cut} chars]` : "";
+  return `${String(lineNumber).padStart(4)}: ${prefix.slice(0, cut)}${suffix}`;
+}
+
+function columnPage(
+  lineNumber: number,
+  column: number,
+  preview: string,
+  length: number,
+): ToolResult {
+  const remaining = length - (column - 1);
+  if (remaining < 0) {
+    return {
+      content: "",
+      error: `Column ${column} exceeds line ${lineNumber}'s ${length} UTF-16 code units.`,
+    };
+  }
+  const first = preview.charCodeAt(0);
+  if (first >= 0xdc00 && first <= 0xdfff) {
+    return { content: "", error: `Column ${column} splits a character. Use column ${column - 1}.` };
+  }
+  const cut = previewLength(preview, remaining);
+  const truncated = cut < remaining;
+  const continuation = truncated
+    ? `\n[Use offset ${lineNumber} with column ${column + cut} to continue.]`
+    : "";
+  return {
+    content: `${String(lineNumber).padStart(4)}:${column}: ${preview.slice(0, cut)}${continuation}`,
+    truncated,
+    metadata: { linesRead: 1, summary: "Read 1 line" },
+  };
+}
+
+function binaryRead(filePath: string, column?: number): ToolResult {
+  return column === undefined
+    ? { content: `[Binary file: ${filePath}]` }
+    : { content: "", error: TEXT_COLUMNS_ONLY };
+}
+
+async function* readTextChunks(
+  file: FileHandle,
+  prefix: Buffer,
+  size: number,
+  signal?: AbortSignal,
+): AsyncGenerator<string> {
+  const decoder = new StringDecoder("utf8");
+  const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+  signal?.throwIfAborted();
+  yield decoder.write(prefix);
+  for (let position = prefix.length; position < size; ) {
+    signal?.throwIfAborted();
+    const { bytesRead } = await file.read(
+      chunk,
+      0,
+      Math.min(chunk.length, size - position),
+      position,
+    );
+    if (bytesRead === 0) throw new Error("File ended during the read. Read it again.");
+    position += bytesRead;
+    yield decoder.write(chunk.subarray(0, bytesRead));
+  }
+  const tail = decoder.end();
+  if (tail) yield tail;
+}
+
+interface TextSelection {
+  offset: number;
+  limit: number;
+  column?: number;
+}
+
+/** Keep only requested rows and at most one bounded preview of an unfinished line. */
+async function renderTextWindow(
+  chunks: AsyncIterable<string>,
+  { offset, limit, column }: TextSelection,
+): Promise<ToolResult> {
+  const columnIndex = (column ?? 1) - 1;
+  const rows: string[] = [];
+  let outputBytes = 0;
+  let lineNumber = 1;
+  let linePrefix = "";
+  let lineLength = 0;
+  let last = "";
+  let lineTruncated = false;
+
+  const result = (nextOffset?: number): ToolResult => {
+    let content = rows.join("\n");
+    if (nextOffset !== undefined) content += `\n[Use offset ${nextOffset} to continue.]`;
+    else if (offset > lineNumber) {
+      if (column !== undefined)
+        return { content: "", error: `Line ${offset} exceeds the file's ${lineNumber} lines.` };
+      content = `[offset ${offset} exceeds the file's ${lineNumber} lines]`;
+    }
+    return {
+      content,
+      truncated: lineTruncated || nextOffset !== undefined,
+      metadata: {
+        linesRead: rows.length,
+        summary: rows.length === 1 ? "Read 1 line" : `Read ${rows.length} lines`,
+      },
+    };
+  };
+  const appendLine = (): ToolResult | undefined => {
+    const length = last === "\r" ? lineLength - 1 : lineLength;
+    if (column !== undefined) return columnPage(lineNumber, column, linePrefix, length);
+    const row = numberedLine(lineNumber, linePrefix, length);
+    const rowBytes = Buffer.byteLength(row, "utf8") + 1;
+    if (outputBytes + rowBytes > MAX_BUFFERED_TEXT_BYTES) return result(lineNumber);
+    rows.push(row);
+    outputBytes += rowBytes;
+    lineTruncated ||= length > MAX_LINE_CHARS;
+    linePrefix = "";
+    lineLength = 0;
+    last = "";
+    return undefined;
+  };
+
+  for await (const chunk of chunks) {
+    for (let start = 0; start < chunk.length; ) {
+      const newline = chunk.indexOf("\n", start);
+      const end = newline < 0 ? chunk.length : newline;
+      if (lineNumber >= offset && end > start) {
+        const remaining = MAX_LINE_CHARS - linePrefix.length;
+        const previewStart = start + Math.max(0, columnIndex - lineLength);
+        if (remaining > 0 && previewStart < end)
+          linePrefix += chunk.slice(previewStart, Math.min(end, previewStart + remaining));
+        last = chunk[end - 1];
+        lineLength += end - start;
+        // An explicit column window only needs to know that another fragment exists.
+        const visibleLength = last === "\r" ? lineLength - 1 : lineLength;
+        if (column !== undefined && visibleLength > columnIndex + MAX_LINE_CHARS)
+          return columnPage(lineNumber, column, linePrefix, visibleLength);
+      }
+      if (newline < 0) break;
+      if (lineNumber >= offset) {
+        const page = appendLine();
+        if (page) return page;
+      }
+      lineNumber++;
+      if (rows.length === limit) return result(lineNumber);
+      start = newline + 1;
+    }
+  }
+  // Match split("\n"): even a final newline leaves an empty last line.
+  return (lineNumber >= offset ? appendLine() : undefined) ?? result();
+}
+
+async function readLargeText(
+  filePath: string,
+  stat: fs.Stats,
+  selection: TextSelection,
+  signal?: AbortSignal,
+): Promise<{ prefix: Buffer; result: ToolResult }> {
+  signal?.throwIfAborted();
+  const file = await fs.promises.open(
+    filePath,
+    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0),
+  );
+  const version = readFileVersion(stat);
+  const changed = "File changed on disk during the read. Read it again.";
+  try {
+    const opened = await file.stat();
+    if (!opened.isFile() || readFileVersion(opened) !== version) throw new Error(changed);
+    const prefix = Buffer.alloc(READ_DIGEST_BYTES);
+    for (let position = 0; position < prefix.length; ) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await file.read(prefix, position, prefix.length - position, position);
+      if (bytesRead === 0) throw new Error(changed);
+      position += bytesRead;
+    }
+    const result = isBinary(prefix)
+      ? binaryRead(filePath, selection.column)
+      : await renderTextWindow(readTextChunks(file, prefix, stat.size, signal), selection);
+    signal?.throwIfAborted();
+    if (readFileVersion(await fs.promises.stat(filePath)) !== version) throw new Error(changed);
+    return { prefix, result };
+  } finally {
+    await file.close();
+  }
+}
 
 const ReadSchema = z.strictObject({
   filePath: z.string().describe("The absolute path to the file to read"),
@@ -24,6 +226,12 @@ const ReadSchema = z.strictObject({
     .optional()
     .describe("Line number to start reading from (1-based)"),
   limit: z.number().int().min(1).optional().describe("Maximum number of lines to read"),
+  column: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe("Starting UTF-16 column (1-based) on the line at offset. Reads one line fragment."),
   pages: z
     .string()
     .optional()
@@ -39,9 +247,10 @@ export const ReadTool: Tool = buildTool({
     "is also accepted), " +
     "offset (optional, line number to start reading from, 1-based), " +
     "limit (optional, maximum number of lines to read, default 2000). " +
+    "For part of a long line, set column (1-based UTF-16 column) and use offset for its line number; omit limit or set it to 1. " +
     "Images (PNG/JPG/GIF/WebP) are returned as visual content blocks. " +
     "PDFs are processed locally into page text and PNG images; pages selects a 1-based page/range (maximum 5 per read, default first 5). " +
-    "Use pages for PDFs, offset/limit for text. Text-only models receive extracted PDF text without page images.",
+    "Use pages for PDFs and offset/limit for text, including large files. Text-only models receive extracted PDF text without page images.",
   schema: ReadSchema,
   isReadOnly: true,
   isConcurrencySafe: true,
@@ -84,6 +293,12 @@ export const ReadTool: Tool = buildTool({
 
       const mediaType = imageMediaType(filePath);
       const isPdf = mediaType === "application/pdf";
+      const column = input.column;
+      if (column !== undefined) {
+        if (mediaType) return { content: "", error: TEXT_COLUMNS_ONLY };
+        if (input.limit !== undefined && input.limit !== 1)
+          return { content: "", error: "column reads a single line; omit limit or set it to 1." };
+      }
       if (input.pages !== undefined && !isPdf)
         return {
           content: "",
@@ -91,35 +306,6 @@ export const ReadTool: Tool = buildTool({
         };
       if (isPdf && (input.offset !== undefined || input.limit !== undefined))
         return { content: "", error: 'PDF reads use pages (e.g. "1-5"), not offset/limit.' };
-
-      // Speculative prefetch (Top10 #6): a background read the model has not
-      // seen must NOT satisfy the read-before-edit gate. Skip markRead and
-      // instead report {readPath, readMtimeMs} (the mtime of the version being
-      // returned) in metadata, so the cache-hit consumer in tool-executor can
-      // PROMOTE the read when — and only when — the content actually reaches
-      // the model as a real Read result.
-      const specMeta = context.speculative ? { readPath: filePath, readMtimeMs: stat.mtimeMs } : {};
-      const noteRead = (): void => {
-        if (context.speculative) return;
-        // Size + digest of the head we are about to hand out: the edit gate
-        // compares them later, so a same-mtime external rewrite is caught
-        // (see read-tracker.ts).
-        let digest: string | undefined;
-        try {
-          const handle = fs.openSync(filePath, "r");
-          try {
-            const cap = 1024 * 1024;
-            const buffer = Buffer.alloc(Math.min(cap, stat.size));
-            const bytes = fs.readSync(handle, buffer, 0, buffer.length, 0);
-            digest = createHash("sha256").update(buffer.subarray(0, bytes)).digest("hex");
-          } finally {
-            fs.closeSync(handle);
-          }
-        } catch {
-          /* unreadable right now — mtime-only tracking still applies */
-        }
-        markRead(context.sessionId, filePath, stat.mtimeMs, { size: stat.size, digest });
-      };
 
       // Images/PDFs are loaded wholesale into memory below, so the size gate
       // MUST run before any read: a multi-GB PNG rejected only after
@@ -138,26 +324,42 @@ export const ReadTool: Tool = buildTool({
           error: `The current model (${context.modelConfig?.model}) is configured for text input only. Switch to a vision model to read this image.`,
         };
 
-      // Never load an unbounded text file wholesale into memory: a multi-GB
-      // file would be read into RAM and split into lines with no cap, risking
-      // OOM. Read only a bounded prefix for oversized non-image files and flag
-      // truncation.
-      const MAX_TEXT_FILE_BYTES = 10 * 1024 * 1024; // 10MB
-      let buffer: Buffer;
-      let fileTruncated = false;
-      if (!mediaType && stat.size > MAX_TEXT_FILE_BYTES) {
-        const fd = fs.openSync(filePath, "r");
-        try {
-          const head = Buffer.alloc(MAX_TEXT_FILE_BYTES);
-          const bytesRead = fs.readSync(fd, head, 0, MAX_TEXT_FILE_BYTES, 0);
-          buffer = head.subarray(0, bytesRead);
-        } finally {
-          fs.closeSync(fd);
-        }
-        fileTruncated = true;
-      } else {
-        buffer = fs.readFileSync(filePath);
+      // Use the snapshot being returned, including when PDF rendering yields
+      // to an external edit. Speculative results promote on delivery only.
+      const version = readFileVersion(stat);
+      const recordSnapshot = (prefix: Buffer) => {
+        const digest = digestReadBytes(prefix);
+        if (context.speculative)
+          return {
+            readPath: filePath,
+            readMtimeMs: stat.mtimeMs,
+            readDigest: digest,
+            readVersion: version,
+          };
+        markRead(context.sessionId, filePath, stat.mtimeMs, { size: stat.size, digest, version });
+        return {};
+      };
+      const offset = input.offset ?? 1;
+      const limit = input.limit ?? DEFAULT_TEXT_LINES;
+      const completeTextRead = (result: ToolResult, prefix: Buffer): ToolResult => {
+        if (result.error) return result;
+        return {
+          ...result,
+          metadata: { ...result.metadata, fileSize: stat.size, ...recordSnapshot(prefix) },
+        };
+      };
+
+      if (!mediaType && stat.size > MAX_BUFFERED_TEXT_BYTES) {
+        const { prefix, result } = await readLargeText(
+          filePath,
+          stat,
+          { offset, limit, column },
+          context.abortSignal,
+        );
+        return completeTextRead(result, prefix);
       }
+
+      const buffer = fs.readFileSync(filePath);
 
       if (isPdf) {
         const result = await readPdf(buffer, {
@@ -165,20 +367,18 @@ export const ReadTool: Tool = buildTool({
           renderImages: supportsImageInput(context.modelConfig),
           signal: context.abortSignal,
         });
-        noteRead();
         return {
           ...result,
           content: `[Read PDF: ${input.filePath}]\n${result.content}`,
-          metadata: { ...result.metadata, fileSize: stat.size, ...specMeta },
+          metadata: { ...result.metadata, fileSize: stat.size, ...recordSnapshot(buffer) },
         };
       }
 
       // Images return as multimodal content blocks.
       if (mediaType) {
-        noteRead();
         return {
           content: `[Loaded ${mediaType}: ${input.filePath}]`,
-          metadata: { fileSize: stat.size, ...specMeta },
+          metadata: { fileSize: stat.size, ...recordSnapshot(buffer) },
           images: [
             {
               type: "image",
@@ -193,17 +393,13 @@ export const ReadTool: Tool = buildTool({
       }
 
       if (isBinary(buffer)) {
-        noteRead();
-        return {
-          content: `[Binary file: ${filePath}]`,
-          metadata: { fileSize: stat.size, ...specMeta },
-        };
+        return completeTextRead(binaryRead(filePath, column), buffer);
       }
 
       // Render notebooks structurally so the model can reason about cells
       // without parsing a large JSON blob. Keep outputs bounded and preserve
       // source line numbering inside each cell.
-      if (filePath.toLowerCase().endsWith(".ipynb")) {
+      if (column === undefined && filePath.toLowerCase().endsWith(".ipynb")) {
         try {
           const notebook = JSON.parse(buffer.toString("utf-8")) as {
             cells?: Array<{
@@ -227,14 +423,13 @@ export const ReadTool: Tool = buildTool({
                 return `Cell ${index} [${cell.cell_type ?? "unknown"}]${cell.execution_count != null ? ` execution=${cell.execution_count}` : ""}${outputCount ? ` outputs=${outputCount}` : ""}\n${lines}`;
               })
               .join("\n\n");
-            noteRead();
             return {
               content: rendered || "(empty notebook)",
               metadata: {
                 fileSize: stat.size,
                 summary: `Read notebook (${notebook.cells.length} cells)`,
                 linesRead: rendered.split("\n").length,
-                ...specMeta,
+                ...recordSnapshot(buffer),
               },
             };
           }
@@ -243,86 +438,42 @@ export const ReadTool: Tool = buildTool({
         }
       }
 
-      let lines = buffer.toString("utf-8").split("\n");
-      const totalLines = lines.length;
-
-      // Apply offset and limit
-      const start = (input.offset ?? 1) - 1;
-      const end = input.limit ? start + input.limit : Math.min(start + 2000, totalLines);
-
-      // Review follow-up #8: an offset past the loaded 10MB prefix used to
-      // return an empty result whose only hint was the generic "result too
-      // long, truncated" suffix — the model had no way to learn the file was
-      // cut at a BYTE budget it can't address by line. Say exactly that.
-      if (fileTruncated && start >= totalLines) {
-        noteRead();
-        return {
-          content:
-            `[offset ${start + 1} is beyond this file's readable window: it is ` +
-            `${stat.size} bytes and only the first ${MAX_TEXT_FILE_BYTES} bytes ` +
-            `(≈${totalLines} lines) are loadable. Lines past that point cannot be ` +
-            `read by this tool — use grep to locate content, or split the file.]`,
-          metadata: { linesRead: 0, fileSize: stat.size, ...specMeta },
-        };
+      const lines = buffer.toString("utf-8").split("\n");
+      if (column !== undefined) {
+        const line = lines[offset - 1];
+        if (line === undefined)
+          return { content: "", error: `Line ${offset} exceeds the file's ${lines.length} lines.` };
+        const length = line.endsWith("\r") ? line.length - 1 : line.length;
+        return completeTextRead(
+          columnPage(offset, column, line.slice(column - 1, column - 1 + MAX_LINE_CHARS), length),
+          buffer,
+        );
       }
-
-      lines = lines.slice(start, end);
-
+      const end = offset - 1 + limit;
       // Strip trailing `\r` from CRLF files. The `\r` is invisible in the
       // terminal but pollutes every line the model sees; showing it would
       // push the model to embed `\r` into Edit old_string/new_string. (Edit
       // is CRLF-tolerant on match, so LF-only search text still works.)
-      lines = lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
-
-      // Per-line cap (Top10 follow-up T1, real-CC semantics): a minified
-      // bundle is ONE line — the offset/limit window counts LINES, and this
-      // tool never spills (maxResultSizeChars: Infinity), so a multi-MB
-      // single line used to enter the model context whole.
-      const MAX_LINE_CHARS = 2000;
       let lineTruncated = false;
-      lines = lines.map((line) => {
-        if (line.length <= MAX_LINE_CHARS) return line;
-        lineTruncated = true;
-        // Cut at a CODE POINT boundary (fourth-round review): a raw index can
-        // split a surrogate pair (emoji / CJK extensions), leaving a lone high
-        // surrogate that JSON-escapes into garbage in the model context. Same
-        // discipline as hardWrapLine in live-window.
-        let cut = MAX_LINE_CHARS;
-        const last = line.charCodeAt(cut - 1);
-        if (last >= 0xd800 && last <= 0xdbff) cut -= 1; // high surrogate at the cut
-        return `${line.slice(0, cut)} …[+${line.length - cut} chars]`;
+      const rows = lines.slice(offset - 1, end).map((line, index) => {
+        const length = line.endsWith("\r") ? line.length - 1 : line.length;
+        lineTruncated ||= length > MAX_LINE_CHARS;
+        return numberedLine(offset + index, line, length);
       });
 
-      // Add line numbers (4-space padded)
-      const numbered = lines
-        .map((line, i) => {
-          const num = String(start + i + 1).padStart(4, " ");
-          return `${num}: ${line}`;
-        })
-        .join("\n");
-
-      const truncated = fileTruncated || end < totalLines || lineTruncated;
-
-      noteRead();
-
       return {
-        // #8: when the file itself was cut at the 10MB byte budget, say so IN
-        // the content — the generic `truncated` suffix ("result too long")
-        // would otherwise misattribute a file-size cut to a window-size cut.
-        content: fileTruncated
-          ? `${numbered}\n[file truncated: ${stat.size} bytes on disk; showing only the first ${MAX_TEXT_FILE_BYTES} bytes ≈ ${totalLines} lines]`
-          : numbered,
-        truncated,
+        content: rows.join("\n"),
+        truncated: end < lines.length || lineTruncated,
         metadata: {
-          linesRead: lines.length,
+          linesRead: rows.length,
           fileSize: stat.size,
-          summary: lines.length === 1 ? "Read 1 line" : `Read ${lines.length} lines`,
-          ...specMeta,
+          summary: rows.length === 1 ? "Read 1 line" : `Read ${rows.length} lines`,
+          ...recordSnapshot(buffer),
         },
       };
     } catch (error) {
       const errno = error as NodeJS.ErrnoException;
-      if (errno.code === "ENOENT") {
+      if (errno?.code === "ENOENT") {
         return {
           content: "",
           error:
@@ -332,7 +483,7 @@ export const ReadTool: Tool = buildTool({
             ),
         };
       }
-      if (errno.code === "EACCES") {
+      if (errno?.code === "EACCES") {
         return {
           content: "",
           error:
@@ -340,7 +491,7 @@ export const ReadTool: Tool = buildTool({
             chalk.gray("   Hint: check the file permissions"),
         };
       }
-      if (errno.code === "EISDIR") {
+      if (errno?.code === "EISDIR") {
         return {
           content: "",
           error:
@@ -350,7 +501,7 @@ export const ReadTool: Tool = buildTool({
       }
       return {
         content: "",
-        error: `Error reading file: ${errno.message}`,
+        error: `Error reading file: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
   },

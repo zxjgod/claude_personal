@@ -7,9 +7,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetReadTracker } from "../read-tracker.js";
-import { EditTool, MultiEditTool, ReadTool } from "../tools/index.js";
+import { EditTool, MultiEditTool, ReadTool, WriteTool } from "../tools/index.js";
+import * as toolPaths from "../tools/utils/path.js";
 import type { ToolContext } from "../types.js";
 import { makePdf } from "./fixtures/pdf.js";
 
@@ -72,6 +73,28 @@ describe("Edit replace_all", () => {
 });
 
 describe("MultiEdit", () => {
+  it("resolves each position after previous edits and rolls back a mismatched batch", async () => {
+    const filePath = path.join(tmpDir, "positioned-batch.txt");
+    fs.writeFileSync(filePath, "x\nx\n");
+    await ReadTool.call({ filePath }, ctx);
+    const expand = { old_string: "x", new_string: "middle\nx", position: { line: 2, column: 1 } };
+    const finish = { old_string: "x", new_string: "done", position: { line: 3, column: 1 } };
+
+    const rejected = await MultiEditTool.call(
+      { filePath, edits: [expand, { ...finish, position: expand.position }] },
+      ctx,
+    );
+    expect(rejected).toMatchObject({ error: expect.stringContaining("Edit #2") });
+    expect(rejected.error).toContain("(line 3, column 1)");
+    expect(rejected.error).toContain("after earlier edits in this batch");
+    expect(rejected.error).toContain("Retry the full batch");
+    expect(fs.readFileSync(filePath, "utf8")).toBe("x\nx\n");
+
+    const applied = await MultiEditTool.call({ filePath, edits: [expand, finish] }, ctx);
+    expect(applied.error).toBeUndefined();
+    expect(fs.readFileSync(filePath, "utf8")).toBe("x\nmiddle\ndone\n");
+  });
+
   it("applies multiple edits atomically in order", async () => {
     const fp = path.join(tmpDir, "multi.txt");
     fs.writeFileSync(fp, "one two three");
@@ -180,6 +203,31 @@ describe("read-before-edit gate", () => {
     );
     expect(r2.error).toBeUndefined();
     expect(fs.readFileSync(fp, "utf-8")).toBe("x y");
+  });
+
+  it("preserves external changes with a matching timestamp after a successful edit", async () => {
+    const file = path.join(tmpDir, "shared.txt");
+    fs.writeFileSync(file, "old=1\n");
+    await ReadTool.call({ filePath: file }, ctx);
+    const edit = await EditTool.call({ filePath: file, old_string: "1", new_string: "2" }, ctx);
+    expect(edit.error).toBeUndefined();
+
+    const { mtimeMs } = fs.statSync(file);
+    fs.writeFileSync(file, "old=3\n");
+    // Simulate an editor preserving the mtime without relying on filesystem rounding.
+    const mtime = vi.spyOn(toolPaths, "statMtimeMs").mockReturnValueOnce(mtimeMs);
+    try {
+      const result = await WriteTool.call({ filePath: file, content: "old=4\n" }, ctx);
+      expect(result.error).toContain("changed on disk");
+      expect(fs.readFileSync(file, "utf-8")).toBe("old=3\n");
+    } finally {
+      mtime.mockRestore();
+    }
+    const latest = await ReadTool.call({ filePath: file }, ctx);
+    expect(latest.content).toContain("old=3");
+    const retried = await EditTool.call({ filePath: file, old_string: "3", new_string: "4" }, ctx);
+    expect(retried.error).toBeUndefined();
+    expect(fs.readFileSync(file, "utf-8")).toBe("old=4\n");
   });
 });
 

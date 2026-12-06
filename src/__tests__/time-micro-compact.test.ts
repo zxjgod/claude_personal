@@ -2,9 +2,13 @@
 // Tests: Time-Based Micro-Compact
 // ============================================================
 
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { collectToolResultArchives } from "../context-pipeline.js";
 import { CLEARED_MESSAGE, microCompactByTime } from "../services/time-micro-compact.js";
-import type { Message } from "../types.js";
+import { type Message, type ToolResultMessage, UNKNOWN_TOOL_OUTCOME } from "../types.js";
 
 describe("microCompactByTime", () => {
   // Save and restore env vars
@@ -43,7 +47,7 @@ describe("microCompactByTime", () => {
       timestamp: new Date(Date.now() - minutesAgo * 60 * 1000).toISOString(),
     }) as Message;
 
-  const createTool = (id: string, content: string): Message => ({
+  const createTool = (id: string, content: string): ToolResultMessage => ({
     role: "tool",
     tool_call_id: id,
     name: "read",
@@ -225,5 +229,78 @@ describe("microCompactByTime", () => {
     ];
     const result = microCompactByTime(messages, Date.now() - 5 * 60 * 1000);
     expect(result.cleared).toBe(0);
+  });
+
+  it("archives only exact, unambiguous old results and keeps pending outcomes", () => {
+    process.env.CCR_MICROCOMPACT_KEEP_RECENT = "1";
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-idle-archive-"));
+    const original = "complete diagnostic\n".repeat(120);
+    const old = createTool("original", original);
+    const pending = createTool(
+      "pending",
+      `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`,
+    );
+    const partial = createTool("partial", `[Partial earlier tool result original]\n${original}`);
+    const messages: Message[] = [
+      createAssistant(90, [
+        { id: "original", name: "Read" },
+        { id: "pending", name: "bash" },
+        { id: "partial", name: "grep" },
+        { id: "duplicate", name: "read" },
+      ]),
+      old,
+      pending,
+      partial,
+      createTool("duplicate", "first\n".repeat(300)),
+      createAssistant(90, [{ id: "recent", name: "Bash" }]),
+      createTool("duplicate", "second\n".repeat(300)),
+      createTool("recent", "keep recent"),
+    ];
+    try {
+      const stale = Date.now() - 90 * 60 * 1000;
+      const result = microCompactByTime(messages, stale, {
+        workspaceRoot: root,
+        sessionId: "idle-fixture",
+      });
+      expect(result.cleared).toBe(1);
+      expect(result.messages[1]?.content).toContain("id: original");
+      expect(result.messages.slice(2, -1)).toEqual(messages.slice(2));
+      const archives = collectToolResultArchives(result.messages);
+      expect(archives).toEqual([
+        { toolCallId: "original", toolName: "read", path: expect.any(String) },
+      ]);
+      expect(fs.readFileSync(archives[0].path, "utf8")).toBe(original);
+      const reopened = microCompactByTime(result.messages, stale, {
+        workspaceRoot: root,
+        sessionId: "fork-fixture",
+      });
+      expect(reopened.messages).toBe(result.messages);
+      expect(reopened.cleared).toBe(0);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the original result when archive storage is unavailable", () => {
+    process.env.CCR_MICROCOMPACT_KEEP_RECENT = "1";
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-idle-archive-"));
+    try {
+      const messages: Message[] = [
+        createAssistant(90, [
+          { id: "old", name: "bash" },
+          { id: "recent", name: "read" },
+        ]),
+        createTool("old", "unarchived diagnostic\n".repeat(120)),
+        createTool("recent", "keep recent"),
+      ];
+      const result = microCompactByTime(messages, Date.now() - 90 * 60 * 1000, {
+        workspaceRoot: path.join(root, "missing-workspace"),
+        sessionId: "idle-fixture",
+      });
+      expect(result).toEqual({ messages, cleared: 0, tokensSaved: 0 });
+      expect(result.messages).toBe(messages);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

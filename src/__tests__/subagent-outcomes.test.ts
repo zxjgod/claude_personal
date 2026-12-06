@@ -3,7 +3,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { agentLoop } from "../agent-loop.js";
 import { runForkSkill } from "../skills/forkSkill.js";
+import { consumeSubagentLoop } from "../subagent-outcome.js";
 import { registerSubagentType, setCoreToolsForSubagents } from "../subagents.js";
 import { createAgents, getAgent, resetTeams, runAgentTurn } from "../team.js";
 import { SendMessageTool } from "../tools/breadth/team.js";
@@ -11,7 +13,7 @@ import { AgentTool } from "../tools/extended/agent.js";
 import { TaskTool } from "../tools/extended/task.js";
 import { drainNotifications, resetNotifications } from "../tools/notifications.js";
 import { buildTool } from "../tools/registry.js";
-import type { ModelConfig, ToolContext, ToolResult } from "../types.js";
+import type { Message, ModelCaller, ModelConfig, ToolContext, ToolResult } from "../types.js";
 import { runWorkerAgent, runWorkflow } from "../workflow.js";
 
 const state = vi.hoisted(() => ({ mode: "success" }));
@@ -20,6 +22,18 @@ vi.mock("../llm-adapter.js", () => ({
     let calls = 0;
     return async function* () {
       calls++;
+      if (state.mode === "continued") {
+        yield {
+          type: "text_delta",
+          delta: calls === 1 ? "  First finding; " : "second finding.  ",
+        };
+        yield {
+          type: "done",
+          usage: { input_tokens: 1, output_tokens: 1 },
+          finish_reason: calls === 1 ? "length" : "stop",
+        };
+        return;
+      }
       if (state.mode === "empty") {
         yield { type: "done", usage: { input_tokens: 1, output_tokens: 0 }, finish_reason: "stop" };
         return;
@@ -144,6 +158,54 @@ it.each(runners)("%s preserves a genuinely successful report", async (_name, run
   const result = await run(context());
   expect(result.error).toBeUndefined();
   expect(result.content).toContain("verified findings");
+});
+
+it.each(runners)("%s returns both halves of a continued worker report", async (_name, run) => {
+  state.mode = "continued";
+  const result = await run(context());
+  expect(result.error).toBeUndefined();
+  expect(result.content).toContain("First finding; second finding.");
+});
+
+it("delivers the worker's complete continued response as a tool result in the next parent turn", async () => {
+  state.mode = "continued";
+  const ctx = context();
+  let returned: Message | undefined;
+  const parent: ModelCaller = async function* (messages) {
+    returned = messages.find(
+      (message) => message.role === "tool" && message.tool_call_id === "delegate",
+    );
+    if (!returned) {
+      yield {
+        type: "tool_use",
+        id: "delegate",
+        name: "agent",
+        input: { prompt: "Inspect findings", subagent_type: "outcome-reader" },
+      };
+      yield {
+        type: "done",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        finish_reason: "tool_calls",
+      };
+    } else {
+      yield { type: "text_delta", delta: "Received delegated findings." };
+      yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop" };
+    }
+  };
+  const history: Message[] = [
+    { role: "user", content: [{ type: "text", text: "Delegate the inspection." }] },
+  ];
+  const terminal = await consumeSubagentLoop(
+    agentLoop(history, [AgentTool], parent, ctx.modelConfig, {
+      systemPrompt: "Delegate the inspection and receive the worker's findings.",
+      toolContext: ctx,
+      askUser: async () => true,
+      maxTurns: 3,
+    }),
+    () => {},
+  );
+  expect(terminal.reason).toBe("completed");
+  expect(returned?.content).toContain("First finding; second finding.");
 });
 
 it.each(

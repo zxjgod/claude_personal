@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { recordChange, resetChangeTracker } from "../change-tracker.js";
 import { type CommandContext, handleSlashCommand } from "../commands.js";
+import { COMPACT_BOUNDARY_MARKER } from "../context-pipeline.js";
 import { PersistenceManager } from "../persistence.js";
 import { registerSkill, resetSkills } from "../skills.js";
 import { clearCwd, getCwd, setCwd } from "../tools/session-cwd.js";
@@ -16,11 +17,12 @@ import type { Message, ModelCaller, ModelConfig } from "../types.js";
 
 // A model caller that yields a single text + done (used by /compact).
 const fakeCaller: ModelCaller = async function* () {
-  yield { type: "text_delta", delta: "summary" } as any;
+  yield { type: "text_delta", delta: "summary" };
   yield {
     type: "done",
     usage: { input_tokens: 1, output_tokens: 1 },
-  } as any;
+    finish_reason: "stop",
+  };
 };
 
 function makeCtx(messages: Message[]): CommandContext {
@@ -379,16 +381,119 @@ describe("handleSlashCommand", () => {
     expect(out).toContain("Unknown effort");
   });
 
-  it("/compact shows staged progress", async () => {
-    const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
+  it("/compact leaves short history intact without requesting a summary", async () => {
+    const original: Message = { role: "user", content: [{ type: "text", text: "hi" }] };
+    const messages = [original];
     const ctx = makeCtx(messages);
+    const callModel = vi.fn(fakeCaller);
+    ctx.callModel = callModel;
     const r = await handleSlashCommand("/compact", ctx);
     expect(r.handled).toBe(true);
-    expect(messages).toHaveLength(1);
-    expect(messages[0]).toMatchObject({ role: "user" });
-    const out = (console.log as any).mock.calls.flat().join("\n");
-    expect(out).toContain("Running compaction summary");
-    expect(out).toContain("Compaction complete");
+    expect(callModel).not.toHaveBeenCalled();
+    expect(messages).toEqual([original]);
+    expect(messages[0]).toBe(original);
+    const out = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(out).toContain("Nothing to compact.");
+    expect(out).not.toContain("Compaction complete");
+  });
+
+  it("/compact shows staged progress and replaces older history with a summary", async () => {
+    const messages = Array.from({ length: 16 }, (_, index): Message[] => [
+      { role: "user", content: [{ type: "text", text: `Request ${index}` }] },
+      { role: "assistant", content: `Response ${index}` },
+    ]).flat();
+    const oldestResponse = messages[1];
+    const latestResponse = messages.at(-1);
+    const originalCount = messages.length;
+    const ctx = makeCtx(messages);
+    const callModel = vi.fn(fakeCaller);
+    ctx.callModel = callModel;
+
+    const focus = "Preserve the user's latest correction and the pending worker result.";
+    const r = await handleSlashCommand(`/compact ${focus}`, ctx);
+
+    expect(r.handled).toBe(true);
+    expect(callModel).toHaveBeenCalledTimes(1);
+    expect(callModel.mock.calls[0]?.[0].at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "text", text: expect.stringContaining(focus) }],
+    });
+    expect(JSON.stringify(messages)).not.toContain(focus);
+    expect(callModel.mock.calls[0]?.[0]).toContain(oldestResponse);
+    expect(messages[0]).toMatchObject({
+      role: "system",
+      content: `${COMPACT_BOUNDARY_MARKER}\nsummary`,
+    });
+    expect(messages).not.toContain(oldestResponse);
+    expect(messages.at(-1)).toBe(latestResponse);
+    expect(messages.length).toBeLessThan(originalCount);
+    const out = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(out).toMatch(
+      /1\/4 Scanning 32 messages[\s\S]*Running compaction summary[\s\S]*3\/4 Replacing history with summary \+ tail[\s\S]*4\/4 Compaction complete/,
+    );
+    expect(out).toContain(`Compacted ${originalCount} → ${messages.length} messages.`);
+  });
+
+  it.each([
+    { mode: "persistent", noSessionPersistence: false },
+    { mode: "memory-only", noSessionPersistence: true },
+  ])("/compact handles a concurrent tool result in $mode mode", async ({
+    noSessionPersistence,
+  }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-cli-compact-"));
+    try {
+      const writer = new PersistenceManager(root);
+      const persistence = new PersistenceManager(root);
+      const sessionId = writer.generateId();
+      const prior = Array.from({ length: 16 }, (_, index): Message[] => [
+        { role: "user", content: [{ type: "text", text: `Request ${index}` }] },
+        { role: "assistant", content: `Response ${index}` },
+      ]).flat();
+      const call: Message = {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "draft-write", type: "function", function: { name: "write", arguments: "{}" } },
+        ],
+      };
+      const receipt: Message = {
+        role: "tool",
+        tool_call_id: "draft-write",
+        content: "Draft confirmed",
+      };
+      const reply: Message = { role: "assistant", content: "Draft ready for review" };
+      await writer.save(sessionId, [
+        ...prior,
+        call,
+        { ...receipt, content: "Output pending", outputPending: true },
+      ]);
+      const resumed = await persistence.loadForResume(sessionId);
+      if (!resumed) throw new Error("Could not load the fixture");
+      const ctx = {
+        ...makeCtx(resumed.messages),
+        sessionId,
+        workspaceRoot: root,
+        persistence,
+        noSessionPersistence,
+      };
+      ctx.callModel = async function* (...args) {
+        await writer.save(sessionId, [...prior, call, receipt, reply]);
+        yield* fakeCaller(...args);
+      };
+
+      await handleSlashCommand("/compact", ctx);
+      const committed = await writer.load(sessionId);
+      expect(ctx.messages[0]?.content).toContain(COMPACT_BOUNDARY_MARKER);
+      expect(committed?.messages.slice(-3)).toEqual([call, receipt, reply]);
+      if (noSessionPersistence) {
+        expect(committed?.messages).toEqual([...prior, call, receipt, reply]);
+        expect(ctx.messages.at(-1)).toMatchObject({ outputPending: true });
+      } else {
+        expect(ctx.messages).toEqual(committed?.messages);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("/diff lists session file changes", async () => {
@@ -569,6 +674,10 @@ describe("handleSlashCommand", () => {
       expect(r.handled).toBe(true);
       expect(r.prompt).toBeTruthy();
       expect(r.prompt).toContain("code reviewer");
+      expect(r.prompt).toContain("git ls-files --others --exclude-standard");
+      expect(r.prompt).toContain("Open relevant untracked files");
+      expect(r.prompt).toContain("mutations to caller-owned objects");
+      expect(r.prompt).toContain("Read what the tests actually assert");
     });
 
     it("/recap returns a prompt referencing the change list", async () => {

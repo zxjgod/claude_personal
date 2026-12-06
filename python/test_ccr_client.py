@@ -1,10 +1,13 @@
 """Persistent client contract tests; Node fixture, no model credentials needed."""
 import asyncio
 import json
+import os
+import signal
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ccr_sdk import CCRClient, _pid_running
@@ -218,6 +221,51 @@ class ClientProtocolTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(message.get("subtype") == "late_approval" for message in messages))
             self.assertEqual(json.loads(messages[-1]["result"])["response"]["behavior"], "deny")
 
+    async def test_interrupt_ack_suppresses_old_approval_before_legacy_result(self):
+        self.fixture.write_text("""import readline from 'node:readline';
+const emit = frame => console.log(JSON.stringify(frame));
+const approve = id => emit({type:'control_request',request_id:id,request:{subtype:'can_use_tool',tool_name:'Write',input:{id}}});
+const decisions = [];
+for await (const line of readline.createInterface({input:process.stdin})) {
+  const message = JSON.parse(line);
+  if (message.type==='user') approve('pre-interrupt');
+  if (message.request?.subtype==='interrupt') {
+    emit({type:'control_response',response:{subtype:'success',request_id:message.request_id,response:{}}});
+    approve('post-interrupt');
+  }
+  if (message.type==='control_response') {
+    decisions.push(message.response.request_id);
+    if (message.response.request_id==='post-interrupt') {
+      emit({type:'result',subtype:'error_during_execution',is_error:true,result:JSON.stringify(decisions)});
+    }
+  }
+}
+""", encoding="utf-8")
+        started, cancelled, release, decided = (asyncio.Event() for _ in range(4))
+
+        async def approve(name, payload, context):
+            if payload["id"] == "pre-interrupt":
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await release.wait()
+                decided.set()
+            else:
+                await decided.wait()
+            return {"behavior": "allow"}
+
+        async with self.client(can_use_tool=approve) as client:
+            await client.query("wait for interrupted approval")
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await client.interrupt()
+            release.set()
+            messages = await self.response(client)
+            self.assertTrue(messages[-1]["is_error"])
+            self.assertEqual(json.loads(messages[-1]["result"]), ["post-interrupt"])
+            self.assertTrue(cancelled.is_set())
+
     async def test_rpc_timeout_and_invalid_reply_leave_session_usable(self):
         # Also runs alongside real CLI tests: leave startup/scheduling headroom
         # while still requiring an unresponsive RPC to time out and recover.
@@ -229,6 +277,56 @@ class ClientProtocolTest(unittest.IsolatedAsyncioTestCase):
             await client.set_model("recovered")
             await client.query("ready")
             self.assertEqual(json.loads((await self.response(client))[-1]["result"])["model"], "recovered")
+
+    async def test_rpc_timeout_includes_stdin_backpressure_and_ignores_late_reply(self):
+        release = Path(self.root, "release-stdin")
+        self.fixture.write_text("""import { existsSync } from 'node:fs';
+import readline from 'node:readline';
+
+const emit = (frame) => console.log(JSON.stringify(frame));
+emit({type:'system',subtype:'stdin-paused'});
+while (!existsSync('release-stdin')) await new Promise(resolve => setTimeout(resolve, 10));
+
+let interruptId;
+let model = 'initial';
+for await (const line of readline.createInterface({input:process.stdin})) {
+  const frame = JSON.parse(line);
+  if (frame.type === 'user') {
+    const result = frame.message.content === 'next' ? model : 'buffered prompt';
+    emit({type:'result',input_id:frame.input_id,result});
+  } else if (frame.request.subtype === 'interrupt') {
+    interruptId = frame.request_id;
+  } else if (frame.request.subtype === 'set_model') {
+    if (!interruptId) throw new Error('Expected the buffered interrupt frame');
+    emit({type:'control_response',response:{subtype:'error',request_id:interruptId,error:'late reply'}});
+    model = frame.request.model;
+    emit({type:'control_response',response:{subtype:'success',request_id:frame.request_id}});
+  }
+}
+""", encoding="utf-8")
+        async with self.client(control_timeout=.5) as client:
+            frames = client.receive_messages()
+            try:
+                ready = await asyncio.wait_for(anext(frames), timeout=5)
+                self.assertEqual(ready["subtype"], "stdin-paused")
+            finally:
+                await frames.aclose()
+
+            sending = asyncio.create_task(client.query("x" * (8 * 1024 * 1024)))
+            try:
+                await asyncio.sleep(0)  # Enqueue more than the pipe can buffer.
+                self.assertFalse(sending.done())
+                with self.assertRaisesRegex(TimeoutError, "Control request interrupt timed out"):
+                    await asyncio.wait_for(client.interrupt(), timeout=3)
+                self.assertFalse(sending.done())
+            finally:
+                release.touch()
+                await asyncio.wait_for(sending, timeout=5)
+
+            self.assertEqual((await self.response(client))[-1]["result"], "buffered prompt")
+            await client.set_model("recovered")
+            await client.query("next")
+            self.assertEqual((await self.response(client))[-1]["result"], "recovered")
 
     async def test_malformed_nested_frames_are_diagnostics_and_reading_continues(self):
         async with self.client() as client:
@@ -252,6 +350,72 @@ class ClientProtocolTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "connect|closed"):
             await client.query("late")
 
+    async def test_stdout_eof_releases_approval_and_rpc_while_consumer_is_paused(self):
+        fixture = Path(self.root, "half-close.py")
+        fixture.write_text("""import json, os, sys, threading
+from pathlib import Path
+
+def emit(frame):
+    print(json.dumps(frame), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] == "user":
+        emit({"type": "control_request", "request_id": "approval", "request": {
+            "subtype": "can_use_tool", "tool_name": "Edit", "input": {}}})
+        emit({"type": "assistant", "message": {"content": "waiting for approval"}})
+    elif msg.get("request", {}).get("subtype") == "set_model":
+        print("legacy diagnostic before stdout closed", flush=True)
+        os.close(1)
+    elif msg["type"] == "control_response":
+        Path("late-approval").write_text("approval outlived stdout")
+threading.Event().wait()
+""", encoding="utf-8")
+        spawn = asyncio.create_subprocess_exec
+
+        async def spawn_fixture(executable, *args, **kwargs):
+            if executable == "node" and args[0] == str(self.fixture):
+                # CPython's os.close delivers real EOF on the inherited pipe
+                # on Windows, where Node's stdout wrapper retains a handle.
+                return await spawn(sys.executable, str(fixture), *args[1:], **kwargs)
+            return await spawn(executable, *args, **kwargs)
+
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def approve(_name, _payload, _context):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+            return {"behavior": "allow"}
+
+        with patch.object(asyncio, "create_subprocess_exec", new=spawn_fixture):
+            async with self.client(can_use_tool=approve) as client:
+                await client.query("pending")
+                messages = client.receive_messages()
+                try:
+                    first = await asyncio.wait_for(anext(messages), timeout=5)
+                    self.assertEqual(first["type"], "assistant")
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    # The peer closes stdout while processing this RPC and
+                    # keeps running even after receiving shutdown or EOF.
+                    with self.assertRaisesRegex(RuntimeError, "closed before.*control response"):
+                        await asyncio.wait_for(client.set_model("close-output"), timeout=2)
+                    await asyncio.wait_for(cancelled.wait(), timeout=2)
+                    with self.assertRaisesRegex(RuntimeError, "output is closed"):
+                        await client.query("late")
+                    await asyncio.wait_for(client._process.wait(), timeout=8)
+                    self.assertFalse(Path(self.root, "late-approval").exists())
+                    diagnostic = await anext(messages)
+                    self.assertEqual(diagnostic["subtype"], "non_json_stdout")
+                    self.assertIn("legacy diagnostic", diagnostic["message"])
+                    self.assertEqual((await anext(messages))["subtype"], "abnormal_exit")
+                    with self.assertRaisesRegex(RuntimeError, r"before all query results \(0/1\)"):
+                        await asyncio.wait_for(anext(messages), timeout=2)
+                finally:
+                    await messages.aclose()
+
     async def test_disconnect_allows_cli_eof_cleanup_before_termination(self):
         self.fixture.write_text(FIXTURE + """
 await new Promise(resolve=>setTimeout(resolve,50));
@@ -271,11 +435,91 @@ fs.writeFileSync('graceful-exit','finished');
             process = client._process
         self.assertIsNotNone(process.returncode)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux procfs")
+    async def test_disconnect_waits_for_signalled_leaf_after_cli_exit(self):
+        self.fixture.write_text("""import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import readline from 'node:readline';
+const leaf=spawn(process.env.LEAF_PYTHON,['leaf.py'],{stdio:'ignore'});
+for await(const line of readline.createInterface({input:process.stdin})) {
+  if(JSON.parse(line).type!=='user') continue;
+  while(!existsSync('leaf.beat')) await new Promise(resolve=>setTimeout(resolve,10));
+  console.log(JSON.stringify({type:'system',subtype:'leaf_ready',pid:leaf.pid}));
+}
+""", encoding="utf-8")
+        heartbeat = Path(self.root, "leaf.beat")
+        Path(self.root, "leaf.py").write_text("""
+import ctypes, time
+from pathlib import Path
+assert ctypes.CDLL(None).prctl(15, b"leaf) \\xfftest", 0, 0, 0) == 0
+while True:
+    with Path("leaf.beat").open("ab") as beat:
+        beat.write(b".")
+    time.sleep(.02)
+""", encoding="utf-8")
+        client = self.client(env={"LEAF_PYTHON": sys.executable})
+        await client.connect()
+        leaf_pid = None
+        delivery = None
+        kill = os.kill
+
+        def leaf_running():
+            try:
+                stat = Path(f"/proc/{leaf_pid}/stat").read_bytes()
+            except FileNotFoundError:
+                return False
+            return stat.rsplit(b") ", 1)[1][:1] not in (b"Z", b"X")
+
+        async def deliver_after_cli_exit():
+            await asyncio.wait_for(client._process.wait(), timeout=3)
+            await asyncio.sleep(.2)
+            kill(leaf_pid, signal.SIGKILL)
+
+        def delay_leaf_signal(pid, sig):
+            nonlocal delivery
+            if pid == leaf_pid and sig == signal.SIGKILL and delivery is None:
+                delivery = asyncio.create_task(deliver_after_cli_exit())
+            else:
+                kill(pid, sig)
+
+        try:
+            await client.query("start")
+            messages = client.receive_messages()
+            try:
+                ready = await asyncio.wait_for(anext(messages), timeout=5)
+            finally:
+                await messages.aclose()
+            self.assertEqual(ready["subtype"], "leaf_ready")
+            leaf_pid = ready["pid"]
+            self.assertIn(b"(leaf) \xfftest) ", Path(f"/proc/{leaf_pid}/stat").read_bytes())
+            with patch("ccr_sdk.os.kill", side_effect=delay_leaf_signal):
+                await client.disconnect()
+            self.assertIsNotNone(delivery, "native cleanup did not signal the owned leaf")
+            self.assertTrue(delivery.done(), "disconnect returned while the owned leaf was still running")
+            await delivery
+            self.assertFalse(leaf_running())
+            before = heartbeat.read_bytes()
+            await asyncio.sleep(.1)
+            self.assertEqual(heartbeat.read_bytes(), before)
+        finally:
+            if delivery is not None:
+                delivery.cancel()
+                await asyncio.gather(delivery, return_exceptions=True)
+            if leaf_pid is not None and leaf_running():
+                try:
+                    kill(leaf_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await client.disconnect()
+
     async def test_disconnect_does_not_drain_queued_work_when_results_are_pending(self):
         self.fixture.write_text("""import fs from 'node:fs';import readline from 'node:readline';
 for await(const line of readline.createInterface({input:process.stdin})) {
-  console.log(JSON.stringify({type:'assistant',message:{content:'working'}}));
+  const frame=JSON.parse(line);
+  if(frame.type==='user'&&frame.message.content==='queued')
+    console.log(JSON.stringify({type:'system',subtype:'queued_received',pid:process.pid}));
 }
+await new Promise(resolve=>setTimeout(resolve,100));
 fs.writeFileSync('queued-effect','executed after cancellation');
 """, encoding="utf-8")
         async with self.client() as client:
@@ -283,10 +527,55 @@ fs.writeFileSync('queued-effect','executed after cancellation');
             await client.query("queued")
             messages = client.receive_messages()
             try:
-                await asyncio.wait_for(anext(messages), timeout=5)
+                queued = await asyncio.wait_for(anext(messages), timeout=5)
+                self.assertEqual(queued["subtype"], "queued_received")
+                pid = queued["pid"]
             finally:
                 await messages.aclose()
+        self.assertFalse(_pid_running(pid))
+        await asyncio.sleep(.15)
         self.assertFalse(Path(self.root, "queued-effect").exists())
+
+    async def test_disconnect_does_not_invoke_approval_received_after_shutdown(self):
+        release = Path(self.root, "finish-shutdown")
+        self.fixture.write_text("""import { existsSync } from 'node:fs';
+import readline from 'node:readline';
+
+const emit = (frame) => console.log(JSON.stringify(frame));
+for await (const line of readline.createInterface({input:process.stdin})) {
+  const frame = JSON.parse(line);
+  if (frame.type === 'user') emit({type:'system',subtype:'query-pending'});
+  else if (frame.type === 'control_request' && frame.request.subtype === 'shutdown') {
+    emit({type:'control_request',request_id:'late-approval',request:{subtype:'can_use_tool',tool_name:'Write'}});
+    emit({type:'system',subtype:'late-approval-sent'});
+    while (!existsSync('finish-shutdown')) await new Promise(resolve => setTimeout(resolve, 10));
+    process.stdin.destroy();
+    break;
+  }
+}
+""", encoding="utf-8")
+        approvals = []
+
+        async def approve(name, _payload, _context):
+            approvals.append(name)
+            return {"behavior": "allow"}
+
+        async with self.client(can_use_tool=approve) as client:
+            await client.query("pending")
+            frames = client.receive_messages()
+            try:
+                ready = await asyncio.wait_for(anext(frames), timeout=5)
+                self.assertEqual(ready["subtype"], "query-pending")
+                closing = asyncio.create_task(client.disconnect())
+                try:
+                    late = await asyncio.wait_for(anext(frames), timeout=5)
+                    self.assertEqual(late["subtype"], "late-approval-sent")
+                finally:
+                    release.touch()
+                    await asyncio.wait_for(closing, timeout=5)
+            finally:
+                await frames.aclose()
+            self.assertEqual(approvals, [])
 
     async def test_multiple_queued_queries_finish_input_after_all_results(self):
         async with self.client() as client:

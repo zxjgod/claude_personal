@@ -47,6 +47,7 @@
  * camel→snake fallback in canonicalToolKey, so they are deliberately absent.
  */
 export const OFFICIAL_TOOL_NAME_ALIASES: Record<string, string> = {
+  powershell: "powershell",
   webfetch: "web_fetch",
   websearch: "web_search",
   askuserquestion: "ask_user_question",

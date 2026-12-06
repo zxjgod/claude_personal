@@ -48,7 +48,11 @@ import {
 import { checkOrCreateEnv, maybeHandleInfoFlags } from "./cli-env.js";
 import { formatCliError } from "./cli-errors.js";
 import { createCliInputReader, type ReplInput } from "./cli-input.js";
-import { createResumeSession, initSession } from "./cli-session.js";
+import {
+  createInteractiveToolCheckpoint,
+  createResumeSession,
+  initSession,
+} from "./cli-session.js";
 import {
   parseBetaTokens,
   parseDebugFlags,
@@ -58,7 +62,7 @@ import {
   parseSessionAgent,
   parseWorktreeFlag,
 } from "./cli-session-flags.js";
-import { reloadWorkspaceExtensions, setupTools } from "./cli-tools.js";
+import { reloadWorkspaceExtensions, setupTools, workspaceExtensionRevision } from "./cli-tools.js";
 import type { CommandCatalogEntry } from "./commands/types.js";
 // commands.js (full slash-command graph) and cli-prompts.js (TUI render
 // chain -> markdown -> highlight.js, ~200 files) are deliberately NOT static
@@ -480,6 +484,7 @@ async function main() {
 
   // --- Tool Setup ---
 
+  let extensionRevision = workspaceExtensionRevision(workspaceRoot);
   const { toolRegistry, mcpManager, tools, reloadPluginMcp } = await setupTools({
     workspaceRoot,
     verbose,
@@ -559,10 +564,18 @@ async function main() {
   // run, so /cd into a workspace with untrusted allow rules strips them
   // (getPermissionPolicy) instead of prompting.
   let tuiActive = false;
-  const refreshExtensionCatalog = async (announce: boolean) => {
+  const refreshExtensionCatalog = async (
+    announce: boolean,
+    revision = workspaceExtensionRevision(workspaceRoot),
+  ) => {
     reloadWorkspaceExtensions(workspaceRoot, { preserveAgents: sessionInlineAgents, announce });
     const { getAvailableCommands } = await import("./commands.js");
     commandCatalog.splice(0, commandCatalog.length, ...getAvailableCommands());
+    extensionRevision = revision;
+  };
+  const refreshWorkspaceExtensions = async () => {
+    const revision = workspaceExtensionRevision(workspaceRoot);
+    if (revision !== extensionRevision) await refreshExtensionCatalog(false, revision);
   };
   const setWorkspaceRoot = async (next: string): Promise<boolean> => {
     try {
@@ -571,7 +584,16 @@ async function main() {
       return false;
     }
     const previousRoot = workspaceRoot;
-    workspaceRoot = next;
+    if (previousRoot !== next) {
+      // Keep notifications in the old scope until the new hook sets are ready.
+      const [projectHooks, pluginHooks] = await Promise.all([
+        loadProjectHooks(next, false),
+        loadPluginHooks(next, false),
+      ]);
+      workspaceRoot = next;
+      hooks.replaceProjectHooks(projectHooks);
+      hooks.replacePluginHooks(pluginHooks);
+    }
     claudeMdContent = loadClaudeMd(next);
     await refreshExtensionCatalog(true);
     // Review fix ("/cd 后沿用旧工作区权限策略"): every security-relevant
@@ -584,11 +606,7 @@ async function main() {
     initMemoryApproval(next);
     await confirmProjectAllowRules(next, { interactive: !tuiActive });
     if (previousRoot !== next) {
-      await Promise.all([
-        disposePluginLanguageServers(previousRoot),
-        reloadPluginMcp(next),
-        reloadPluginHooks(false),
-      ]);
+      await Promise.all([disposePluginLanguageServers(previousRoot), reloadPluginMcp(next)]);
     }
     // Re-gather git context in the background (best-effort; may lag a turn).
     gatherGitContext(next)
@@ -754,7 +772,7 @@ async function main() {
   const hooks = new HookRegistry();
   const customizations = !process.argv.includes("--safe-mode") && !process.argv.includes("--bare");
   configureHookServices({
-    async evaluate(prompt, payload, useAgent) {
+    async evaluate(prompt, payload, useAgent, abortSignal) {
       const input = prompt.replaceAll("$ARGUMENTS", JSON.stringify(payload));
       const hookMessages: Message[] = [{ role: "user", content: [{ type: "text", text: input }] }];
       const config = getFastModel()?.modelConfig ?? modelConfig;
@@ -766,6 +784,7 @@ async function main() {
             'Evaluate the hook condition. Return only JSON {"ok":true} or {"ok":false,"reason":"..."}.',
           maxTurns: 8,
           askUser: async () => false,
+          abortSignal,
           toolContext: {
             workspaceRoot,
             sessionId: `${session.id}-hook`,
@@ -780,6 +799,7 @@ async function main() {
           [],
           'Return only JSON {"ok":true} or {"ok":false,"reason":"..."}.',
           config,
+          abortSignal,
         ))
           if (event.type === "text_delta") response += event.delta;
       return JSON.parse(response.replace(/^```(?:json)?\s*|\s*```$/g, "")) as Record<
@@ -787,7 +807,7 @@ async function main() {
         unknown
       >;
     },
-    async callMcpTool(name, input) {
+    async callMcpTool(name, input, abortSignal) {
       const tool = mcpManager.getAllTools().find((candidate) => candidate.name === name);
       if (!tool) throw new Error(`Unknown hook MCP tool: ${name}`);
       const result = await tool.call(input, {
@@ -795,6 +815,7 @@ async function main() {
         sessionId: session.id,
         permissionMode,
         permissionPolicy,
+        abortSignal,
       });
       if (result.error) throw new Error(result.error);
       return JSON.parse(result.content) as Record<string, unknown>;
@@ -805,22 +826,22 @@ async function main() {
   });
   // Session context for the official hook stdin envelope (session_id /
   // transcript_path / cwd) and the directory hook commands run in.
-  const hookCtx = {
+  const hookContext = (root?: string) => ({
     get sessionId() {
       return session.id;
     },
     get workspaceRoot() {
-      return workspaceRoot;
+      return root ?? workspaceRoot;
     },
     transcriptRoot: sessionStorageRoot,
-  };
+  });
   if (customizations)
     registerHooksFromConfig(
       hooks,
       parseHooksConfig(
         readSettings(workspaceRoot, settingSources().includes("user") ? ["user"] : []),
       ),
-      hookCtx,
+      hookContext(),
     );
   const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const confirmHooks = (label: string) => {
@@ -833,30 +854,34 @@ async function main() {
     };
     return ask;
   };
-  try {
-    const hookResult = customizations
-      ? await loadHooksFromSettingsTrusted(
-          workspaceRoot,
-          hooks,
-          interactive ? confirmHooks("This project") : null,
-          hookCtx,
-        )
-      : { loaded: 0, skippedUntrusted: false };
-    if (hookResult.loaded > 0 && verbose) {
-      console.log(`Hooks loaded: ${hookResult.loaded} from .claude/settings.json`);
-    }
-    if (hookResult.skippedUntrusted) {
-      console.error(
-        "Warning: project hooks were NOT loaded (untrusted). Run interactively to review " +
-          "and trust them, or remove the hooks block from .claude/settings.json.",
+  const loadProjectHooks = async (root: string, canPrompt: boolean): Promise<HookRegistry> => {
+    const registry = new HookRegistry();
+    if (!customizations) return registry;
+    try {
+      const hookResult = await loadHooksFromSettingsTrusted(
+        root,
+        registry,
+        canPrompt ? confirmHooks("This project") : null,
+        hookContext(root),
       );
+      if (hookResult.loaded > 0 && verbose) {
+        console.log(`Hooks loaded: ${hookResult.loaded} from .claude/settings.json`);
+      }
+      if (hookResult.skippedUntrusted) {
+        console.error(
+          "Warning: project hooks were NOT loaded (untrusted). Run interactively to review " +
+            "and trust them, or remove the hooks block from .claude/settings.json.",
+        );
+      }
+    } catch {
+      // Hooks are optional; a malformed settings.json never blocks startup.
     }
-  } catch {
-    // Hooks are optional; a malformed settings.json never blocks startup.
-  }
-  const reloadPluginHooks = async (canPrompt: boolean) => {
+    return registry;
+  };
+  const loadPluginHooks = async (root: string, canPrompt: boolean): Promise<HookRegistry> => {
     const pluginHooks = new HookRegistry();
-    for (const pluginDir of customizations ? pluginDirs(workspaceRoot) : []) {
+    const context = hookContext(root);
+    for (const pluginDir of customizations ? pluginDirs(root) : []) {
       try {
         // Plugin hooks get the SAME trust gate as project hooks. The confirm
         // callback used to be null, so a plugin shipping hooks could never be
@@ -867,14 +892,14 @@ async function main() {
           pluginDir,
           pluginHooks,
           canPrompt ? confirmHooks(`Plugin ${name}`) : null,
-          hookCtx,
+          context,
         );
         const standard = await loadHooksConfigTrusted(
           pluginDir,
           parseHooksConfig(pluginHookSettings(pluginDir)),
           pluginHooks,
           canPrompt ? confirmHooks(`Plugin ${name}`) : null,
-          hookCtx,
+          context,
         );
         if (result.skippedUntrusted || standard.skippedUntrusted) {
           console.error(
@@ -886,9 +911,10 @@ async function main() {
         /* isolated plugin */
       }
     }
-    hooks.replacePluginHooks(pluginHooks);
+    return pluginHooks;
   };
-  await reloadPluginHooks(interactive);
+  hooks.replaceProjectHooks(await loadProjectHooks(workspaceRoot, interactive));
+  hooks.replacePluginHooks(await loadPluginHooks(workspaceRoot, interactive));
   const startupHook = await hooks.runEvent("SessionStart", {
     session_id: session.id,
     workspace_root: workspaceRoot,
@@ -920,9 +946,12 @@ async function main() {
           modelConfig,
         },
         hooks,
-        systemPrompt: buildTurnSystemPrompt(),
+        systemPrompt: buildTurnSystemPrompt,
+        refreshWorkspaceExtensions,
         assertCurrentHistory: () => persistence.assertCurrentHistory(session.id),
-        save: (saved, taskState) => persistence.save(session.id, saved, { taskState }),
+        save: (saved, taskState, signal) =>
+          persistence.save(session.id, saved, { taskState, requireLock: true, signal }),
+        saveCompaction: (saved, signal) => persistence.saveCompaction(session.id, saved, signal),
       });
     } finally {
       const pendingJobs = await killOwnedSessionJobs(ownedSessionIds, "session exited");
@@ -1068,7 +1097,7 @@ async function main() {
     await refreshExtensionCatalog(false);
     await Promise.all([
       reloadPluginMcp(workspaceRoot, name),
-      reloadPluginHooks(false),
+      loadPluginHooks(workspaceRoot, false).then((registry) => hooks.replacePluginHooks(registry)),
       disposePluginLanguageServers(workspaceRoot, name),
     ]);
   };
@@ -1098,6 +1127,7 @@ async function main() {
     },
     sessionId: session.id,
     persistence,
+    noSessionPersistence: cliArgs.noSessionPersistence,
     ui: uiState,
     permissions: {
       listAlwaysAllow: () => Array.from(alwaysAllow),
@@ -1151,6 +1181,16 @@ async function main() {
   // On a TTY (and unless --no-tui), run the Ink-based TUI. Non-TTY / piped
   // input, or an explicit opt-out, falls through to the line-based REPL below.
   const tuiDisabled = process.argv.includes("--no-tui") || process.env.CCR_NO_TUI === "1";
+  const toolCheckpoint = cliArgs.noSessionPersistence
+    ? undefined
+    : createInteractiveToolCheckpoint({ persistence, session });
+  const saveModelContinuation = cliArgs.noSessionPersistence
+    ? undefined
+    : (snapshot: Message[]) =>
+        persistence.save(session.id, snapshot, {
+          taskState: "waiting_for_model",
+          waitForLock: true,
+        });
   if (isInteractive && !tuiDisabled) {
     // Official announces the mode on the TTY only, and not under --print
     // (`if (!M && process.stdout.isTTY && qP())`). Reaching here already means
@@ -1187,6 +1227,7 @@ async function main() {
       // connect mid-session and /memory or git refreshes now reach the model
       // in the TUI path too, instead of being frozen at startup.
       buildTurnSystemPrompt,
+      refreshWorkspaceExtensions,
       workspaceRoot,
       getWorkspaceRoot: () => workspaceRoot,
       sessionId: session.id,
@@ -1246,8 +1287,9 @@ async function main() {
       assertCurrentHistory: () => persistence.assertCurrentHistory(session.id),
       // Returns the save PROMISE (review fix "TUI /exit 未等待保存"): the TUI's
       // exit path awaits it before process.exit instead of racing a 50ms timer.
-      onSave: (taskState, lastTerminalReason) =>
-        persistence
+      onSave: (taskState, lastTerminalReason) => {
+        if (toolCheckpoint?.failure) return;
+        return persistence
           .save(session.id, messages, {
             taskState,
             lastTerminalReason: normalizeFinishReason(lastTerminalReason),
@@ -1255,7 +1297,10 @@ async function main() {
           })
           .catch((err) => {
             console.error("Warning: TUI save failed:", formatCliError(err));
-          }),
+          });
+      },
+      toolCheckpoint,
+      saveModelContinuation,
       onScheduledTurnSave: (scheduledInputKey) =>
         persistence.save(session.id, messages, {
           taskState: "waiting_for_model",
@@ -1263,6 +1308,10 @@ async function main() {
           scheduledInputKey,
         }),
     });
+    if (toolCheckpoint?.failure) {
+      process.exitCode = 1;
+      console.error(formatCliError(toolCheckpoint.failure));
+    }
     // Review fix ("正常 TUI 退出不触发 SessionEnd"): every other surface
     // (headless, line REPL) fires the SessionEnd hook — the TUI path skipped
     // it, silently breaking exit-time hook workflows.
@@ -1282,7 +1331,7 @@ async function main() {
     // F1: session-exit auto-extraction. Heuristic pass is offline/cheap and on
     // by default; the model-assisted pass costs one call and is opt-in via
     // CCR_AUTO_MEMORY_EXTRACT=1 (=0 disables auto-extraction entirely).
-    if (process.env.CCR_AUTO_MEMORY_EXTRACT !== "0") {
+    if (!toolCheckpoint?.failure && process.env.CCR_AUTO_MEMORY_EXTRACT !== "0") {
       const fast = getFastModel();
       const written = await autoExtractMemoriesOnExit({
         workspaceRoot,
@@ -1304,12 +1353,15 @@ async function main() {
   // (~200 files); headless runs return above without paying for it.
   const { runRepl } = await import("./cli-repl.js");
   await runRepl({
+    toolCheckpoint,
+    saveModelContinuation,
     onJobShutdown: persistOwnedBackgroundJobs,
     messages,
     tools,
     callModel,
     modelConfig,
     buildTurnSystemPrompt,
+    refreshWorkspaceExtensions,
     getWorkspaceRoot: () => workspaceRoot,
     permissionModeState,
     permissionClassifier,
@@ -1336,7 +1388,7 @@ async function main() {
   });
 
   // F1: same session-exit auto-extraction for the line-based REPL path.
-  if (process.env.CCR_AUTO_MEMORY_EXTRACT !== "0") {
+  if (!toolCheckpoint?.failure && process.env.CCR_AUTO_MEMORY_EXTRACT !== "0") {
     const fast = getFastModel();
     const written = await autoExtractMemoriesOnExit({
       workspaceRoot,

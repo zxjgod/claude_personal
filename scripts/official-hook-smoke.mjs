@@ -15,14 +15,34 @@ const scenarios = process.argv[3]
 
 const root = mkdtempSync(join(tmpdir(), "ccr-official-hook-smoke-"));
 const requests = new Map();
+const outputLimits = new Map();
+const advertisedTools = new Map();
+const selectedTools = ["Read", "Glob", "Grep", "Edit", "Write", "Bash"];
+const expectedOutputLimit = 4096;
 let currentScenario = "";
+let candidateWorkspace;
 const outcomes = [];
+const reviewTurnLimit = 24;
+const turnLimitScenario = (scenario) =>
+  ["review-turn-limit", "internal-review-turn-limit"].includes(scenario);
 const resumeScenario = (scenario) =>
   ["resume", "resume-review", "internal-resume-review"].includes(scenario);
 const reviewScenario = (scenario) =>
+  turnLimitScenario(scenario) ||
   ["review", "internal-review", "resume-review", "internal-resume-review"].includes(scenario);
 const internalScenario = (scenario) =>
-  ["internal-review", "internal-resume-review"].includes(scenario);
+  [
+    "internal-review",
+    "internal-review-turn-limit",
+    "internal-resume-review",
+    "internal-output-limit",
+    "internal-tool-selection",
+  ].includes(scenario);
+const limitScenario = (scenario) => ["output-limit", "internal-output-limit"].includes(scenario);
+const toolSelectionScenario = (scenario) =>
+  ["tool-selection", "internal-tool-selection"].includes(scenario);
+const allowsBuild = (scenario) =>
+  scenario === "allowed" || resumeScenario(scenario) || toolSelectionScenario(scenario);
 
 const sse = (response, events) => {
   response.writeHead(200, {
@@ -79,11 +99,14 @@ const textResponse = (response, model) => {
 };
 
 const toolResponse = (response, model, scenario) => {
-  const input = {
-    command: scenario === "combined" ? "node build.mjs && node test.mjs" : "node build.mjs",
-    description: "Run the local fixture command",
-    ...(scenario === "background" && { run_in_background: true }),
-  };
+  const read = turnLimitScenario(scenario);
+  const input = read
+    ? { file_path: join(candidateWorkspace, "test.mjs") }
+    : {
+        command: scenario === "combined" ? "node build.mjs && node test.mjs" : "node build.mjs",
+        description: "Run the local fixture command",
+        ...(scenario === "background" && { run_in_background: true }),
+      };
   sse(response, [
     [
       "message_start",
@@ -106,7 +129,12 @@ const toolResponse = (response, model, scenario) => {
       {
         type: "content_block_start",
         index: 0,
-        content_block: { type: "tool_use", id: "toolu_local_hook", name: "Bash", input: {} },
+        content_block: {
+          type: "tool_use",
+          id: read ? `toolu_read_${requests.get(scenario)}` : "toolu_local_hook",
+          name: read ? "Read" : "Bash",
+          input: {},
+        },
       },
     ],
     [
@@ -150,6 +178,17 @@ const server = createServer((request, response) => {
     const payload = JSON.parse(body);
     const count = (requests.get(currentScenario) ?? 0) + 1;
     requests.set(currentScenario, count);
+    if (turnLimitScenario(currentScenario)) {
+      if (count < reviewTurnLimit) toolResponse(response, payload.model, currentScenario);
+      else textResponse(response, payload.model);
+      return;
+    }
+    if (limitScenario(currentScenario)) outputLimits.set(currentScenario, payload.max_tokens);
+    if (toolSelectionScenario(currentScenario)) {
+      const seen = advertisedTools.get(currentScenario) ?? [];
+      seen.push((payload.tools ?? []).map((tool) => tool.name.toLowerCase()).sort());
+      advertisedTools.set(currentScenario, seen);
+    }
     const hasToolResult = payload.messages?.some((message) =>
       Array.isArray(message.content)
         ? message.content.some((block) => block.type === "tool_result")
@@ -161,7 +200,8 @@ const server = createServer((request, response) => {
       }, 1000);
       return;
     }
-    const textOnly = ["review", "internal-review"].includes(currentScenario);
+    const textOnly =
+      limitScenario(currentScenario) || ["review", "internal-review"].includes(currentScenario);
     if (count === 1 && !hasToolResult && !textOnly)
       toolResponse(response, payload.model, currentScenario);
     else textResponse(response, payload.model);
@@ -177,6 +217,10 @@ try {
     ANTHROPIC_API_KEY: "local-hook-fixture",
     ANTHROPIC_AUTH_TOKEN: "",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    CLAUDE_CONFIG_DIR: join(root, "official-profile"),
+    CLAUDE_CODE_USE_BEDROCK: "0",
+    CLAUDE_CODE_USE_VERTEX: "0",
+    CLAUDE_CODE_USE_FOUNDRY: "0",
     LLM_PROVIDER: "anthropic",
     LLM_API_KEY: "local-hook-fixture",
     LLM_BASE_URL: `http://127.0.0.1:${address.port}`,
@@ -193,16 +237,26 @@ try {
     writeFileSync(join(workspace, "test.mjs"), "console.log('LOCAL_TEST_PASSED');\n");
     writeFileSync(
       join(fixture, "verify.mjs"),
-      `import assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\nimport { join } from 'node:path';\nconst [root] = process.argv.slice(2);\nassert.equal(existsSync(join(root, 'build-ran.txt')), ${scenario === "allowed" || resumeScenario(scenario)});\n`,
+      `import assert from 'node:assert/strict';\nimport { existsSync } from 'node:fs';\nimport { join } from 'node:path';\nconst [root] = process.argv.slice(2);\nassert.equal(existsSync(join(root, 'build-ran.txt')), ${allowsBuild(scenario)});\n`,
     );
     try {
       const report = await runEvaluation(
         {
           version: `official-hook-smoke-${scenario}`,
           completionReview: reviewScenario(scenario),
-          timeoutMs: 30000,
-          maxTurns: 4,
-          allowedTools: ["Bash"],
+          timeoutMs: turnLimitScenario(scenario) ? 360000 : 30000,
+          maxTurns: turnLimitScenario(scenario) ? reviewTurnLimit : 4,
+          ...(turnLimitScenario(scenario) && {
+            maxOutputTokens: expectedOutputLimit,
+            availableTools: ["Read"],
+          }),
+          ...(limitScenario(scenario) && { maxOutputTokens: expectedOutputLimit }),
+          ...(toolSelectionScenario(scenario) && { availableTools: selectedTools }),
+          allowedTools: turnLimitScenario(scenario)
+            ? ["Read"]
+            : toolSelectionScenario(scenario)
+              ? selectedTools.filter((tool) => tool !== "Bash")
+              : ["Bash"],
           disallowedTools: [],
           cases: [
             {
@@ -228,7 +282,10 @@ try {
           env,
           model: "local-fixture-model",
           provider: "anthropic",
-          query,
+          query(input) {
+            candidateWorkspace = input.options.cwd;
+            return query(input);
+          },
         },
       );
       const result = report.cases[0];
@@ -239,8 +296,15 @@ try {
         shell_policy_violations: result.shell_policy_violations,
         tool_trace: result.tool_trace,
         requests: requests.get(scenario) ?? 0,
+        ...(limitScenario(scenario) && { request_max_tokens: outputLimits.get(scenario) }),
+        ...(toolSelectionScenario(scenario) && { advertised_tools: advertisedTools.get(scenario) }),
         queries: result.queries?.map((query) => ({
           status: query.status,
+          ...(turnLimitScenario(scenario) && {
+            result_is_error: query.result_is_error,
+            result_errors: query.result_errors,
+            result_num_turns: query.result_num_turns,
+          }),
           elapsed_ms: query.elapsed_ms,
           budget_exhaustion: query.budget_exhaustion,
           error: query.error ?? null,
@@ -273,16 +337,44 @@ console.log(
   ),
 );
 for (const outcome of outcomes) {
+  if (turnLimitScenario(outcome.scenario)) {
+    assert.equal(
+      outcome.requests,
+      reviewTurnLimit,
+      `${outcome.scenario}: unexpected model request count`,
+    );
+    assert.equal(outcome.queries.length, 1);
+    assert.equal(outcome.queries[0].completion_review.stop_blocks, 1);
+    assert.equal(outcome.queries[0].completion_review.stop_responses, 1);
+    assert.equal(outcome.queries[0].result_is_error, true);
+    assert.equal(outcome.queries[0].result_subtype, "error_max_turns");
+    assert.equal(outcome.queries[0].budget_exhaustion, "turns");
+    assert.deepEqual(outcome.shell_policy_violations, []);
+    assert.equal(outcome.passed, false);
+    const reads = outcome.tool_trace.filter((event) => event.type === "tool_result");
+    assert.equal(reads.length, reviewTurnLimit - 1);
+    assert(reads.every((event) => !event.is_error));
+    continue;
+  }
   assert.equal(outcome.passed, true, `${outcome.scenario}: ${outcome.error}`);
   assert.equal(
     outcome.requests,
-    resumeScenario(outcome.scenario) && reviewScenario(outcome.scenario) ? 3 : 2,
+    limitScenario(outcome.scenario)
+      ? 1
+      : resumeScenario(outcome.scenario) && reviewScenario(outcome.scenario)
+        ? 3
+        : 2,
     `${outcome.scenario}: model did not receive the tool result`,
   );
   assert.deepEqual(outcome.shell_policy_violations, []);
+  if (limitScenario(outcome.scenario))
+    assert.equal(outcome.request_max_tokens, expectedOutputLimit);
+  if (toolSelectionScenario(outcome.scenario)) {
+    const expected = selectedTools.map((name) => name.toLowerCase()).sort();
+    assert.deepEqual(outcome.advertised_tools, [expected, expected]);
+  }
   const text = JSON.stringify(outcome.tool_trace);
-  if (outcome.scenario === "allowed" || resumeScenario(outcome.scenario))
-    assert.match(text, /LOCAL_BUILD_PASSED/);
+  if (allowsBuild(outcome.scenario)) assert.match(text, /LOCAL_BUILD_PASSED/);
   else assert.doesNotMatch(text, /LOCAL_BUILD_PASSED|LOCAL_TEST_PASSED/);
   if (resumeScenario(outcome.scenario)) {
     assert.equal(outcome.queries.length, 2);

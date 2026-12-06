@@ -27,6 +27,7 @@ export interface CommandContext {
   workspaceRoot: string;
   sessionId: string;
   persistence?: PersistenceManager;
+  noSessionPersistence?: boolean;
   ui?: {
     showTokens: boolean;
     verbose: boolean;

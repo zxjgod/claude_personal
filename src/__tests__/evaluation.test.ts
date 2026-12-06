@@ -6,7 +6,8 @@ import { pathToFileURL } from "node:url";
 import { afterEach, expect, it } from "vitest";
 
 const runnerPath = pathToFileURL(path.resolve("scripts/evaluation.mjs")).href;
-const { externalCommandEnvironment, runEvaluation } = await import(runnerPath);
+const { externalCommandEnvironment, inspectUpstreamPatches, replayUpstreamPatches, runEvaluation } =
+  await import(runnerPath);
 const suiteDirectory = path.resolve("examples");
 const suite = JSON.parse(
   fs.readFileSync(path.join(suiteDirectory, "core-eval-suite.json"), "utf8"),
@@ -21,6 +22,46 @@ const success = {
   result: "done",
   usage: { input_tokens: 3, output_tokens: 2 },
 };
+
+it.each([
+  "consumer",
+  "sdk_reader",
+  "diagnostic_only",
+])("preserves the full public handoff independently of its diagnostic tail (%s)", async (capture) => {
+  const answer = `Initial check failed.\n${"work in progress\n".repeat(300)}Final check passed.`;
+  const tail = answer.slice(-4000);
+  const report = await runEvaluation(
+    {
+      cases: [
+        {
+          name: "handoff",
+          prompt: "Report",
+          assertions: [{ type: "contains", text: "Final check passed." }],
+        },
+      ],
+    },
+    {
+      suiteDirectory,
+      query: async function* ({ options }: any) {
+        if (capture !== "consumer") {
+          options.onDiagnostic({
+            type: "message_received",
+            message_type: "result",
+            result_text: tail,
+          });
+        }
+        if (capture !== "diagnostic_only") yield { ...success, result: answer };
+      },
+    },
+  );
+  expect(tail).not.toContain("Initial check failed.");
+  expect(report.passed).toBe(capture === "diagnostic_only" ? 0 : 1);
+  expect(report.cases[0].queries[0]).toMatchObject({
+    message_capture: capture === "consumer" ? "consumer" : "sdk_reader",
+    result_text: capture === "diagnostic_only" ? null : answer,
+    result_text_tail: tail,
+  });
+});
 
 it("maps an Anthropic-compatible provider only into an official Claude child process", () => {
   expect(externalCommandEnvironment(undefined, {})).toEqual({});
@@ -97,6 +138,7 @@ it("passes isolated preventive shell settings to the official command", async ()
   const report = await runEvaluation(
     {
       completionReview: true,
+      maxOutputTokens: 2048,
       cases: [
         {
           name: "official policy",
@@ -112,6 +154,7 @@ it("passes isolated preventive shell settings to the official command", async ()
       cliExecutable: path.resolve("claude.exe"),
       query: async function* ({ options }: any) {
         invocations++;
+        expect(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe("2048");
         expect(options.settingSources).toEqual([]);
         expect(options.includeHookEvents).toBe(true);
         expect(typeof options.settings).toBe("string");
@@ -164,7 +207,8 @@ it("passes isolated preventive shell settings to the official command", async ()
     },
   );
   expect(invocations).toBe(1);
-  expect(report.passed).toBe(1);
+  expect(report.passed, report.cases[0].error).toBe(1);
+  expect(report.cases[0].output_token_limit_env).toBe("CLAUDE_CODE_MAX_OUTPUT_TOKENS");
   expect(report.cases[0].shell_enforcement).toBe("official-pretool-hook-v1+trace-audit-v1");
 });
 
@@ -221,6 +265,321 @@ it("fails closed when the completion review lifecycle did not execute", async ()
   });
 });
 
+const reviewSelfTest = "node check.mjs";
+const reviewReadPaths = ["src/main.mjs", "tests/regression.mjs"];
+const stopStart = (id: string) => ({
+  type: "system",
+  subtype: "hook_started",
+  hook_event: "Stop",
+  hook_id: id,
+});
+const stopResponse = (id: string, decision?: "block") => ({
+  type: "system",
+  subtype: "hook_response",
+  hook_event: "Stop",
+  hook_id: id,
+  stdout: JSON.stringify(decision ? { decision, reason: "Review before finishing" } : {}),
+  outcome: decision ? "blocking" : "success",
+  exit_code: 0,
+});
+const reviewUse = (
+  id: string,
+  name: string,
+  input: Record<string, unknown>,
+  parent_tool_use_id: string | null = null,
+) => ({
+  type: "assistant",
+  parent_tool_use_id,
+  message: { content: [{ type: "tool_use", id, name, input }] },
+});
+const reviewResult = (
+  id: string,
+  isError?: boolean,
+  parent_tool_use_id: string | null = null,
+  content = "   1: export {};",
+  outcomeUnknown = false,
+) => ({
+  type: "user",
+  parent_tool_use_id,
+  message: {
+    content: [
+      {
+        type: "tool_result",
+        tool_use_id: id,
+        content,
+        ...(isError !== undefined && { is_error: isError }),
+        ...(outcomeUnknown && { outcome_unknown: true }),
+      },
+    ],
+  },
+});
+
+it.each([
+  "official",
+  "local",
+  "pre-block",
+  "cross-block",
+  "prose only",
+  "no assistant frame",
+  "nested result",
+  "outside read",
+  "failed read",
+  "empty read",
+  "cached read",
+  "out-of-range read",
+  "unknown read outcome",
+  "test dispatched before reads completed",
+  "test after final Stop",
+  "later failed test",
+  "background test",
+  "changed after test",
+  "stale reads before overwrite",
+  "read overlaps an edit",
+  "re-read and retest after editing",
+  "retest after unrelated edit",
+  "unpaired Stop",
+])("audits required completion-review tool evidence (%s)", async (scenario) => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-review-receipt-"));
+  roots.push(fixture);
+  for (const filename of [...reviewReadPaths, "check.mjs", "README.md"]) {
+    const location = path.join(fixture, "workspace", filename);
+    fs.mkdirSync(path.dirname(location), { recursive: true });
+    fs.writeFileSync(location, "export {};\n");
+  }
+  const successfulRetest = [
+    "re-read and retest after editing",
+    "retest after unrelated edit",
+  ].includes(scenario);
+  const retest =
+    successfulRetest ||
+    ["stale reads before overwrite", "read overlaps an edit"].includes(scenario);
+  const passed = successfulRetest || ["official", "local"].includes(scenario);
+  const official = scenario === "official";
+  const report = await runEvaluation(
+    {
+      completionReview: true,
+      maxTurns: 24,
+      timeoutMs: 360000,
+      maxOutputTokens: 4096,
+      cases: [
+        {
+          name: "review receipts",
+          prompt: "Repair",
+          fixture: ".",
+          shellCommands: [reviewSelfTest],
+          reviewEvidence: { readPaths: reviewReadPaths, selfTestCommand: reviewSelfTest },
+          assertions: [{ type: "contains", text: "done" }],
+        },
+      ],
+    },
+    {
+      suiteDirectory: fixture,
+      ...(official && { cliExecutable: path.resolve("claude.exe") }),
+      query: async function* ({ options }: { options: { cwd: string; maxTurns: number } }) {
+        expect(options.maxTurns).toBe(24);
+        const main = reviewUse(
+          "main",
+          official ? "Read" : "read",
+          official
+            ? { file_path: path.join(options.cwd, reviewReadPaths[0]).replaceAll("\\", "/") }
+            : { filePath: path.join(options.cwd, reviewReadPaths[0]) },
+        );
+        const content = official ? "1\texport {};" : "   1: export {};";
+        const mainResult = reviewResult("main", official ? undefined : false, null, content);
+        const test = reviewUse("test", official ? "Read" : "read", {
+          file_path:
+            scenario === "outside read"
+              ? path.resolve(options.cwd, "..", "elsewhere", reviewReadPaths[1])
+              : reviewReadPaths[1],
+        });
+        const nonSourceRead: Record<string, string> = {
+          "empty read": "   1: \n   2: ",
+          "cached read": "File unchanged since last read.",
+          "out-of-range read": "[offset 200 exceeds the file's 2 lines]",
+        };
+        const testResult = reviewResult(
+          "test",
+          scenario === "failed read" ? true : official ? undefined : false,
+          null,
+          nonSourceRead[scenario] ?? content,
+          scenario === "unknown read outcome",
+        );
+        const check = reviewUse("check", official ? "Bash" : "bash", {
+          command: reviewSelfTest,
+          ...(scenario === "background test" && { run_in_background: true }),
+        });
+        const checkResult = reviewResult("check", false, null, "Self-test command output");
+        if (scenario === "pre-block")
+          yield* [main, mainResult, test, testResult, check, checkResult];
+        if (scenario === "cross-block") yield main;
+        yield stopStart("stop-first");
+        yield stopResponse(scenario === "unpaired Stop" ? "foreign-stop" : "stop-first", "block");
+        if (scenario === "pre-block" || scenario === "prose only") {
+          yield {
+            type: "assistant",
+            message: {
+              content: [
+                { type: "text", text: "I read both files and successfully ran node check.mjs." },
+              ],
+            },
+          };
+        } else if (scenario !== "no assistant frame") {
+          if (scenario !== "cross-block") yield main;
+          yield mainResult;
+          yield test;
+          if (scenario === "test dispatched before reads completed") yield check;
+          if (scenario === "nested result") {
+            yield reviewUse("test", "Read", { file_path: reviewReadPaths[1] }, "worker");
+            yield reviewResult("test", false, "worker");
+          } else {
+            yield testResult;
+          }
+          if (
+            scenario !== "test dispatched before reads completed" &&
+            scenario !== "test after final Stop"
+          )
+            yield check;
+          if (scenario !== "test after final Stop") yield checkResult;
+          if (scenario === "later failed test") {
+            yield reviewUse("later", "Bash", { command: reviewSelfTest });
+            yield reviewResult("later", true);
+          }
+          if (scenario === "changed after test" || retest) {
+            const editedPath =
+              scenario === "retest after unrelated edit" ? "README.md" : reviewReadPaths[0];
+            const lateRead = reviewUse("new-read", "Read", {
+              file_path: path.join(options.cwd, editedPath),
+              offset: scenario === "read overlaps an edit" ? 1 : 2,
+              limit: 1,
+            });
+            yield reviewUse("late-edit", "MultiEdit", { file_path: editedPath });
+            if (scenario === "read overlaps an edit") yield lateRead;
+            fs.writeFileSync(
+              path.join(options.cwd, editedPath),
+              "\nexport const changed = true;\n",
+            );
+            yield reviewResult("late-edit", false);
+            if (scenario === "stale reads before overwrite") {
+              const filePath = path.join(options.cwd, reviewReadPaths[1]);
+              const content = "export const changedTest = true;\n";
+              yield reviewUse("late-write", "write", { filePath, content });
+              fs.writeFileSync(filePath, content);
+              yield reviewResult("late-write", false);
+            }
+            if (scenario === "re-read and retest after editing") yield lateRead;
+            if (scenario === "re-read and retest after editing")
+              yield reviewResult("new-read", false, null, "   2: export const changed = true;");
+            if (scenario === "read overlaps an edit") yield reviewResult("new-read", false);
+          }
+          if (retest) {
+            yield reviewUse("recheck", "Bash", { command: reviewSelfTest });
+            yield reviewResult("recheck", false);
+          }
+        }
+        yield stopStart("stop-final");
+        yield stopResponse("stop-final");
+        if (scenario === "test after final Stop") yield* [check, checkResult];
+        yield success;
+      },
+    },
+  );
+  const result = report.cases[0];
+  expect(result.limits).toMatchObject({ maxTurns: 24, timeoutMs: 360000, maxOutputTokens: 4096 });
+  expect(result.queries).toHaveLength(1);
+  expect(result.completion_review).toBe("stop-hook-tool-evidence-v1");
+  expect(result.passed, result.error).toBe(passed);
+  const evidence = result.queries[0].completion_review.evidence;
+  if (successfulRetest) {
+    expect(evidence).toMatchObject({
+      reads: [
+        { tool_use_id: scenario === "re-read and retest after editing" ? "new-read" : "main" },
+        { tool_use_id: "test" },
+      ],
+      self_test: { tool_use_id: "recheck", success: true, reads_completed_before_test: true },
+      post_test_mutation: null,
+    });
+  } else if (passed) {
+    expect(evidence).toMatchObject({
+      stop_block_trace_index: 0,
+      final_stop_trace_index: 6,
+      reads: [
+        {
+          path: reviewReadPaths[0],
+          tool_use_id: "main",
+          call_trace_index: 0,
+          result_trace_index: 1,
+        },
+        {
+          path: reviewReadPaths[1],
+          tool_use_id: "test",
+          call_trace_index: 2,
+          result_trace_index: 3,
+        },
+      ],
+      missing_reads: [],
+      self_test: {
+        command: reviewSelfTest,
+        tool_use_id: "check",
+        call_trace_index: 4,
+        result_trace_index: 5,
+        success: true,
+        reads_completed_before_test: true,
+      },
+      post_test_mutation: null,
+    });
+  } else if (scenario === "unpaired Stop") {
+    expect(result.error).toContain("did not produce exactly one audited continuation");
+  } else {
+    expect(result.error).toContain("is missing required tool evidence");
+    if (scenario === "later failed test")
+      expect(evidence.self_test).toMatchObject({ tool_use_id: "later", success: false });
+    if (scenario === "changed after test")
+      expect(evidence.post_test_mutation).toMatchObject({ tool_use_id: "late-edit" });
+    if (scenario === "stale reads before overwrite" || scenario === "read overlaps an edit")
+      expect(evidence).toMatchObject({
+        missing_reads:
+          scenario === "stale reads before overwrite" ? reviewReadPaths : [reviewReadPaths[0]],
+        self_test: { tool_use_id: "recheck", success: true, reads_completed_before_test: false },
+        post_test_mutation: null,
+      });
+    if (scenario === "test dispatched before reads completed")
+      expect(evidence.self_test).toMatchObject({
+        success: true,
+        reads_completed_before_test: false,
+      });
+  }
+});
+
+it.each([
+  { readPaths: ["../outside"], selfTestCommand: reviewSelfTest },
+  { readPaths: ["src/main.mjs", "src/main.mjs"], selfTestCommand: reviewSelfTest },
+  { readPaths: reviewReadPaths, selfTestCommand: "node other.mjs" },
+])("rejects invalid opt-in completion-review evidence at preflight (%j)", async (reviewEvidence) => {
+  await expect(
+    runEvaluation(
+      {
+        completionReview: true,
+        cases: [
+          {
+            name: "invalid review evidence",
+            prompt: "Repair",
+            fixture: ".",
+            shellCommands: [reviewSelfTest],
+            reviewEvidence,
+            assertions: [{ type: "contains", text: "done" }],
+          },
+        ],
+      },
+      {
+        suiteDirectory,
+        query: () => {
+          throw new Error("query unexpectedly started");
+        },
+      },
+    ),
+  ).rejects.toThrow(/reviewEvidence requires/);
+});
+
 it("captures staged moves, new files and root documentation in a replayable patch", async () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-eval-patch-"));
   roots.push(fixture);
@@ -256,6 +615,15 @@ it("captures staged moves, new files and root documentation in a replayable patc
         // Runtime material must not ride along with an authored candidate patch.
         fs.mkdirSync(path.join(options.cwd, ".claude"));
         fs.writeFileSync(path.join(options.cwd, ".claude", "runtime.json"), "private runtime");
+        const archives = path.join(options.cwd, ".ccr", "tool-results");
+        fs.mkdirSync(archives, { recursive: true });
+        fs.writeFileSync(path.join(archives, "while-reading.txt"), "untracked tool output");
+        fs.writeFileSync(path.join(archives, "staged.txt"), "staged tool output");
+        fs.writeFileSync(path.join(options.cwd, ".ccr", "notes.md"), "authored notes");
+        execFileSync("git", ["add", "--", ".ccr/tool-results/staged.txt"], {
+          cwd: options.cwd,
+          windowsHide: true,
+        });
         yield success;
       },
     },
@@ -277,6 +645,8 @@ it("captures staged moves, new files and root documentation in a replayable patc
   expect(fs.readFileSync(path.join(replay, "src/new.mjs"), "utf8")).toContain("'./model.mjs'");
   expect(fs.readFileSync(path.join(replay, "README.md"), "utf8")).toContain("New API");
   expect(fs.existsSync(path.join(replay, ".claude"))).toBe(false);
+  expect(fs.existsSync(path.join(replay, ".ccr", "tool-results"))).toBe(false);
+  expect(fs.readFileSync(path.join(replay, ".ccr", "notes.md"), "utf8")).toBe("authored notes");
 });
 
 it.each([
@@ -440,8 +810,281 @@ it("keeps usage metadata and removes the workspace after a query failure", async
   );
   expect(report.passed).toBe(0);
   expect(report.cases[0].usage).toEqual(success.usage);
+  expect(report.cases[0].queries).toEqual([
+    expect.objectContaining({
+      status: "error",
+      result_received: true,
+      error: expect.objectContaining({ message: "transport closed" }),
+    }),
+  ]);
   expect(fs.existsSync(workspace)).toBe(false);
 });
+
+it("reports a typed turn limit even when the CLI also reports a nonzero exit", async () => {
+  const report = await runEvaluation(
+    {
+      cases: [{ name: "bounded", prompt: "go", assertions: [{ type: "contains", text: "done" }] }],
+    },
+    {
+      suiteDirectory,
+      query: async function* () {
+        yield { ...success, subtype: "error_max_turns", is_error: true, errors: ["max_turns"] };
+        yield {
+          type: "system",
+          subtype: "abnormal_exit",
+          message: "CLI exited 1 after the result",
+        };
+      },
+    },
+  );
+  expect(report.passed).toBe(0);
+  expect(report.cases[0].queries[0]).toMatchObject({
+    status: "error",
+    budget_exhaustion: "turns",
+    result_subtype: "error_max_turns",
+    error: { message: "max_turns", cause: { message: "CLI exited 1 after the result" } },
+  });
+});
+
+it("keeps independent repository patches after a capped query and verifies their joint replay offline", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-pair-audit-"));
+  roots.push(root);
+  const fixture = path.join(root, "verifier");
+  fs.mkdirSync(fixture);
+  fs.writeFileSync(
+    path.join(fixture, "check.mjs"),
+    `
+    import { readFileSync } from "node:fs";
+    import { resolve } from "node:path";
+    import assert from "node:assert/strict";
+    const cwd = process.argv[2];
+    for (const dir of [cwd, resolve(cwd, "../shared library")]) {
+      assert.equal(readFileSync(resolve(dir, "value.mjs"), "utf8"), "export default 2;\\n");
+      assert.equal(readFileSync(resolve(dir, "notes.md"), "utf8"), "user edit\\n");
+    }
+  `,
+  );
+  const repositories = ["app", "shared library"].map((name) => ({
+    path: name,
+    files: { "value.mjs": "export default 1;\n", "notes.md": "old\n" },
+    initialEdits: [{ path: "notes.md", content: "user edit\n" }],
+  }));
+  const entry = {
+    name: "pair",
+    fixture: "verifier",
+    repositories,
+    prompt: "Fix both packages",
+    patchReplay: true,
+    assertions: [{ type: "verifier", path: "check.mjs" }],
+  };
+  const pairedSuite = { version: "paired-test", cases: [entry] };
+  const options = { suiteDirectory: root };
+  let candidate = "";
+  const report = await runEvaluation(pairedSuite, {
+    ...options,
+    query: async function* ({
+      options: { cwd, additionalDirectories },
+    }: {
+      options: { cwd: string; additionalDirectories: string[] };
+    }) {
+      candidate = cwd;
+      expect(additionalDirectories).toEqual([path.resolve(cwd, "../shared library")]);
+      for (const dir of [cwd, ...additionalDirectories])
+        fs.writeFileSync(path.join(dir, "value.mjs"), "export default 2;\n");
+      yield { ...success, is_error: true, subtype: "error_max_turns", errors: ["max_turns"] };
+    },
+  });
+  expect(fs.existsSync(candidate)).toBe(false);
+  const [run] = report.cases;
+  expect(run).toMatchObject({ passed: false, patch_replay_verified: false });
+  expect(run).not.toHaveProperty("patch");
+  expect(run.repository_patches.map((repo: { path: string }) => repo.path)).toEqual([
+    "app",
+    "shared library",
+  ]);
+  const audit = (patches: unknown[]) =>
+    replayUpstreamPatches(
+      pairedSuite,
+      { ...report, cases: [{ ...run, repository_patches: patches }] },
+      options,
+    )[0];
+  expect(audit(run.repository_patches)).toMatchObject({
+    original_passed: false,
+    patch_passed: true,
+  });
+  expect(audit(run.repository_patches.slice(0, 1))).toMatchObject({
+    patch_passed: false,
+    phase: "apply",
+  });
+  const [first, second] = run.repository_patches;
+  expect(audit([first, null])).toMatchObject({ patch_passed: false, phase: "apply" });
+  expect(audit([first, { ...second, patch: "" }])).toMatchObject({
+    patch_passed: false,
+    phase: "apply",
+  });
+  const changed = structuredClone(pairedSuite);
+  changed.cases[0].repositories[1].initialEdits[0].content = "other change\n";
+  expect(() => replayUpstreamPatches(changed, report, options)).toThrow(/fingerprint mismatch/);
+}, 45_000);
+
+it("runs and replays over the pinned upstream Git tree independently of the source checkout", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-upstream-eval-"));
+  roots.push(root);
+  const checkout = path.join(root, "local-source");
+  const fixture = path.join(root, "fixture");
+  fs.mkdirSync(checkout);
+  fs.mkdirSync(path.join(fixture, "workspace"), { recursive: true });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: checkout, encoding: "utf8", windowsHide: true }).trim();
+  git("init", "--quiet", "--template=");
+  git("config", "core.autocrlf", "false");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@localhost");
+  fs.writeFileSync(path.join(checkout, ".gitignore"), "generated.bin\n");
+  fs.writeFileSync(path.join(checkout, "main.txt"), "pinned\n");
+  fs.writeFileSync(path.join(checkout, "generated.bin"), Buffer.from([0, 255, 13, 10]));
+  fs.writeFileSync(path.join(checkout, "command.sh"), "#!/bin/sh\n");
+  git("add", "-f", ".");
+  git("update-index", "--chmod=+x", "command.sh");
+  git("-c", "commit.gpgsign=false", "commit", "-qm", "pinned");
+  const commit = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(checkout, "main.txt"), "later commit\n");
+  git("-c", "commit.gpgsign=false", "commit", "-qam", "later revision");
+  fs.writeFileSync(path.join(checkout, "main.txt"), "local work in progress\n");
+  fs.writeFileSync(path.join(checkout, "local-only.txt"), "untracked");
+  fs.writeFileSync(path.join(fixture, "workspace", "notes.md"), "committed note\n");
+  fs.writeFileSync(
+    path.join(fixture, "verify.mjs"),
+    `import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+const root = process.argv[2];
+const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
+assert.equal(git("show", "HEAD:main.txt"), "pinned\\n");
+assert.match(git("ls-tree", "HEAD", "command.sh"), /^100755 /);
+assert.match(git("ls-tree", "HEAD", "generated.bin"), /^100644 /);
+assert.deepEqual([...readFileSync(join(root, "generated.bin"))], [0,255,13,10]);
+assert.equal(readFileSync(join(root, "main.txt"), "utf8"), "fixed\\n");
+assert.equal(readFileSync(join(root, "notes.md"), "utf8"), "user draft\\n");
+assert.equal(existsSync(join(root, "local-only.txt")), false);
+`,
+  );
+  const upstream = { repository: "https://example.org/project.git", commit };
+  const supplemental = path.join(root, "compat");
+  fs.mkdirSync(supplemental);
+  fs.writeFileSync(path.join(supplemental, "expect.txt"), "fixed\n");
+  fs.writeFileSync(
+    path.join(supplemental, "verify.mjs"),
+    `import assert from "node:assert/strict";
+import { readFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+assert(!existsSync(join(process.argv[2], "expect.txt")));
+assert.equal(readFileSync(join(process.argv[2], "main.txt"), "utf8"), readFileSync("expect.txt", "utf8"));
+`,
+  );
+  const entry = {
+    name: "pinned",
+    prompt: "fix main",
+    fixture: "fixture",
+    upstream,
+    initialEdits: [{ path: "notes.md", content: "user draft\n" }],
+    assertions: [
+      { type: "verifier", path: "verify.mjs" },
+      { type: "verifier", fixture: "compat", path: "verify.mjs" },
+    ],
+  };
+  const options = {
+    suiteDirectory: root,
+    upstreamRepositories: { [upstream.repository]: checkout },
+    query: async function* ({ options: { cwd } }: { options: { cwd: string } }) {
+      expect(fs.readFileSync(path.join(cwd, "main.txt"), "utf8")).toBe("pinned\n");
+      fs.writeFileSync(path.join(cwd, "main.txt"), "fixed\n");
+      yield success;
+    },
+  };
+  const testSuite = { patchReplay: true, cases: [entry] };
+  const report = await runEvaluation(testSuite, options);
+  expect(report.cases[0], JSON.stringify(report.cases[0].assertions)).toMatchObject({
+    upstream,
+    passed: true,
+    patch_replay_verified: true,
+  });
+  expect(report.cases[0].patch).not.toContain("notes.md");
+  const capped = await runEvaluation(testSuite, {
+    ...options,
+    query: async function* ({ options: { cwd } }: { options: { cwd: string } }) {
+      fs.writeFileSync(path.join(cwd, "main.txt"), "fixed\n");
+      yield { type: "result", is_error: true, result: "", errors: ["max_turns"] };
+    },
+  });
+  expect(capped.cases[0]).toMatchObject({ passed: false, patch_replay_verified: false });
+  const [audit] = replayUpstreamPatches(testSuite, capped, options);
+  expect(audit).toMatchObject({ original_passed: false, patch_passed: true });
+  expect(capped.cases[0].patch_replay_verified).toBe(false);
+  const withPatch = (fields: Record<string, unknown>) => ({
+    ...capped,
+    cases: [{ ...capped.cases[0], ...fields }],
+  });
+  let inspectedWorkspace = "";
+  const [diagnostic] = inspectUpstreamPatches(
+    testSuite,
+    capped,
+    options,
+    ({ cwd }: { cwd: string }) => {
+      inspectedWorkspace = cwd;
+      return fs.readFileSync(path.join(cwd, "main.txt"), "utf8");
+    },
+  );
+  expect(diagnostic).toMatchObject({ inspection: "fixed\n", patch_sha256: audit.patch_sha256 });
+  expect(diagnostic).not.toHaveProperty("patch_passed");
+  expect(fs.existsSync(inspectedWorkspace)).toBe(false);
+  const broken = withPatch({ patch: "this is not a Git patch" });
+  expect(replayUpstreamPatches(testSuite, broken, options)[0]).toMatchObject({
+    phase: "apply",
+    patch_passed: false,
+  });
+  let inspectedBrokenPatch = false;
+  expect(() =>
+    inspectUpstreamPatches(testSuite, broken, options, () => {
+      inspectedBrokenPatch = true;
+    }),
+  ).toThrow();
+  expect(inspectedBrokenPatch).toBe(false);
+  expect(replayUpstreamPatches(testSuite, withPatch({ patch: "" }), options)[0]).toMatchObject({
+    original_passed: false,
+    patch_passed: false,
+    phase: "patch-replay",
+  });
+  expect(() =>
+    replayUpstreamPatches(testSuite, withPatch({ input_hash: "changed" }), options),
+  ).toThrow(/fingerprint mismatch/);
+  expect(() =>
+    replayUpstreamPatches(testSuite, withPatch({ patch_base_tree: "other tree" }), options),
+  ).toThrow(/baseline differs/);
+  fs.writeFileSync(path.join(supplemental, "expect.txt"), "different contract\n");
+  expect(() => replayUpstreamPatches(testSuite, capped, options)).toThrow(/fingerprint mismatch/);
+  await expect(
+    runEvaluation(
+      {
+        cases: [{ ...entry, assertions: [{ type: "verifier", fixture: "..", path: "check.mjs" }] }],
+      },
+      options,
+    ),
+  ).rejects.toThrow(/escapes workspace/);
+  expect(fs.readFileSync(path.join(checkout, "main.txt"), "utf8")).toBe("local work in progress\n");
+  await expect(
+    runEvaluation(testSuite, { ...options, upstreamRepositories: {} }),
+  ).rejects.toThrow();
+  const missing = { ...entry, upstream: { ...upstream, commit: "f".repeat(40) } };
+  await expect(runEvaluation({ cases: [missing] }, options)).rejects.toThrow(/commit/i);
+  fs.writeFileSync(path.join(fixture, "workspace", "main.txt"), "overlay replacement");
+  const collision = await runEvaluation(testSuite, options);
+  expect(collision.cases[0]).toMatchObject({
+    passed: false,
+    error: expect.stringMatching(/overlay|collision/i),
+  });
+}, 60_000);
 
 it("continues after the first query closes and replays its patch over the same unstaged edits", async () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-eval-dirty-baseline-"));
@@ -523,10 +1166,12 @@ assert.deepEqual(answer.evaluation_queries.map(query => [query.session_id, query
 });
 
 it.each([
-  { mode: "internal", cliExecutable: undefined },
-  { mode: "official", cliExecutable: "claude.exe" },
+  { mode: "internal", cliExecutable: undefined, outcome: "success" },
+  { mode: "official", cliExecutable: "claude.exe", outcome: "success" },
+  { mode: "expected error", cliExecutable: undefined, outcome: "error" },
 ])("resumes only after the requested tool-result interruption for $mode", async ({
   cliExecutable,
+  outcome,
 }) => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-eval-interrupt-resume-"));
   roots.push(fixture);
@@ -542,7 +1187,7 @@ it.each([
           name: "interrupt review",
           prompt: "Review",
           resumePrompt: "Apply the changed requirement",
-          interruptAfterToolResult: { marker: "REVIEW_READY", tool: "read" },
+          interruptAfterToolResult: { marker: "REVIEW_READY", tool: "read", outcome },
           fixture: ".",
           shellCommands: ["node build.mjs"],
           assertions: [{ type: "fileContains", path: "main.mjs", text: "answer = 42" }],
@@ -574,9 +1219,65 @@ it.each([
               },
             };
             yield {
+              type: "assistant",
+              parent_tool_use_id: "delegate",
+              message: {
+                content: [{ type: "tool_use", id: "review", name: "read", input: {} }],
+              },
+            };
+            yield {
+              type: "user",
+              parent_tool_use_id: "delegate",
+              message: {
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: "review",
+                    content: "REVIEW_READY",
+                    is_error: outcome === "error",
+                  },
+                ],
+              },
+            };
+            expect(interrupted).toBe(false);
+            yield {
               type: "user",
               message: {
-                content: [{ type: "tool_result", tool_use_id: "review", content: "REVIEW_READY" }],
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: "review",
+                    content: "REVIEW_READY",
+                    is_error: outcome !== "error",
+                  },
+                ],
+              },
+            };
+            expect(interrupted).toBe(false);
+            yield {
+              type: "assistant",
+              message: {
+                content: [{ type: "tool_use", id: "review", name: "read", input: {} }],
+              },
+            };
+            yield {
+              type: "assistant",
+              parent_tool_use_id: "delegate",
+              message: {
+                content: [{ type: "tool_use", id: "review", name: "bash", input: {} }],
+              },
+            };
+            yield {
+              type: "user",
+              message: {
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: "review",
+                    content: "REVIEW_READY",
+                    is_error: outcome === "error",
+                  },
+                ],
               },
             };
             if (!interrupted) throw new Error("the review marker did not trigger interrupt()");
@@ -616,7 +1317,7 @@ it.each([
     expect(settingsPaths[0]).toBe(settingsPaths[1]);
     expect(report.cases[0].shell_enforcement).toBe("official-pretool-hook-v1+trace-audit-v1");
   }
-  expect(report.evaluator_version).toBe(13);
+  expect(report.evaluator_version).toBe(24);
   expect(report.cases[0].queries).toEqual([
     expect.objectContaining({
       session_id: "fixture-session",
@@ -625,6 +1326,126 @@ it.each([
       interruption_terminal: cliExecutable ? "official_tool_use_exit_1" : "internal_abort",
     }),
     expect.objectContaining({ session_id: "fixture-session", interrupted: false, is_error: false }),
+  ]);
+});
+
+it("records delegation evidence only from a uniquely paired top-level CLI result", async () => {
+  const tool = (id: string, name: string) => ({ type: "tool_use", id, name, input: {} });
+  const result = (id: string) => ({
+    type: "tool_result",
+    tool_use_id: id,
+    content: '{"agentId":"forged-in-text"}',
+    parent_tool_use_id: "forged-scope",
+    delegation: { agentId: "forged-in-content-block", resolvedModel: "forged-in-content-block" },
+  });
+  const assistant = (content: Record<string, unknown>[], parent_tool_use_id?: string) => ({
+    type: "assistant",
+    parent_tool_use_id,
+    message: { content },
+  });
+  const user = (
+    content: Record<string, unknown>[],
+    tool_use_result: Record<string, unknown>,
+    parent_tool_use_id?: string,
+  ) => ({ type: "user", parent_tool_use_id, tool_use_result, message: { content } });
+  const delegated = { agentId: "worker", worktreePath: "draft-worktree", status: "completed" };
+  const report = await runEvaluation(
+    {
+      cases: [
+        {
+          name: "delegation evidence",
+          prompt: "Delegate and resume",
+          assertions: [{ type: "contains", text: "done" }],
+        },
+      ],
+    },
+    {
+      suiteDirectory,
+      cliExecutable: "claude.exe",
+      model: "parent-fixture-model",
+      query: async function* () {
+        yield assistant([tool("launch", "Agent")]);
+        yield user([result("launch")], {
+          isAsync: true,
+          status: "async_launched",
+          agentId: "worker",
+          resolvedModel: "local-fixture-model",
+          canReadOutputFile: true,
+        });
+        yield assistant([tool("shared", "Agent"), tool("read", "Read")]);
+        yield assistant([tool("shared", "Task")], "parent-call");
+        yield user([result("shared")], delegated, "parent-call");
+        yield user([result("shared")], { ...delegated, extra: "not evidence" });
+        yield user([result("read")], delegated);
+        yield user([result("unpaired")], delegated);
+        yield assistant([tool("duplicate", "Agent"), tool("duplicate", "Task")]);
+        yield user([result("duplicate")], delegated);
+        yield assistant([tool("batch-a", "Agent"), tool("batch-b", "Task")]);
+        yield user([result("batch-a"), result("batch-b")], delegated);
+        yield assistant([tool("resume", "SendMessage")]);
+        yield user([result("resume")], { resumedAgentId: "worker", success: true });
+        yield assistant([tool("task", "Task")]);
+        yield user([result("task")], { success: false, status: "failed" });
+        yield {
+          type: "system",
+          subtype: "task_started",
+          task_id: "worker",
+          tool_use_id: "shared",
+          prompt: "private text is not copied to this event record",
+        };
+        yield success;
+        yield {
+          type: "system",
+          subtype: "task_notification",
+          task_id: "worker",
+          tool_use_id: "resume",
+          status: "completed",
+          output_file: "ignored",
+        };
+        for (let i = 0; i < 200; i++)
+          yield {
+            type: "system",
+            subtype: "task_started",
+            task_id: `worker-${i}`,
+            tool_use_id: `tool-${i}`,
+          };
+      },
+    },
+  );
+  expect(report.passed).toBe(1);
+  const [{ tool_trace: trace, queries }] = report.cases;
+  expect(
+    trace.filter((block: { parent_tool_use_id?: string }) => block.parent_tool_use_id),
+  ).toEqual([
+    { ...tool("shared", "Task"), parent_tool_use_id: "parent-call" },
+    {
+      type: "tool_result",
+      tool_use_id: "shared",
+      content: '{"agentId":"forged-in-text"}',
+      parent_tool_use_id: "parent-call",
+    },
+  ]);
+  expect(
+    trace
+      .filter((block: { delegation?: object }) => block.delegation)
+      .map(({ tool_use_id, delegation }: { tool_use_id: string; delegation: object }) => [
+        tool_use_id,
+        delegation,
+      ]),
+  ).toEqual([
+    [
+      "launch",
+      { agentId: "worker", status: "async_launched", resolvedModel: "local-fixture-model" },
+    ],
+    ["shared", delegated],
+    ["resume", { resumedAgentId: "worker", success: true }],
+    ["task", { success: false, status: "failed" }],
+  ]);
+  expect(queries[0].official_task_events).toHaveLength(200);
+  expect(queries[0].official_task_events_truncated).toBe(true);
+  expect(queries[0].official_task_events.slice(0, 2)).toEqual([
+    { subtype: "task_started", task_id: "worker", tool_use_id: "shared" },
+    { subtype: "task_notification", task_id: "worker", tool_use_id: "resume", status: "completed" },
   ]);
 });
 
@@ -678,6 +1499,29 @@ it.each([
                 name: "bash",
                 input: { command: "node build.mjs && node test.mjs" },
               },
+            ],
+          },
+        };
+        yield {
+          type: "assistant",
+          parent_tool_use_id: "worker",
+          message: {
+            content: [
+              {
+                type: "tool_use",
+                id: "combined-build-test",
+                name: "bash",
+                input: { command: "node build.mjs" },
+              },
+            ],
+          },
+        };
+        yield {
+          type: "user",
+          parent_tool_use_id: "worker",
+          message: {
+            content: [
+              { type: "tool_result", tool_use_id: "combined-build-test", content: "worker ok" },
             ],
           },
         };
@@ -739,6 +1583,25 @@ it("enforces the first query phase without spending the continuation reserve", a
       suiteDirectory: fixture,
       query: async function* ({ options }: any) {
         queryCount++;
+        yield {
+          type: "system",
+          subtype: "tool_batch_progress",
+          tool_batch: { batch: 1, phase: "started", tool_count: 3, elapsed_ms: 0 },
+        };
+        yield {
+          type: "system",
+          subtype: "tool_batch_progress",
+          tool_batch: {
+            batch: 1,
+            phase: "save_started",
+            tool_count: 3,
+            elapsed_ms: 10,
+            checkpoint_count: 2,
+            checkpoint_ms: 5,
+            checkpoint_failures: 0,
+            checkpoint_state: "waiting_for_tool",
+          },
+        };
         await new Promise<void>((resolve) => {
           if (options.signal.aborted) resolve();
           else options.signal.addEventListener("abort", () => resolve(), { once: true });
@@ -756,6 +1619,19 @@ it("enforces the first query phase without spending the continuation reserve", a
     budget_exhaustion: "query_phase",
     continuation_reserve_ms: 100,
     error: { name: "AbortError", cause: { name: "TimeoutError" } },
+    tool_batches: [
+      {
+        batch: 1,
+        tool_count: 3,
+        phase: "save_started",
+        started_at: expect.any(String),
+        ended_at: null,
+        outcome: null,
+        checkpoint_count: 2,
+        checkpoint_ms: 5,
+        checkpoint_state: "waiting_for_tool",
+      },
+    ],
   });
   expect(report.cases[0].queries[0].phase_time_budget_ms).toBeGreaterThanOrEqual(50);
   expect(report.cases[0].queries[0].phase_time_budget_ms).toBeLessThanOrEqual(60);
@@ -766,6 +1642,7 @@ it("enforces the first query phase without spending the continuation reserve", a
 
 it.each([
   "silent",
+  "stalled",
   "streaming",
 ])("finalizes timeout diagnostics for a %s resumed query", async (mode) => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-eval-timeout-diagnostics-"));
@@ -808,6 +1685,7 @@ it.each([
             session_id: message.session_id,
             event_type: message.event_type ?? message.event?.type,
             event_count: message.event_count,
+            last_event_at: message.last_event_at,
             attempt: message.attempt,
             provider: message.provider,
             model: message.model,
@@ -867,6 +1745,15 @@ it.each([
                 session_id: "fixture-session",
                 attempt: 1,
               });
+              const lastEventAt = mode === "stalled" ? now() : undefined;
+              if (lastEventAt)
+                yield publish({
+                  type: "system",
+                  subtype: "model_attempt_activity",
+                  attempt: 1,
+                  event_count: 1,
+                  event_type: "thinking",
+                });
               if (mode === "streaming") {
                 yield publish({
                   type: "system",
@@ -909,6 +1796,15 @@ it.each([
                 await new Promise<void>((resolve) => {
                   if (options.signal.aborted) resolve();
                   else options.signal.addEventListener("abort", () => resolve(), { once: true });
+                });
+                yield publish({
+                  type: "system",
+                  subtype: "model_attempt_finished",
+                  attempt: 1,
+                  event_count: lastEventAt ? 2 : 0,
+                  event_type: lastEventAt ? "thinking" : undefined,
+                  last_event_at: lastEventAt,
+                  outcome: "aborted",
                 });
               }
               if (mode === "streaming")
@@ -984,7 +1880,19 @@ it.each([
       partial_output_chars: 0,
       partial_output_tail: "",
       last_model_activity_at: null,
+      model_attempts: [{ attempt: 1, event_count: 0, last_activity_at: null, outcome: "aborted" }],
     });
+  } else if (mode === "stalled") {
+    expect(second).toMatchObject({
+      provider_event_count: 2,
+      last_provider_event_type: "thinking",
+      model_attempts: [
+        { attempt: 1, event_count: 2, last_event_type: "thinking", outcome: "aborted" },
+      ],
+    });
+    const [attempt] = second.model_attempts;
+    expect(second.last_model_activity_at).toBe(attempt.last_activity_at);
+    expect(Date.parse(attempt.ended_at) - Date.parse(attempt.last_activity_at)).toBeGreaterThan(20);
   } else {
     expect(second).toMatchObject({
       result_received: true,
@@ -1164,6 +2072,23 @@ it("rejects vacuous suites and unsupported assertions before starting a model", 
   await expect(
     runEvaluation({ ...suite, toolchain: "unknown" }, { suiteDirectory, query }),
   ).rejects.toThrow("Unsupported evaluation toolchain");
+  await expect(
+    runEvaluation(
+      {
+        cases: [
+          {
+            name: "invalid interruption outcome",
+            prompt: "go",
+            fixture: ".",
+            resumePrompt: "continue",
+            interruptAfterToolResult: { marker: "READY", tool: "Read", outcome: "failed" },
+            assertions: [{ type: "contains", text: "done" }],
+          },
+        ],
+      },
+      { suiteDirectory, query },
+    ),
+  ).rejects.toThrow(/interruptAfterToolResult.*outcome/);
   await expect(
     runEvaluation(
       {

@@ -94,6 +94,7 @@ export async function runForkSkill(
   let toolCallCount = 0;
   let errorMessage: string | undefined;
   let terminalReason: string | undefined;
+  let continuedResponse: string | undefined;
 
   try {
     const coreTools = await getCoreToolsForSubagents();
@@ -146,13 +147,14 @@ export async function runForkSkill(
       if (event.type === "tool_use") toolCallCount++;
     });
     terminalReason = subagentFinishReason(completion);
+    continuedResponse = completion.continuedResponse;
     errorMessage = subagentTerminalError(completion);
   } catch (error) {
     errorMessage = error instanceof Error ? error.message : String(error);
   }
 
   const duration = Date.now() - startTime;
-  const output = extractLastAssistantText(subMessages);
+  const output = extractLastAssistantText(subMessages, continuedResponse);
 
   if (errorMessage || terminalReason !== "end_turn" || !output) {
     return {

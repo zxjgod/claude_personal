@@ -298,6 +298,36 @@ try {
   await new Promise(resolve => server.close(resolve));
 }`,
     ]);
+    phase = "settings-plugin-coding";
+    const ecosystemEnv = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) =>
+        /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TMP|TEMP|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|LANG)$/i.test(
+          name,
+        ),
+      ),
+    );
+    const managedSettings = join(temporary, "ecosystem-managed-settings.json");
+    writeFileSync(managedSettings, "{}");
+    process.stdout.write(
+      execFileSync(
+        process.execPath,
+        [join(root, "scripts/package-ecosystem-smoke.mjs"), unpacked, temporary],
+        {
+          ...options,
+          cwd: unpacked,
+          env: {
+            ...ecosystemEnv,
+            WORKSPACE_ROOT: join(temporary, "ecosystem-project"),
+            CCR_USER_CONFIG_DIR: join(temporary, "ecosystem-user"),
+            CCR_MANAGED_SETTINGS: managedSettings,
+            CCR_TRUST_STORE: join(temporary, "ecosystem-trust.json"),
+            CCR_AUTO_MEMORY_EXTRACT: "0",
+            NO_COLOR: "1",
+          },
+          timeout: 30000,
+        },
+      ),
+    );
     phase = "python-sdk-client";
     const python = process.platform === "win32" ? "python" : "python3";
     if (spawnSync(python, ["--version"], { windowsHide: true }).status === 0) {

@@ -280,7 +280,7 @@ function bindPersistentTeamTurns(file: string, sessionId: string): void {
         baseline.set(agent.id, teamRevision(running));
         rememberTeam(file, baseline);
 
-        const saveTurn = (messages?: Message[]) =>
+        const saveTurn = (messages: Message[] | undefined, releaseOwner: boolean) =>
           withFileLock(file, () => {
             const latest = readRuntime(file);
             if (!latest) throw new Error("Team turn snapshot is unavailable");
@@ -308,7 +308,7 @@ function bindPersistentTeamTurns(file: string, sessionId: string): void {
                 }
               } else if (!messages) latestMembers.delete(agent.id);
             }
-            if (!messages) latestOwners.delete(agent.id);
+            if (releaseOwner) latestOwners.delete(agent.id);
             atomicWriteFile(
               file,
               serialize({
@@ -325,7 +325,8 @@ function bindPersistentTeamTurns(file: string, sessionId: string): void {
           });
         return {
           member,
-          checkpoint: saveTurn,
+          checkpoint: (messages) => saveTurn(messages, false),
+          checkpointTerminal: () => saveTurn(undefined, false),
           watchStop: (stop) => {
             let seen: string | undefined;
             const check = () => {
@@ -349,7 +350,7 @@ function bindPersistentTeamTurns(file: string, sessionId: string): void {
             check();
             return () => clearInterval(timer);
           },
-          finish: () => saveTurn(),
+          finish: () => saveTurn(undefined, true),
         };
       }),
   });

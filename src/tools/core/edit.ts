@@ -8,7 +8,7 @@ import { z } from "zod";
 import { recordChange } from "../../change-tracker.js";
 import { withCheckpointedFileEdit } from "../../checkpoint.js";
 import { checkDangerousPattern, isBlockedPath } from "../../permissions.js";
-import { checkReadBeforeEdit, refreshRead } from "../../read-tracker.js";
+import { checkReadBeforeEdit } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
 import { invalidateToolWritableScopes } from "../../utils/fs-cache.js";
 import { buildTool } from "../registry.js";
@@ -20,15 +20,180 @@ import {
 } from "../utils/diff.js";
 import { relForDisplay, resolveInWorkspace, statMtimeMs } from "../utils/path.js";
 
+const EditPositionSchema = z.strictObject({
+  line: z.number().int().min(1).describe("1-based line number where old_string begins"),
+  column: z.number().int().min(1).describe("1-based UTF-16 column where old_string begins"),
+});
+
+type EditPosition = z.infer<typeof EditPositionSchema>;
+interface EditChange {
+  old_string: string;
+  new_string: string;
+  replace_all?: boolean;
+  position?: EditPosition;
+}
+
+function locatePosition(content: string, position: EditPosition) {
+  const { line, column } = position;
+  if (!Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(column) || column < 1)
+    return undefined;
+  let lineStart = 0;
+  let lineNumber = 1;
+  let newline = content.indexOf("\n");
+  while (lineNumber < line && newline !== -1) {
+    lineStart = newline + 1;
+    lineNumber++;
+    newline = content.indexOf("\n", lineStart);
+  }
+  let end = newline < 0 ? content.length : newline;
+  if (end > lineStart && content[end - 1] === "\r") end--;
+  const index = lineStart + column - 1;
+  return {
+    line: lineNumber,
+    lineStart,
+    anchor: Math.min(index, end),
+    index: lineNumber === line && index <= end ? index : undefined,
+  };
+}
+
+function splitsCharacter(content: string, index: number): boolean {
+  // UTF-8 decoding produces paired surrogates, so a low surrogate is inside a character.
+  const codeUnit = content.charCodeAt(index);
+  return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
+const POSITION_HINT_COUNT = 3;
+const POSITION_HINT_RADIUS = 32 * 1024;
+
+function nearbyMatchPositions(
+  content: string,
+  oldString: string,
+  location: NonNullable<ReturnType<typeof locatePosition>>,
+): string[] {
+  const { anchor, line, lineStart } = location;
+  let start = Math.max(0, anchor - POSITION_HINT_RADIUS);
+  const end = Math.min(content.length, anchor + POSITION_HINT_RADIUS);
+  if (oldString.length > end - start) return [];
+  // Ignore a partial preceding line rather than scanning outside the window for its column.
+  if (start > 0 && start < lineStart && content[start - 1] !== "\n")
+    start = content.indexOf("\n", start) + 1;
+  const text = content.slice(start, end);
+  const center = anchor - start;
+  const patterns = [oldString];
+  if (oldString.includes("\n") && !oldString.includes("\r") && text.includes("\r\n"))
+    patterns.push(oldString.replace(/\n/g, "\r\n"));
+
+  const hits = new Set<number>();
+  for (const pattern of patterns) {
+    let left = text.lastIndexOf(pattern, center);
+    let right = text.indexOf(pattern, center + 1);
+    for (let step = 0; step < POSITION_HINT_COUNT && (left >= 0 || right >= 0); step++) {
+      for (const offset of [left, right]) {
+        if (offset < 0) continue;
+        const index = start + offset;
+        if (splitsCharacter(content, index) || splitsCharacter(content, index + pattern.length))
+          continue;
+        if (content[index] === "\n" && content[index - 1] === "\r") continue;
+        hits.add(offset);
+      }
+      if (left >= 0) left = left === 0 ? -1 : text.lastIndexOf(pattern, left - 1);
+      if (right >= 0) right = text.indexOf(pattern, right + 1);
+    }
+  }
+  if (hits.size === 0) return [];
+
+  let firstLine = line;
+  for (let offset = text.indexOf("\n"); offset >= 0 && start + offset < lineStart; ) {
+    firstLine--;
+    offset = text.indexOf("\n", offset + 1);
+  }
+  return [...hits]
+    .sort((a, b) => Math.abs(a - center) - Math.abs(b - center) || a - b)
+    .slice(0, POSITION_HINT_COUNT)
+    .map((offset) => {
+      let matchLine = firstLine;
+      let matchLineStart = Math.min(start, lineStart);
+      for (let newline = text.indexOf("\n"); newline >= 0 && newline < offset; ) {
+        matchLine++;
+        matchLineStart = start + newline + 1;
+        newline = text.indexOf("\n", newline + 1);
+      }
+      return `(line ${matchLine}, column ${start + offset - matchLineStart + 1})`;
+    });
+}
+
+function positionMismatch(
+  content: string,
+  oldString: string,
+  error: string,
+  location?: NonNullable<ReturnType<typeof locatePosition>>,
+) {
+  const matches = location && nearbyMatchPositions(content, oldString, location);
+  return {
+    error: matches?.length
+      ? `${error} Nearby exact matches for old_string (1-based UTF-16): ${matches.join(", ")}. Choose the intended match before retrying.`
+      : `${error} Re-read that location before editing.`,
+  };
+}
+
+function selectEdit(
+  content: string,
+  change: EditChange,
+): { oldStr: string; newStr: string; index: number; count: number } | { error: string } {
+  const { position, old_string, new_string } = change;
+  if (!old_string) return { error: "old_string must not be empty." };
+  if (position !== undefined) {
+    if (change.replace_all === true) return { error: "position cannot be used with replace_all." };
+    const positioned = locatePosition(content, position);
+    const index = positioned?.index;
+    const location = `line ${position.line}, column ${position.column}`;
+    if (index === undefined)
+      return positionMismatch(
+        content,
+        old_string,
+        `The position at ${location} is outside the file.`,
+        positioned,
+      );
+    if (splitsCharacter(content, index))
+      return { error: `The position at ${location} splits a character.` };
+    const pair = crlfTolerantPair(content, old_string, new_string, index);
+    if (!content.startsWith(pair.oldStr, index))
+      return positionMismatch(
+        content,
+        old_string,
+        `old_string does not match at ${location}.`,
+        positioned,
+      );
+    if (splitsCharacter(content, index + pair.oldStr.length))
+      return { error: `old_string ends inside a character in the match at ${location}.` };
+    return { ...pair, index, count: 1 };
+  }
+
+  const pair = crlfTolerantPair(content, old_string, new_string);
+  const index = content.indexOf(pair.oldStr);
+  let count = 0;
+  for (
+    let found = index;
+    found >= 0;
+    found = content.indexOf(pair.oldStr, found + pair.oldStr.length)
+  ) {
+    count++;
+  }
+  return { ...pair, index, count };
+}
+
 const EditSchema = z.strictObject({
   filePath: z.string().describe("The absolute path to the file to edit"),
   old_string: z
     .string()
     .min(1, "old_string must not be empty")
     .describe(
-      "The text to replace. Must match EXACTLY including whitespace and indentation. If not unique, add more surrounding context lines.",
+      "The exact text to replace. If not unique, provide its position or more surrounding context.",
     ),
   new_string: z.string().describe("The text to replace it with. Use empty string to delete."),
+  position: EditPositionSchema.optional().describe(
+    "Edit a match only at this starting line and column. Omit replace_all.",
+  ),
   replace_all: z
     .boolean()
     .optional()
@@ -43,11 +208,16 @@ export const EditTool: Tool = buildTool({
   promptDescription:
     "Make precise edits using search/replace. " +
     "IMPORTANT: old_string must match EXACTLY including whitespace and indentation. " +
-    "If the match is not unique, add more surrounding context lines or use replace_all: true. " +
+    "If the match is not unique, pass position with its 1-based line and UTF-16 column, add more context, or use replace_all: true. " +
+    "Position identifies the first character of old_string, including any indentation; earlier edits can shift line numbers. " +
     "Parameters: file_path (required, absolute path; `filePath` is also accepted), " +
     "old_string (required, exact text to find), " +
     "new_string (required, replacement text, use empty string to delete), " +
-    "replace_all (optional, replace all occurrences). " +
+    "position (optional, {line, column} where old_string must start), " +
+    "replace_all (optional, replace all occurrences; cannot be combined with position). " +
+    "Send planned replacements together as separate Edit calls in a single response when their inputs are already known. " +
+    "Edits run in the order you list them, including multiple edits to the same file. " +
+    "Wait for a result before choosing any next replacement that depends on inspecting that result. " +
     "Never use this to rewrite entire files — use for targeted changes only.",
   schema: EditSchema,
   isReadOnly: false,
@@ -73,7 +243,7 @@ export const EditTool: Tool = buildTool({
     }
 
     try {
-      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+      return withCheckpointedFileEdit(context, filePath, (write): ToolResult => {
         const statBefore = statMtimeMs(filePath);
         const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
         if (!gate.ok) {
@@ -81,32 +251,18 @@ export const EditTool: Tool = buildTool({
         }
 
         const content = fs.readFileSync(filePath, "utf-8");
-        // CRLF tolerance: Read output strips `\r`, so the model sends LF-only
-        // search text; retry with the pair upconverted when the exact match
-        // misses inside a CRLF file (see crlfTolerantPair).
-        const { oldStr, newStr } = crlfTolerantPair(content, input.old_string, input.new_string);
-        const replaceAll = input.replace_all === true;
-
         // A no-op edit still rewrites the file and refreshes the read tracker —
         // refuse it instead of corrupting freshness bookkeeping.
-        if (oldStr === newStr || input.old_string === input.new_string) {
+        if (input.old_string === input.new_string) {
           return {
             content: "",
             error: "old_string and new_string are identical — nothing to change.",
           };
         }
-
-        // Count occurrences
-        let count = 0;
-        let pos = content.indexOf(oldStr, 0);
-        while (pos !== -1) {
-          count++;
-          // `|| 1` guards an empty old_string, which would otherwise loop forever
-          // (indexOf("", pos) === pos, and pos += 0 never advances). Mirrors the
-          // multi_edit guard; the schema's .min(1) rejects it earlier in practice.
-          pos += oldStr.length || 1;
-          pos = content.indexOf(oldStr, pos);
-        }
+        const selected = selectEdit(content, input);
+        if ("error" in selected) return { content: "", error: selected.error };
+        const { oldStr, newStr, index: idx, count } = selected;
+        const replaceAll = input.replace_all === true;
 
         if (count === 0) {
           return {
@@ -122,17 +278,13 @@ export const EditTool: Tool = buildTool({
             content: "",
             error:
               `Found ${count} matches for old_string. Provide more surrounding ` +
-              `context lines to make the match unique, or set replace_all: true.`,
+              `context, use position, or set replace_all: true.`,
           };
         }
 
         // Replace via index-based splicing instead of String.replace, which
         // would interpret special patterns ($&, $1, $`, $') in new_string and
         // silently corrupt the content.
-        // Offset of the first match. The count>1 && !replaceAll case already
-        // returned above, so this is the only match when replaceAll is false —
-        // and it seeds the display line numbers below either way.
-        const idx = content.indexOf(oldStr);
         let newContent: string;
         if (replaceAll) {
           newContent = spliceAll(content, oldStr, newStr);
@@ -142,19 +294,17 @@ export const EditTool: Tool = buildTool({
         write(newContent);
         invalidateToolWritableScopes(context); // M3: listing cache
 
-        // Keep the read tracker current so chained edits don't trip the gate.
-        const after = statMtimeMs(filePath);
-        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
-
         // Generate a simple diff
         const diff = generateSimpleDiff(oldStr, newStr);
         // Display-only companion carrying absolute file line numbers for the TUI
         // gutter. Kept out of `content` so the model-facing result is unchanged.
-        const startLine = content.slice(0, idx).split("\n").length;
+        const startLine = input.position?.line ?? content.slice(0, idx).split("\n").length;
         const diffLines = diffDisplayLines(oldStr, newStr, startLine);
         const summary = replaceAll
           ? `Edit applied to ${input.filePath} (${count} occurrence${count > 1 ? "s" : ""}):`
-          : `Edit applied to ${input.filePath}:`;
+          : input.position
+            ? `Edit applied to ${input.filePath} at line ${input.position.line}, column ${input.position.column}:`
+            : `Edit applied to ${input.filePath}:`;
         recordChange(
           context.sessionId,
           relForDisplay(filePath, context.workspaceRoot),
@@ -229,6 +379,9 @@ const MultiEditSchema = z.strictObject({
           .min(1, "old_string must not be empty")
           .describe("Text to find (exact match)"),
         new_string: z.string().describe("Replacement text"),
+        position: EditPositionSchema.optional().describe(
+          "Starting line and column in the text after earlier edits. Omit replace_all.",
+        ),
         replace_all: z
           .boolean()
           .optional()
@@ -236,7 +389,7 @@ const MultiEditSchema = z.strictObject({
       }),
     )
     .describe(
-      "Ordered list of edits. Each is {old_string, new_string, replace_all?}. " +
+      "Ordered list of edits. Each is {old_string, new_string, position?, replace_all?}. " +
         "Applied sequentially; all must succeed or none are written.",
     ),
 });
@@ -248,8 +401,8 @@ export const MultiEditTool: Tool = buildTool({
     "Apply multiple search/replace edits to ONE file in a single atomic operation. " +
     "Use when you need to make several changes to the same file — all edits succeed or none are written. " +
     "Parameters: file_path (required, absolute path; `filePath` is also accepted), " +
-    "edits (required, array of {old_string, new_string, replace_all?}). " +
-    "Edits apply in order; each sees the result of previous edits. " +
+    "edits (required, array of {old_string, new_string, position?, replace_all?}). " +
+    "Edits apply in order; each sees the result of previous edits. position gives the 1-based line and UTF-16 column where old_string must start. " +
     "If ANY edit fails, NO changes are written. Prefer this over multiple edit calls.",
   schema: MultiEditSchema,
   isReadOnly: false,
@@ -279,7 +432,7 @@ export const MultiEditTool: Tool = buildTool({
     }
 
     try {
-      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+      return withCheckpointedFileEdit(context, filePath, (write): ToolResult => {
         const statBefore = statMtimeMs(filePath);
         const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
         if (!gate.ok) {
@@ -300,18 +453,19 @@ export const MultiEditTool: Tool = buildTool({
             };
           }
 
-          // CRLF tolerance per edit, evaluated against the CURRENT working text
-          // (previous edits may have introduced or removed CRLF regions).
-          const { oldStr, newStr } = crlfTolerantPair(working, edit.old_string, edit.new_string);
+          // Both positions and exact matches refer to the text after earlier edits.
+          const selected = selectEdit(working, edit);
+          if ("error" in selected)
+            return {
+              content: "",
+              error: `Edit #${i + 1}: ${selected.error} No changes were written.${
+                edit.position
+                  ? " Positions refer to the text after earlier edits in this batch. Retry the full batch with the corrected position."
+                  : ""
+              }`,
+            };
+          const { oldStr, newStr, index: idx, count } = selected;
           const replace_all = edit.replace_all;
-
-          let count = 0;
-          let pos = working.indexOf(oldStr, 0);
-          while (pos !== -1) {
-            count++;
-            pos += oldStr.length || 1;
-            pos = working.indexOf(oldStr, pos);
-          }
 
           if (count === 0) {
             return {
@@ -325,7 +479,7 @@ export const MultiEditTool: Tool = buildTool({
             return {
               content: "",
               error:
-                `Edit #${i + 1}: found ${count} matches. Add context to make it unique, ` +
+                `Edit #${i + 1}: found ${count} matches. Add context, use position, ` +
                 `or set replace_all: true. No changes were written.`,
             };
           }
@@ -333,7 +487,6 @@ export const MultiEditTool: Tool = buildTool({
           if (replace_all === true) {
             working = spliceAll(working, oldStr, newStr);
           } else {
-            const idx = working.indexOf(oldStr);
             working = working.slice(0, idx) + newStr + working.slice(idx + oldStr.length);
           }
         }
@@ -341,9 +494,6 @@ export const MultiEditTool: Tool = buildTool({
         // All edits succeeded — commit once.
         write(working);
         invalidateToolWritableScopes(context); // M3: listing cache
-
-        const after = statMtimeMs(filePath);
-        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
 
         recordChange(
           context.sessionId,

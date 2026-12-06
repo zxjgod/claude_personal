@@ -41,6 +41,7 @@ export interface RecoveryState {
   maxRateLimitRetries: number;
   maxContextLengthRetries: number;
   maxTransientRetries: number;
+  queryDeadlineAt?: number;
 }
 
 /**
@@ -141,7 +142,8 @@ export function isContextLengthError(error: unknown): boolean {
 export function isFallbackableModelError(error: unknown): boolean {
   const err = error as { status?: number; name?: string; message?: string } | null;
   const status = err?.status;
-  if (status === 401 || status === 403 || status === 429) return false;
+  if (status === 401 || status === 403 || describeModelError(error).category === "rate_limit")
+    return false;
   if (isContextLengthError(error)) return false;
   const name = err?.name ?? "";
   // Review follow-up (既有问题 E): message matching is case-insensitive —
@@ -165,9 +167,17 @@ export async function handleModelError(
 ): Promise<ModelErrorRecovery> {
   const err = error as Record<string, unknown> | null;
   const diagnostic = describeModelError(error);
+  const fitsDeadline = (waitMs: number) =>
+    state.queryDeadlineAt === undefined || Date.now() + waitMs < state.queryDeadlineAt;
+  const waitForRetry = async (kind: RetryNotice["kind"], delayMs: number): Promise<boolean> => {
+    if (abortSignal?.aborted || !fitsDeadline(delayMs)) return false;
+    onRetry?.({ kind, delayMs, error: diagnostic });
+    await sleep(delayMs, abortSignal);
+    return !abortSignal?.aborted && fitsDeadline(0);
+  };
 
   // Rate limit → wait and retry (bounded).
-  if (err?.status === 429) {
+  if (diagnostic.category === "rate_limit") {
     if (state.rateLimitRetries >= state.maxRateLimitRetries) {
       return "abort";
     }
@@ -193,10 +203,7 @@ export async function handleModelError(
         ? Math.max(jittered, Math.round(Math.min(serverHint, SERVER_HINT_MAX_MS)))
         : jittered;
 
-    onRetry?.({ kind: "rate_limit", delayMs: finalDelay, error: diagnostic });
-    await sleep(finalDelay, abortSignal);
-    if (abortSignal?.aborted) return "abort";
-    return "retry";
+    return (await waitForRetry("rate_limit", finalDelay)) ? "retry" : "abort";
   }
 
   // Context too long → compact once and retry (bounded). Both provider
@@ -227,8 +234,7 @@ export async function handleModelError(
   // retry, bounded by its OWN budget (independent of rate-limit retries).
   // 5xx/529 previously fell through to "abort" and burned the fallback chain
   // on what a short backoff would have ridden out (Top10 follow-up E2).
-  const status = err?.status;
-  const serverHiccup = typeof status === "number" && status >= 500; // includes 529
+  const serverHiccup = diagnostic.category === "server"; // includes 529 and streamed overload
   if (
     isTransientConnectionError(error) ||
     name === "TimeoutError" ||
@@ -260,10 +266,7 @@ export async function handleModelError(
       retryAfter != null
         ? Math.round(Math.max(jittered, Math.min(retryAfter, SERVER_HINT_MAX_MS)))
         : Math.round(jittered);
-    onRetry?.({ kind: "transient", delayMs: finalDelay, error: diagnostic });
-    await sleep(finalDelay, abortSignal);
-    if (abortSignal?.aborted) return "abort";
-    return "retry_transient";
+    return (await waitForRetry("transient", finalDelay)) ? "retry_transient" : "abort";
   }
 
   // Provider errors that merely mention "aborted" in their message (no

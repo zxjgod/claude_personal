@@ -55,6 +55,69 @@ beforeEach(() => {
 });
 
 describe("openAICompatibleCaller", () => {
+  it("emits edit calls in provider index order when their arguments are interleaved", async () => {
+    const edit = (index: number) => ({
+      index,
+      id: `edit_${index}`,
+      type: "function",
+      function: { name: "Edit", arguments: JSON.stringify({ old_string: String(index) }) },
+    });
+    createSpy.mockResolvedValue(
+      makeStream([
+        { choices: [{ delta: { tool_calls: [edit(1)] }, finish_reason: null }] },
+        { choices: [{ delta: { tool_calls: [edit(0)] }, finish_reason: "tool_calls" }] },
+      ]),
+    );
+    const calls = [];
+    for await (const event of createModelCaller(config)(messages, [], "sys", config)) {
+      if (event.type === "tool_use") calls.push(event.id);
+    }
+    expect(calls).toEqual(["edit_0", "edit_1"]);
+  });
+
+  it.each(["length", "tool_calls"])("handles tool argument boundaries at %s", async (reason) => {
+    const argumentsByIndex = [undefined, "  ", "{}", '{"value":1}', '{"value":'];
+    if (reason === "length") argumentsByIndex.push("null", "[]", "2");
+    createSpy.mockResolvedValue(
+      makeStream([
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: argumentsByIndex.map((args, index) => ({
+                  index,
+                  id: `call_${index}`,
+                  type: "function",
+                  function: { name: "issue", arguments: args },
+                })),
+              },
+              finish_reason: reason,
+            },
+          ],
+          usage: { prompt_tokens: 4, completion_tokens: 2 },
+        },
+      ]),
+    );
+    const calls = [];
+    for await (const event of createModelCaller(config)(messages, [], "sys", config)) {
+      if (event.type === "tool_use") calls.push([event.id, event.input, event.rawArguments]);
+    }
+    const complete = [
+      ["call_2", {}, undefined],
+      ["call_3", { value: 1 }, undefined],
+    ];
+    expect(calls).toEqual(
+      reason === "length"
+        ? complete
+        : [
+            ["call_0", {}, undefined],
+            ["call_1", {}, undefined],
+            ...complete,
+            ["call_4", {}, '{"value":'],
+          ],
+    );
+  });
+
   it("requests stream usage via stream_options.include_usage", async () => {
     createSpy.mockResolvedValue(
       makeStream([

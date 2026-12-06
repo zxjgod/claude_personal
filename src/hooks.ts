@@ -37,6 +37,7 @@ export interface PostToolUsePayload {
   toolName: string;
   input: Record<string, unknown>;
   result: ToolResult;
+  abortSignal?: AbortSignal;
 }
 
 export interface PostToolUseOutcome {
@@ -53,6 +54,7 @@ export interface PostToolUseOutcome {
 export interface StopPayload {
   messages: unknown[];
   stopHookActive: boolean;
+  abortSignal?: AbortSignal;
 }
 
 export interface StopOutcome {
@@ -83,8 +85,11 @@ export interface Hook {
    * — every registered stop hook runs.
    */
   stop?: (payload: StopPayload) => Promise<StopOutcome | undefined> | StopOutcome | undefined;
+  /** False for configured Stop handlers that only launch background work. */
+  stopMayBlock?: boolean;
   event?: (
     payload: Record<string, unknown>,
+    abortSignal?: AbortSignal,
   ) => Promise<HookEventOutcome | undefined> | Promise<void> | HookEventOutcome | void;
 }
 export interface HookEventOutcome {
@@ -128,17 +133,53 @@ export function mergeEventOutcomes(
 
 export class HookRegistry {
   private hooks: Hook[] = [];
+  private projectHooks: Hook[] = [];
   private pluginHooks: Hook[] = [];
+
+  replaceProjectHooks(source: HookRegistry): void {
+    this.projectHooks = [...source.hooks];
+  }
 
   replacePluginHooks(source: HookRegistry): void {
     this.pluginHooks = [...source.hooks];
   }
 
   private get allHooks(): Hook[] {
-    return [...this.hooks, ...this.pluginHooks];
+    return [...this.hooks, ...this.projectHooks, ...this.pluginHooks];
   }
   register(hook: Hook): void {
     this.hooks.push(hook);
+  }
+
+  hasBlockingStopHook(): boolean {
+    return this.allHooks.some((hook) => hook.stop && hook.stopMayBlock !== false);
+  }
+
+  hasToolHooks(toolName: string): boolean {
+    return (
+      this.matching(toolName).some((hook) => hook.pre || hook.post) ||
+      this.allHooks.some(
+        (hook) =>
+          hook.event &&
+          (!hook.eventName ||
+            [
+              "PermissionRequest",
+              "PermissionDenied",
+              "PostToolUseFailure",
+              "InstructionsLoaded",
+            ].includes(hook.eventName)),
+      )
+    );
+  }
+
+  hasPostToolHook(toolName: string, failed: boolean): boolean {
+    return (
+      this.matching(toolName).some((hook) => hook.post) ||
+      (failed &&
+        this.allHooks.some(
+          (hook) => hook.event && (!hook.eventName || hook.eventName === "PostToolUseFailure"),
+        ))
+    );
   }
 
   private matching(toolName: string): Hook[] {
@@ -204,21 +245,19 @@ export class HookRegistry {
    * each hook sees the previous hook's output.
    */
   async runPost(payload: PostToolUsePayload): Promise<PostToolUseOutcome> {
+    payload.abortSignal?.throwIfAborted();
     let result = payload.result;
     for (const hook of this.matching(payload.toolName)) {
       if (!hook.post) continue;
-      const outcome = await hook.post({
-        toolName: payload.toolName,
-        input: payload.input,
-        result,
-      });
+      const outcome = await hook.post({ ...payload, result });
+      payload.abortSignal?.throwIfAborted();
       if (outcome?.result) result = outcome.result;
     }
     return { result };
   }
 
   get size(): number {
-    return this.hooks.length + this.pluginHooks.length;
+    return this.hooks.length + this.projectHooks.length + this.pluginHooks.length;
   }
 
   /**
@@ -229,11 +268,13 @@ export class HookRegistry {
    * anti-loop guard) but a preventContinuation still hard-stops.
    */
   async runStop(payload: StopPayload): Promise<StopOutcome> {
+    payload.abortSignal?.throwIfAborted();
     let blockingError: string | undefined;
     let reason: string | undefined;
     for (const hook of this.allHooks) {
       if (!hook.stop) continue;
       const outcome = await hook.stop(payload);
+      payload.abortSignal?.throwIfAborted();
       if (!outcome) continue;
       if (outcome.preventContinuation) {
         return { preventContinuation: true, reason: outcome.reason };
@@ -249,9 +290,12 @@ export class HookRegistry {
   async runEvent(
     event: string,
     payload: Record<string, unknown>,
+    abortSignal?: AbortSignal,
   ): Promise<HookEventOutcome | undefined> {
+    abortSignal?.throwIfAborted();
     const context: string[] = [];
     let merged: HookEventOutcome | undefined;
+    const cancellation: [AbortSignal?] = abortSignal ? [abortSignal] : [];
     for (const hook of this.allHooks) {
       if (!hook.event) continue;
       if (hook.eventName && hook.eventName !== event) continue;
@@ -265,7 +309,8 @@ export class HookRegistry {
       }
       // event LAST: a payload field of the same name must not shadow the
       // actual event name — config-built lifecycle hooks branch on it.
-      const outcome = await hook.event({ ...payload, event });
+      const outcome = await hook.event({ ...payload, event }, ...cancellation);
+      abortSignal?.throwIfAborted();
       if (outcome?.block) return outcome;
       // deny/ask are sticky: mergeEventOutcomes keeps the strongest decision
       // instead of letting a later "allow" overwrite it via plain spread.

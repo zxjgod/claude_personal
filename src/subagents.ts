@@ -6,6 +6,7 @@
 // type by name and runs it in an isolated agent loop.
 // ============================================================
 
+import { requiredWorktreeTypesFromEnv } from "./delegation-budget.js";
 import { loadProjectInstructions, renderInstructions } from "./project-instructions.js";
 import { getSkill, resolveSkillPrompt } from "./skills.js";
 import { getSubagentSettings } from "./subagent-settings.js";
@@ -330,6 +331,18 @@ export function resolveSubagentType(name: string): SubagentTypeResolution {
   return { kind: "not-found" };
 }
 
+/** Match the workspace policy against the resolved type, including official aliases. */
+export function worktreeRequiredForSubagent(typeName: string): boolean {
+  const target = normalizeSubagentTypeName(typeName);
+  return requiredWorktreeTypesFromEnv().some((name) => {
+    if (name === "*") return true;
+    const resolved = resolveSubagentType(name);
+    return (
+      normalizeSubagentTypeName(resolved.kind === "found" ? resolved.type.name : name) === target
+    );
+  });
+}
+
 /**
  * Resolve a sub-agent's tool set from the full available tool list.
  * S3: an entry ending in `*` matches by prefix — `mcp__*` grants every MCP
@@ -493,7 +506,8 @@ export async function getCoreToolsForSubagents(): Promise<Tool[]> {
  * that actually carries text. If the loop stopped on a tool_use with no
  * trailing text answer, we fall back to the nearest earlier assistant text.
  */
-export function extractLastAssistantText(messages: Message[]): string {
+export function extractLastAssistantText(messages: Message[], continuedResponse?: string): string {
+  if (continuedResponse !== undefined) return continuedResponse.trim();
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role === "assistant" && typeof m.content === "string") {

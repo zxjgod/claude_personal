@@ -24,8 +24,8 @@
 // Freshness & policy (Top10 #6): entries used to live for the whole run with
 // no invalidation, and the prefetch called tool.call DIRECTLY — bypassing
 // PreToolUse hooks. Now:
-//   - every entry carries a TTL (default 30s), bounding the staleness window
-//     for changes no invalidation hook can see (external edits, sub-agents);
+//   - every entry carries a TTL (default 30s). Cached Reads also verify the
+//     current canonical path and file identity before returning content;
 //   - a mutating tool completing on a path (success OR failure — a failed
 //     `sed` may have half-written the file) invalidates that path's entry;
 //     mutating tools without path info (bash) clear the whole cache;
@@ -39,7 +39,9 @@
 // ============================================================
 
 import * as path from "node:path";
+import { isCurrentReadSnapshot } from "./read-tracker.js";
 import { resolveTool } from "./tools/utils/official-names.js";
+import { resolveAllowedWorkspaceFile } from "./tools/utils/path.js";
 import type { HookRunner, Tool, ToolContext, ToolResult } from "./types.js";
 
 export interface SpeculationOptions {
@@ -233,11 +235,37 @@ interface PendingEntry {
   at: number;
   /** Resolved file path the entry reads, when derivable — invalidation key. */
   path?: string;
+  scope: ReadScope;
+}
+
+type ReadScope = Pick<ToolContext, "workspaceRoot" | "allowedDirectories">;
+
+function matchesReadSnapshot(
+  result: ToolResult,
+  input: Record<string, unknown>,
+  scope: ReadScope,
+): boolean {
+  const read = result.metadata;
+  if (!read?.readPath) return true;
+  if (typeof input.filePath !== "string" || !read.readVersion || !read.readDigest) return false;
+  try {
+    const file = resolveAllowedWorkspaceFile(
+      input.filePath,
+      scope.workspaceRoot,
+      scope.allowedDirectories,
+    );
+    return (
+      file.ok &&
+      path.relative(file.path, read.readPath) === "" &&
+      isCurrentReadSnapshot(file.path, read.readVersion, read.readDigest)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export interface SpeculationCacheOptions {
-  /** Entry time-to-live in ms. Default 30_000 — bounds the staleness window
-   *  for changes no invalidation hook sees (external edits, sub-agents). */
+  /** Maximum age of an unconsumed prediction in ms. Default 30_000. */
   ttlMs?: number;
 }
 
@@ -345,17 +373,29 @@ export class SpeculationCache {
               error: e instanceof Error ? e.message : String(e),
             }) as ToolResult,
         );
-      this.pending.set(key, { p, at: Date.now(), path: entryPath });
+      this.pending.set(key, {
+        p,
+        at: Date.now(),
+        path: entryPath,
+        scope: {
+          workspaceRoot: context.workspaceRoot,
+          allowedDirectories: context.allowedDirectories,
+        },
+      });
     }
   }
 
   /**
    * Consume a cached result for a tool+input if one was speculated. Returns
    * the ToolResult (awaiting the in-flight prefetch) or null on a miss. Each
-   * key is served at most once. Expired entries (older than ttlMs) and
-   * hook-dropped entries (null) count as misses.
+   * key is served at most once. Expired, stale, rejected, and failed
+   * predictions count as misses, so the real tool runs in the current scope.
    */
-  async take(toolName: string, input: Record<string, unknown>): Promise<ToolResult | null> {
+  async take(
+    toolName: string,
+    input: Record<string, unknown>,
+    scope?: ReadScope,
+  ): Promise<ToolResult | null> {
     if (!this.enabled) return null;
     const key = specKey(toolName, input);
     const entry = this.pending.get(key);
@@ -370,8 +410,12 @@ export class SpeculationCache {
       return null;
     }
     const result = await entry.p;
-    if (result === null) {
-      // Hook-blocked/rewritten prediction — the real call runs normally.
+    if (
+      !result ||
+      result.error != null ||
+      Date.now() - entry.at > this.ttlMs ||
+      !matchesReadSnapshot(result, input, scope ?? entry.scope)
+    ) {
       this.misses++;
       return null;
     }

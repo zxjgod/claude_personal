@@ -46,6 +46,11 @@ function categoryFor(
   if (name === "AbortError" || name === "APIUserAbortError") return "abort";
   if (status === 429) return "rate_limit";
   if (typeof status === "number" && status >= 500) return "server";
+  // An SSE error received after the response started has no HTTP error status.
+  if (status === undefined) {
+    if (code === "rate_limit_error") return "rate_limit";
+    if (code === "overloaded_error" || code === "api_error") return "server";
+  }
   if (cause && ["connection_timeout", "dns", "reset", "refused", "tls"].includes(cause.category))
     return cause.category;
   const text = `${name} ${code ?? ""} ${message}`.toLowerCase();
@@ -73,7 +78,13 @@ function describe(error: unknown, seen: Set<unknown>, depth: number): ModelError
   const value = error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
   const name = String(value?.name ?? "Error");
   const message = sanitize(String(value?.message ?? error));
-  const code = typeof value?.code === "string" ? value.code : undefined;
+  const type = value?.type;
+  const code =
+    type === "rate_limit_error" || type === "overloaded_error" || type === "api_error"
+      ? type
+      : typeof value?.code === "string"
+        ? value.code
+        : undefined;
   const status = typeof value?.status === "number" ? value.status : undefined;
   const rawCause = value?.cause;
   const cause =

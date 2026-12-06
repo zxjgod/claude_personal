@@ -1,0 +1,37 @@
+diff --git a/lib/cli-options.js b/lib/cli-options.js
+index 9d726f5..befb53f 100644
+--- a/lib/cli-options.js
++++ b/lib/cli-options.js
+@@ -1,9 +1,14 @@
+-const re = /^dotenv_config_(encoding|path|quiet|debug|override|DOTENV_KEY|prefix)=(.*)$/
++const re = /^dotenv_config_(encoding|path|quiet|debug|override|DOTENV_KEY)=(.+)$/
++const prefixOption = 'dotenv_config_prefix='
+-
++
+ module.exports = function optionMatcher (args) {
+   const options = args.reduce(function (acc, cur) {
++    if (cur.startsWith(prefixOption)) {
++      acc.prefix = cur.slice(prefixOption.length)
++      return acc
++    }
+     const matches = cur.match(re)
+-    if (matches && (matches[2] || matches[1] === 'prefix')) {
++    if (matches) {
+       acc[matches[1]] = matches[2]
+     }
+     return acc
+diff --git a/tests/test-prefix.js b/tests/test-prefix.js
+index 7be61c0..0bea2b8 100644
+--- a/tests/test-prefix.js
++++ b/tests/test-prefix.js
+@@ -15,3 +15,10 @@ test('configDotenv filters before populating the target', () => {
+   assert.deepEqual(result.parsed, { BASIC: 'basic' })
+   assert.deepEqual(processEnv, { BASIC: 'basic' })
+ })
++
++test('preload prefix arguments preserve embedded and trailing line feeds', () => {
++  const cliOptions = require('../lib/cli-options')
++  for (const prefix of ['APP_\nTAIL', 'APP_\n']) {
++    assert.equal(cliOptions(['dotenv_config_prefix=' + prefix]).prefix, prefix)
++  }
++})

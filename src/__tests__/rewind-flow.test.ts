@@ -8,6 +8,7 @@ import {
   bindCheckpointSession,
   listTurns,
   previewRestore,
+  readCheckpointRewind,
   shadowBeforeWrite,
   turnOfMessage,
 } from "../checkpoint.js";
@@ -52,6 +53,11 @@ function fixture() {
   const resumeSession = createResumeSession({ persistence, session, messages });
   const callModel: ModelCaller = vi.fn(async function* () {
     yield { type: "text_delta" as const, delta: "selected range summary" };
+    yield {
+      type: "done" as const,
+      usage: { input_tokens: 1, output_tokens: 1 },
+      finish_reason: "stop",
+    };
   });
   const store = new TuiStore("test");
   const deps = {
@@ -125,6 +131,50 @@ describe("rewind operations", () => {
     expect(session.id).toBe(deps.sessionId);
     expect(deps.messages).toHaveLength(4);
     expect(fs.readFileSync(file, "utf-8")).toBe("first edit");
+  });
+
+  it("replays a prepared rewind after an in-place write fails partway through", async () => {
+    const { deps, session, file, persistence } = fixture();
+    const alias = path.join(root, "alias.txt");
+    fs.linkSync(file, alias);
+    const originalIdentity = fs.statSync(file, { bigint: true }).ino;
+    const restoredBytes = Buffer.from("first edit");
+    const partialBytes = restoredBytes.subarray(0, 3);
+    const keptMessages = deps.messages.slice(0, 2);
+    await persistence.save(session.id, deps.messages);
+
+    const write = fs.writeFileSync;
+    const writeFault = vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+      if (target === file && Buffer.isBuffer(data) && data.equals(restoredBytes)) {
+        write(target, partialBytes, options);
+        throw new Error("injected partial rewind write");
+      }
+      write(target, data, options);
+    });
+    try {
+      await expect(
+        persistence.rewriteHistory(session.id, deps.messages, keptMessages, {
+          turn: 2,
+          visibleThrough: 2,
+        }),
+      ).rejects.toThrow("injected partial rewind write");
+    } finally {
+      writeFault.mockRestore();
+    }
+
+    const pending = readCheckpointRewind(session.id, root);
+    expect(pending).toMatchObject({ turn: 2, phase: "prepared" });
+    expect(fs.readFileSync(file)).toEqual(partialBytes);
+    expect(fs.readFileSync(alias)).toEqual(partialBytes);
+
+    __clearCheckpointMemoryForTests();
+    const resumed = await new PersistenceManager(root).loadForResume(session.id);
+    expect(resumed).toMatchObject({ historyRevision: pending?.revision, messages: keptMessages });
+    expect(readCheckpointRewind(session.id, root)).toBeUndefined();
+    for (const target of [file, alias]) {
+      expect(fs.readFileSync(target)).toEqual(restoredBytes);
+      expect(fs.statSync(target, { bigint: true }).ino).toBe(originalIdentity);
+    }
   });
 
   it.each([

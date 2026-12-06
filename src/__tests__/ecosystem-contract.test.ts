@@ -50,10 +50,10 @@ async function skillBody(name: string) {
   return resolveSkillPrompt(skill);
 }
 
-async function commandBody(name: string) {
+async function commandBody(name: string, input = "") {
   const command = getCustomCommand(name);
   if (!command) throw new Error(`Missing fixture command: ${name}`);
-  return command.run("", {
+  return command.run(input, {
     workspaceRoot: workspace,
     messages: [],
     sessionId: "ecosystem-command",
@@ -406,6 +406,50 @@ it("ignores malformed LSP entries without losing working servers in the same con
   expect(JSON.parse(result.content)[0].range.start.line).toBe(2);
 });
 
+it("locates ignored fields in a nested plugin while loading its supported components", async () => {
+  const plugin = "project/.claude/plugins/nested";
+  write(`${plugin}/.claude-plugin/plugin.json`, {
+    name: "nested",
+    version: "1.0.0",
+    agents: "components/deep/reviewers",
+    agentsRoot: "diagnostic-private-value",
+  });
+  write(
+    `${plugin}/components/deep/reviewers/code/check.md`,
+    "---\ndescription: Review code\ntools: Read\npermissionMod: never\n---\nReview a change.",
+  );
+  write(
+    `${plugin}/skills/check/SKILL.md`,
+    "---\ndescription: Apply checks\ndisallow-tools: Bash\n---\nCheck code.",
+  );
+  write(
+    `${plugin}/commands/quality/check.md`,
+    "---\ndescription: Run check\nargument-hint: unused\n---\nCheck $ARGUMENTS",
+  );
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    reloadWorkspaceExtensions(workspace, { announce: false });
+    reloadWorkspaceExtensions(workspace, { announce: false });
+    expect(getSubagentType("nested:check")).toMatchObject({ description: "Review code" });
+    expect(getSkill("nested:check")).toMatchObject({ description: "Apply checks" });
+    expect(await commandBody("nested:check", "fixture")).toMatchObject({ prompt: "Check fixture" });
+    for (const [file, key] of [
+      ["plugin.json", "agentsRoot"],
+      ["code/check.md", "permissionMod"],
+      ["SKILL.md", "disallow-tools"],
+      ["quality/check.md", "argument-hint"],
+    ]) {
+      const suffix = file.replaceAll("/", path.sep);
+      expect(
+        warn.mock.calls.filter(([message]) => String(message).includes(`${suffix}: ${key}`)),
+      ).toHaveLength(1);
+    }
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("diagnostic-private-value");
+  } finally {
+    warn.mockRestore();
+  }
+});
+
 it("installs and runs marketplace components while checking the active dependency", async () => {
   const requests: string[] = [];
   const manifest = {
@@ -555,6 +599,9 @@ it("switches plugin commands and MCP connections in a single real REPL session",
     "start-probe.mjs",
     `import fs from 'node:fs';
 fs.writeFileSync(process.env.PROBE_PID_FILE, String(process.pid));
+if (process.env.MOCK_MCP_TAG === 'target') {
+  process.env.MOCK_MCP_TAG = fs.readFileSync('workspace-label.txt', 'utf8');
+}
 await import(${JSON.stringify(fixture)});`,
   );
   const definition = (tag: string) => ({
@@ -598,17 +645,23 @@ await import(${JSON.stringify(fixture)});`,
   trustHooksConfig(workspace, hooksConfigFingerprint(parseHooksConfig(projectSettings)));
   write("user/mcp.json", { mcpServers: { stable: definition("stable") } });
   write("other/README.md", "another workspace");
+  write("project/workspace-label.txt", "original workspace");
+  write("target/workspace-label.txt", "destination workspace");
+  write("target/.claude/plugins/demo/plugin.json", { name: "demo", version: "2.0.0" });
+  write("target/.claude/plugins/demo/mcp.json", { mcpServers: { probe: definition("target") } });
 
   const plugin = "mcp__demo__probe__probe";
   const stable = "mcp__stable__probe";
   const phases = [
     "PLUGIN_START",
+    "PLUGIN_COMMAND_UPDATED",
     "PLUGIN_DISABLED",
     "PLUGIN_COMMAND_BODY",
     "PLUGIN_RELOADED",
     "PLUGIN_REMOVED",
     "PLUGIN_INSTALLED",
     "PLUGIN_AFTER_CD",
+    "PLUGIN_DESTINATION",
   ];
   const observations: Record<
     string,
@@ -620,7 +673,7 @@ await import(${JSON.stringify(fixture)});`,
       hookRuns: number;
     }
   > = {};
-  let probeResult = "";
+  const probeResults: Record<string, string> = {};
   const pid = (tag: string) => Number(fs.readFileSync(path.join(root, `${tag}.pid`), "utf8"));
   const hookRuns = (tag: string) => {
     const file = path.join(root, `${tag}.hook`);
@@ -637,7 +690,7 @@ await import(${JSON.stringify(fixture)});`,
       (tool: { function: { name: string } }) => tool.function.name,
     );
     if (phase && !observations[phase]) {
-      const pluginPid = pid("plugin");
+      const pluginPid = pid(phase === "PLUGIN_DESTINATION" ? "target" : "plugin");
       observations[phase] = {
         tools: toolNames,
         pluginPid,
@@ -645,18 +698,26 @@ await import(${JSON.stringify(fixture)});`,
         stablePid: pid("stable"),
         hookRuns: hookRuns("plugin"),
       };
+      if (phase === "PLUGIN_START") {
+        write("project/.claude/plugins/demo/commands/check.md", "PLUGIN_COMMAND_UPDATED");
+      } else if (phase === "PLUGIN_DISABLED") {
+        write("project/.claude/plugins/demo/commands/check.md", "PLUGIN_COMMAND_BODY");
+      }
     }
     const toolResult = messages
       .slice(lastUser + 1)
       .find((message: { role: string }) => message.role === "tool");
-    if (toolResult) probeResult = String(toolResult.content);
-    const call = phase === "PLUGIN_COMMAND_BODY" && !toolResult && toolNames.includes(plugin);
+    if (phase && toolResult) probeResults[phase] = String(toolResult.content);
+    const call =
+      (phase === "PLUGIN_COMMAND_BODY" || phase === "PLUGIN_DESTINATION") &&
+      !toolResult &&
+      toolNames.includes(plugin);
     const delta = call
       ? {
           tool_calls: [
             {
               index: 0,
-              id: "reload-probe",
+              id: phase === "PLUGIN_DESTINATION" ? "destination-probe" : "reload-probe",
               type: "function",
               function: {
                 name: plugin,
@@ -700,6 +761,7 @@ await import(${JSON.stringify(fixture)});`,
     run.child.stdin?.end(
       [
         "PLUGIN_START",
+        "/demo:check",
         "/plugin disable demo",
         "PLUGIN_DISABLED",
         "/plugin enable demo",
@@ -712,6 +774,8 @@ await import(${JSON.stringify(fixture)});`,
         "PLUGIN_INSTALLED",
         "/cd ../other",
         "PLUGIN_AFTER_CD",
+        "/cd ../target",
+        "PLUGIN_DESTINATION",
         "exit",
         "",
       ].join("\n"),
@@ -720,12 +784,18 @@ await import(${JSON.stringify(fixture)});`,
     const live = { tools: expect.arrayContaining([plugin, stable]), pluginAlive: true };
     const absent = { tools: [stable], pluginAlive: false };
     expect(observations.PLUGIN_START).toMatchObject({ ...live, hookRuns: 1 });
-    expect(observations.PLUGIN_DISABLED).toMatchObject({ ...absent, hookRuns: 1 });
-    expect(observations.PLUGIN_COMMAND_BODY).toMatchObject({ ...live, hookRuns: 2 });
-    expect(observations.PLUGIN_RELOADED).toMatchObject({ ...live, hookRuns: 3 });
-    expect(observations.PLUGIN_REMOVED).toMatchObject({ ...absent, hookRuns: 3 });
-    expect(observations.PLUGIN_INSTALLED).toMatchObject({ ...live, hookRuns: 3 });
-    expect(observations.PLUGIN_AFTER_CD).toMatchObject({ ...absent, hookRuns: 3 });
+    expect(observations.PLUGIN_COMMAND_UPDATED).toMatchObject({
+      ...live,
+      hookRuns: 2,
+      pluginPid: observations.PLUGIN_START.pluginPid,
+    });
+    expect(observations.PLUGIN_DISABLED).toMatchObject({ ...absent, hookRuns: 2 });
+    expect(observations.PLUGIN_COMMAND_BODY).toMatchObject({ ...live, hookRuns: 3 });
+    expect(observations.PLUGIN_RELOADED).toMatchObject({ ...live, hookRuns: 4 });
+    expect(observations.PLUGIN_REMOVED).toMatchObject({ ...absent, hookRuns: 4 });
+    expect(observations.PLUGIN_INSTALLED).toMatchObject({ ...live, hookRuns: 4 });
+    expect(observations.PLUGIN_AFTER_CD).toMatchObject({ ...absent, hookRuns: 4 });
+    expect(observations.PLUGIN_DESTINATION).toMatchObject({ ...live, hookRuns: 4 });
     const connectionPids = [
       observations.PLUGIN_START.pluginPid,
       observations.PLUGIN_COMMAND_BODY.pluginPid,
@@ -737,12 +807,106 @@ await import(${JSON.stringify(fixture)});`,
       new Set(Object.values(observations).map((observation) => observation.stablePid)).size,
     ).toBe(1);
     expect(hookRuns("project")).toBeGreaterThanOrEqual(6);
-    expect(probeResult).toContain("plugin:ping");
+    expect(probeResults.PLUGIN_COMMAND_BODY).toContain("plugin:ping");
+    expect(probeResults.PLUGIN_DESTINATION).toContain("destination workspace:ping");
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 40000);
+
+it("switches trusted project hooks on /cd and keeps the user hook active once per turn", async () => {
+  const other = path.join(root, "other");
+  vi.stubEnv("CCR_TRUST_STORE", path.join(root, "hooks-trust.json"));
+  const output = path.join(root, "hook-runs.jsonl");
+  const hook = write(
+    "scope-hook.mjs",
+    `import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
+const input = JSON.parse(readFileSync(0, 'utf8'));
+appendFileSync(process.argv[2], JSON.stringify([
+  process.argv[3], input.prompt, realpathSync.native(process.cwd()), realpathSync.native(input.cwd),
+]) + '\\n');`,
+  );
+  const hookSettings = (source: string) => ({
+    hooks: {
+      UserPromptSubmit: [
+        {
+          hooks: [
+            { type: "command", command: `"${process.execPath}" "${hook}" "${output}" ${source}` },
+          ],
+        },
+      ],
+    },
+  });
+  write("user/settings.json", hookSettings("user"));
+  for (const directory of [workspace, other]) {
+    const label = path.basename(directory);
+    const settings = hookSettings(label);
+    write(path.join(label, ".claude", "settings.json"), settings);
+    trustHooksConfig(directory, hooksConfigFingerprint(parseHooksConfig(settings)));
+  }
+  const untrusted = path.join(root, "untrusted");
+  write("untrusted/.claude/settings.json", hookSettings("untrusted"));
+  let queries = 0;
+  const server = http.createServer((request, response) => {
+    request.resume();
+    queries++;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      'data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\ndata: [DONE]\n\n',
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const run = promisify(execFile)(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href,
+        path.resolve("src/cli.ts"),
+        "--no-tui",
+      ],
+      {
+        cwd: workspace,
+        env: {
+          ...process.env,
+          LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+          CCR_AUTO_MEMORY_EXTRACT: "0",
+        },
+        encoding: "utf8",
+        timeout: 25_000,
+        windowsHide: true,
+      },
+    );
+    run.child.stdin?.end(
+      "first\n/cd ../other\nsecond\n/cd ../untrusted\nthird\n/cd ../project\nfourth\nexit\n",
+    );
+    const { stderr } = await run;
+    expect(stderr).toContain("project hooks were NOT loaded (untrusted)");
+    expect(queries).toBe(4);
+    const runs = fs
+      .readFileSync(output, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const projectCwd = fs.realpathSync.native(workspace);
+    const otherCwd = fs.realpathSync.native(other);
+    const untrustedCwd = fs.realpathSync.native(untrusted);
+    // User hook commands stay anchored to the startup cwd while stdin follows /cd.
+    expect(runs).toEqual([
+      ["user", "first", projectCwd, projectCwd],
+      ["project", "first", projectCwd, projectCwd],
+      ["user", "second", projectCwd, otherCwd],
+      ["other", "second", otherCwd, otherCwd],
+      ["user", "third", projectCwd, untrustedCwd],
+      ["user", "fourth", projectCwd, projectCwd],
+      ["project", "fourth", projectCwd, projectCwd],
+    ]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 40_000);
 
 it("loads its configured user instructions and reports unsupported settings without dropping known fields", () => {
   write("user/CLAUDE.md", "independent user instructions");

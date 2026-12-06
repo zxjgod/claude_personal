@@ -7,24 +7,204 @@
 
 import {
   COMPACT_BOUNDARY_MARKER,
+  type CollapseStore,
   collectToolResultArchives,
+  hasFullToolResult,
+  MAX_TOOL_RESULT_ARCHIVES,
+  repeatedToolResultIds,
   TOOL_RESULT_ARCHIVE_MARKER,
 } from "./context-pipeline.js";
 import { isContextLengthError } from "./error-recovery.js";
 import { estimateMessageTokens } from "./token-estimator.js";
+import { spillToolResultPreview } from "./tools/truncation.js";
 import { MAX_IMAGE_BYTES } from "./tools/utils/file.js";
 import {
+  isCompleteTextFinishReason,
+  isPendingToolResult,
   isSyntheticUserMessage,
-  isUnknownToolOutcome,
+  isToolResultError,
   type Message,
   type ModelCaller,
   type ModelConfig,
+  pendingStopReviewIndex,
+  type ToolResultArchive,
+  type ToolResultMessage,
 } from "./types.js";
 
 const MAX_RECENT_USER_REQUESTS = 3;
 const MAX_PRIOR_REQUEST_CHARS = 12_000;
 const MAX_PRIOR_IMAGES = 2;
 const MAX_SUMMARY_ATTEMPTS = 9;
+const FOLDED_TOOL_RESULT = /^\[duplicate of earlier tool result ([^\]\r\n]+)\]$/;
+const MAX_RETAINED_DUPLICATE_CHARS = 12_000;
+
+interface CompactResultRecovery {
+  workspaceRoot: string;
+  sessionId: string;
+  store?: CollapseStore;
+}
+
+/** Preserve bounded evidence belonging to the user turn whose draft was rejected. */
+function retainPendingStopReview(
+  messages: Message[],
+  split: number,
+  retained: Map<number, Message[]>,
+  recovery?: CompactResultRecovery,
+): ToolResultArchive[] {
+  const reviewIndex = pendingStopReviewIndex(messages);
+  const review = messages[reviewIndex];
+  if (review?.role !== "user") return [];
+  if (reviewIndex < split) retained.set(reviewIndex, [review]);
+  let owner = reviewIndex - 1;
+  while (owner >= 0) {
+    const message = messages[owner];
+    if (message.role === "user" && !isSyntheticUserMessage(message)) break;
+    if (message.role === "system" && message.content.startsWith(COMPACT_BOUNDARY_MARKER)) return [];
+    owner--;
+  }
+  if (owner < 0) return [];
+  const batches = [];
+  const repeated = repeatedToolResultIds(messages);
+  const reason = review.content[0]?.type === "text" ? review.content[0].text : "";
+  for (let i = owner + 1; i < split; i++) {
+    const call = messages[i];
+    if (call.role === "user" && !isSyntheticUserMessage(call)) break;
+    if (call.role !== "assistant" || !call.tool_calls?.length || retained.has(i)) continue;
+    const results: ToolResultMessage[] = [];
+    for (let j = i + 1; j < split; j++) {
+      const result = messages[j];
+      if (result.role !== "tool") break;
+      results.push(result);
+    }
+    if (
+      call.tool_calls.length === results.length &&
+      results.every(
+        (m, j) =>
+          m.tool_call_id === call.tool_calls?.[j].id &&
+          !repeated.has(m.tool_call_id) &&
+          !isPendingToolResult(m),
+      )
+    ) {
+      batches.push({ index: i, call, results });
+    }
+    i += results.length;
+  }
+  const cited = batches.filter((b) => b.results.some((m) => reason.includes(m.tool_call_id)));
+  const failed = batches.filter((b) => b.results.some(isToolResultError));
+  const archives: ToolResultArchive[] = [];
+  let slots = 8;
+  let inline = MAX_PRIOR_REQUEST_CHARS;
+  let archiveChars = 2_000_000;
+  for (const batch of new Set([
+    ...cited,
+    ...failed,
+    ...batches.slice(0, 1),
+    ...batches.reverse(),
+  ])) {
+    if (slots === 0) break;
+    if (batch.results.length > slots) continue;
+    const results = batch.results.map((m) => {
+      const exact = !hasFullToolResult(m.content) && recovery?.store?.restore(m.tool_call_id);
+      return typeof exact === "string" ? { ...m, content: exact } : m;
+    });
+    const complete = results.every((m) => hasFullToolResult(m.content));
+    if (complete && results.every((m) => m.content.length <= inline)) {
+      const group = [batch.call, ...results];
+      const size = JSON.stringify(group).length;
+      if (size <= inline) {
+        retained.set(batch.index, group);
+        inline -= size;
+        slots -= results.length;
+        continue;
+      }
+    }
+    if (!recovery) continue;
+    for (const m of results) {
+      if (m.content.length > archiveChars || !hasFullToolResult(m.content)) continue;
+      const toolName = m.name ?? "tool";
+      const saved = spillToolResultPreview(m.content, { ...recovery, toolName, maxChars: 512 });
+      if (saved) {
+        archives.push({ toolCallId: m.tool_call_id, toolName, path: saved.path });
+        archiveChars -= m.content.length;
+        slots--;
+      }
+    }
+  }
+  return archives;
+}
+
+/** Keep one surviving copy when compaction removes the source of a folded result. */
+function preserveFoldedResults(
+  source: Message[],
+  retained: Message[],
+  recovery?: CompactResultRecovery,
+): { messages: Message[]; archives: ToolResultArchive[] } {
+  const retainedIds = new Set(retained.flatMap((m) => (m.role === "tool" ? [m.tool_call_id] : [])));
+  const oldResults = new Map(
+    source.flatMap((m) => (m.role === "tool" ? [[m.tool_call_id, m] as const] : [])),
+  );
+  const repeatedIds = repeatedToolResultIds(source);
+  const replacementIds = new Map<string, string>();
+  const archivedIds = new Set(collectToolResultArchives(source).map((entry) => entry.toolCallId));
+  const archives: ToolResultArchive[] = [];
+  let remaining = MAX_RETAINED_DUPLICATE_CHARS;
+  const messages = retained.map((message): Message => {
+    if (message.role !== "tool" || isPendingToolResult(message)) return message;
+    const originalId = FOLDED_TOOL_RESULT.exec(message.content)?.[1];
+    if (!originalId) return message;
+    if (repeatedIds.has(originalId))
+      return { ...message, content: `[Earlier tool result ${originalId} is ambiguous.]` };
+    if (retainedIds.has(originalId)) return message;
+    const replacementId = replacementIds.get(originalId);
+    if (replacementId)
+      return { ...message, content: `[duplicate of earlier tool result ${replacementId}]` };
+
+    const original = oldResults.get(originalId);
+    const exact = recovery?.store?.restore(originalId);
+    const originalContent = exact ?? original?.content;
+    if (
+      !originalContent ||
+      originalContent.startsWith("[evicted:") ||
+      FOLDED_TOOL_RESULT.test(originalContent)
+    ) {
+      const recoveryHint = archivedIds.has(originalId)
+        ? "Use its entry in the archive index if available."
+        : "Inspect current state before acting.";
+      return {
+        ...message,
+        content: `[Earlier tool result ${originalId} is unavailable in this context. ${recoveryHint}]`,
+      };
+    }
+
+    const previewOnly = exact === undefined && !hasFullToolResult(originalContent);
+    let content = previewOnly
+      ? `[Partial earlier tool result ${originalId}]\n${originalContent}`
+      : originalContent;
+    if (content.length > Math.min(remaining, 4_000)) {
+      const toolName = original?.name ?? message.name ?? "tool";
+      const archived =
+        recovery &&
+        !previewOnly &&
+        archives.length < MAX_TOOL_RESULT_ARCHIVES &&
+        spillToolResultPreview(originalContent, {
+          maxChars: 512,
+          toolName,
+          workspaceRoot: recovery.workspaceRoot,
+          sessionId: recovery.sessionId,
+        });
+      if (archived) {
+        content = archived.preview;
+        archives.push({ toolCallId: message.tool_call_id, toolName, path: archived.path });
+      } else {
+        content = `[Excerpt of earlier tool result ${originalId} after compaction. Full output unavailable.]\n${originalContent.slice(0, Math.min(600, remaining))}`;
+      }
+    }
+    remaining = Math.max(0, remaining - content.length);
+    replacementIds.set(originalId, message.tool_call_id);
+    return { ...message, content };
+  });
+  return { messages, archives };
+}
 
 /**
  * Find a safe split index in messages that avoids splitting mid-conversation.
@@ -69,9 +249,8 @@ export interface FastModelOption {
 }
 
 /**
- * Run one summarization pass and return the text. Throws on mid-stream error
- * or an empty summary — committing an empty summary would destroy the old
- * messages permanently (see the caller's failure-handling note).
+ * A summary replaces source history. Only a completed text response can
+ * become the new history, even if an interrupted response contains prose.
  */
 async function summarizeForCompact(
   summaryMessages: Message[],
@@ -82,6 +261,7 @@ async function summarizeForCompact(
   abortSignal?.throwIfAborted();
   const chunks: string[] = [];
   let streamError: Error | undefined;
+  let finishReason: string | undefined;
   for await (const event of callModel(
     summaryMessages,
     [],
@@ -94,10 +274,19 @@ async function summarizeForCompact(
       chunks.push(event.delta);
     } else if (event.type === "error") {
       streamError = event.error;
+    } else if (event.type === "tool_use") {
+      streamError ??= new Error("Incomplete summary: the model requested a tool.");
+    } else if (event.type === "done") {
+      finishReason = event.finish_reason;
     }
   }
   abortSignal?.throwIfAborted();
   if (streamError) throw streamError;
+  if (!isCompleteTextFinishReason(finishReason)) {
+    throw new Error(
+      `Incomplete summary (${finishReason ?? "no finish reason"}); keeping original messages.`,
+    );
+  }
   const summary = chunks.join("");
   if (summary.trim() === "") {
     throw new Error(
@@ -204,6 +393,8 @@ export async function autoCompact(
   modelConfig: ModelConfig,
   abortSignal?: AbortSignal,
   fast?: FastModelOption,
+  recovery?: CompactResultRecovery,
+  instructions?: string,
 ): Promise<Message[]> {
   const TAIL_SIZE = 20;
   // Find a safe split point. Slicing at a fixed offset can leave the tail
@@ -232,7 +423,17 @@ export async function autoCompact(
 Be concise but complete. This summary will replace the old messages
 so the conversation can continue with a fresh context window.`;
 
-  const request: Message = { role: "user", content: [{ type: "text", text: summaryPrompt }] };
+  const request: Message = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: instructions
+          ? `${summaryPrompt}\n\nUser instructions for this summary:\n${instructions}`
+          : summaryPrompt,
+      },
+    ],
+  };
 
   // Failure handling is load-bearing (see summarizeForCompact): errors throw
   // so the caller keeps the original history. A configured fast model absorbs
@@ -277,7 +478,7 @@ so the conversation can continue with a fresh context window.`;
     for (; end < messages.length; end++) {
       const result = messages[end];
       if (result.role !== "tool") break;
-      uncertain ||= isUnknownToolOutcome(result);
+      uncertain ||= isPendingToolResult(result);
     }
     if (uncertain) {
       // Retain the original batch as a unit and prefer the request that
@@ -292,18 +493,24 @@ so the conversation can continue with a fresh context window.`;
   const latestRequest = humanRequests.at(-1);
   if (latestRequest !== undefined && latestRequest < splitIndex)
     retained.set(latestRequest, [messages[latestRequest]]);
+  // Tail messages already survive verbatim. Select extra requests from the
+  // part being summarized so short follow-ups cannot displace an older correction.
+  const priorRequestLimit = MAX_RECENT_USER_REQUESTS - 1;
+  const priorRequests = humanRequests.filter(
+    (index) => index < splitIndex && index !== latestRequest,
+  );
   const candidates = new Set([
     ...[...unresolvedRequests].reverse(),
-    ...humanRequests.slice(-MAX_RECENT_USER_REQUESTS).reverse(),
+    ...priorRequests.slice(-priorRequestLimit).reverse(),
   ]);
   // Keep original requests in order under one budget for extra context.
-  let requestBudget = MAX_RECENT_USER_REQUESTS - 1;
+  let requestBudget = priorRequestLimit;
   let textBudget = MAX_PRIOR_REQUEST_CHARS;
   let imageBytes = MAX_IMAGE_BYTES;
   let imageCount = MAX_PRIOR_IMAGES;
   for (const index of candidates) {
     if (requestBudget === 0) break;
-    if (index >= splitIndex || index === latestRequest) continue;
+    if (index === latestRequest) continue;
     const message = messages[index];
     if (message.role !== "user") continue;
     const chars = message.content.reduce(
@@ -335,14 +542,23 @@ so the conversation can continue with a fresh context window.`;
   // COMPACT_BOUNDARY_MARKER so the pipeline's layer 1
   // (getMessagesAfterCompactBoundary) can physically drop everything before it
   // on subsequent turns.
-  const archives = collectToolResultArchives(oldMessages);
+  const reviewArchives = retainPendingStopReview(messages, splitIndex, retained, recovery);
+  const folded = preserveFoldedResults(
+    messages,
+    [...[...retained].sort(([a], [b]) => a - b).flatMap(([, block]) => block), ...tailMessages],
+    recovery,
+  );
+  const archives = [
+    ...collectToolResultArchives(oldMessages),
+    ...folded.archives,
+    ...reviewArchives,
+  ].slice(-MAX_TOOL_RESULT_ARCHIVES);
   return [
     {
       role: "system",
       content: `${COMPACT_BOUNDARY_MARKER}\n${summary}`,
       ...(archives.length > 0 ? { toolResultArchives: archives } : {}),
     },
-    ...[...retained].sort(([a], [b]) => a - b).flatMap(([, block]) => block),
-    ...tailMessages,
+    ...folded.messages,
   ];
 }

@@ -6,6 +6,7 @@ import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { ContentBlock, PermissionMode } from "./types.js";
 import { terminateOwnedProcess } from "./utils/owned-process.js";
+import type { WorkflowRecoveryStatus } from "./workflow.js";
 
 export interface SDKDiagnostic {
   type: string;
@@ -13,6 +14,8 @@ export interface SDKDiagnostic {
   [field: string]: unknown;
 }
 export interface CanUseToolContext {
+  /** The CLI's control request ID for this approval, including its withdrawal. */
+  requestId: string;
   signal: AbortSignal;
   suggestions: unknown[];
 }
@@ -24,6 +27,22 @@ export type CanUseTool = (
   input: Record<string, unknown>,
   context: CanUseToolContext,
 ) => Promise<CanUseToolResult>;
+
+/** One inline definition accepted by the CLI's --agents JSON object. */
+export type SDKAgentDefinition = ({ prompt: string } | { systemPrompt: string }) & {
+  description: string;
+  whenToUse?: string;
+  tools?: readonly string[];
+  disallowedTools?: readonly string[];
+  model?: string;
+  effort?: string;
+  skills?: readonly string[];
+  permissionMode?: string;
+  background?: boolean;
+  isolation?: "worktree";
+  maxTurns?: number | string;
+  memory?: "user" | "project" | "local";
+};
 
 export interface QueryOptions {
   cliExecutable?: string;
@@ -41,8 +60,14 @@ export interface QueryOptions {
   /** Observe process lifecycle without affecting query behavior. */
   onDiagnostic?: (event: SDKDiagnostic) => void;
   resume?: string;
+  /** Inline agent definitions for this CLI process. Supply them again when resuming. */
+  agents?: Readonly<Record<string, SDKAgentDefinition>>;
+  /** Model-visible tool selection, passed to --tools. An empty array disables tools. */
+  tools?: string[];
   allowedTools?: string[];
   disallowedTools?: string[];
+  /** Additional workspace directories explicitly granted through --add-dir. */
+  additionalDirectories?: readonly string[];
   /** Additional settings file or JSON string accepted by the selected CLI. */
   settings?: string;
   /** Empty disables user/project/local sources; explicit settings still apply. */
@@ -51,6 +76,13 @@ export interface QueryOptions {
   /** Permission callback; enables the CLI's stdio control protocol. */
   canUseTool?: CanUseTool;
 }
+export interface SDKWorkflowRecovery {
+  tool_use_id: string;
+  checkpoint_id: string;
+  status: WorkflowRecoveryStatus;
+  unconfirmed_workers: Array<{ invocation_id: string; location: string }>;
+}
+
 export interface SDKMessage {
   type: string;
   session_id?: string;
@@ -58,7 +90,19 @@ export interface SDKMessage {
   subtype?: string;
   is_error?: boolean;
   result?: string;
+  /** Details supplied on a system/compact_boundary frame. Field availability depends on the CLI. */
+  compact_metadata?: {
+    trigger: string;
+    pre_messages?: number;
+    post_messages?: number;
+    persisted?: boolean;
+    [field: string]: unknown;
+  };
   usage_incomplete?: true;
+  /** The turn ran but its final session snapshot could not be saved. */
+  session_save_failed?: true;
+  /** Published checkpoints for unresolved Workflow calls, on a resumed init frame. */
+  workflow_recovery?: SDKWorkflowRecovery[];
   [field: string]: unknown;
 }
 /** Query generator with mid-turn control methods (official SDK shape). */
@@ -110,6 +154,7 @@ export function query(input: {
   let controlSeq = 0;
   let closing = false;
   let sessionFailed = false;
+  let outputEnded = false;
   let wake: (() => void) | undefined;
   const inputAbort = new AbortController();
   const notify = () => {
@@ -129,9 +174,16 @@ export function query(input: {
     for (const controller of activePermissionCallbacks.values()) controller.abort(reason);
     activePermissionCallbacks.clear();
   };
+  const queryAbortError = () =>
+    Object.assign(new Error("The operation was aborted", { cause: options.signal?.reason }), {
+      name: "AbortError",
+      code: "ABORT_ERR",
+    });
   const writeLine = (value: unknown) => {
+    if (options.signal?.aborted) throw queryAbortError();
     if (sessionFailed) throw new Error("CLI session failed");
-    if (closing || !child || child.stdin.destroyed || child.stdin.writableEnded)
+    if (outputEnded) throw new Error("CLI output ended");
+    if (inputAbort.signal.aborted || !child || child.stdin.destroyed || child.stdin.writableEnded)
       throw new Error("CLI stdin is not writable (query not started or already finished)");
     child.stdin.write(`${JSON.stringify(value)}\n`);
   };
@@ -151,12 +203,19 @@ export function query(input: {
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
-  const rejectAllPending = (reason: string) => {
+  const rejectAllPending = (reason: string | Error) => {
     for (const pending of pendingControl.values()) {
       clearTimeout(pending.timer);
-      pending.reject(new Error(reason));
+      pending.reject(typeof reason === "string" ? new Error(reason) : reason);
     }
     pendingControl.clear();
+  };
+  const finishOutput = () => {
+    if (outputEnded) return;
+    outputEnded = true;
+    inputAbort.abort("CLI output ended");
+    abortPermissionCallbacks("CLI output ended");
+    rejectAllPending("CLI output ended before the control response arrived");
   };
   let shutdownSent = false;
   const requestShutdown = () => {
@@ -168,11 +227,11 @@ export function query(input: {
     );
   };
   const requestClose = () => {
-    if (resultsSeen < promptsSent) requestShutdown();
     closing = true;
     inputAbort.abort("query closed");
     abortPermissionCallbacks("query closed");
     rejectAllPending("query closed before the control response arrived");
+    if (resultsSeen < promptsSent) requestShutdown();
     notify();
   };
   // Stdin must outlive the prompts: control methods (interrupt) and permission
@@ -210,9 +269,12 @@ export function query(input: {
     if (options.includePartialMessages) argv.push("--include-partial-messages");
     if (options.includeHookEvents) argv.push("--include-hook-events");
     if (options.model) argv.push("--model", options.model);
+    if (options.agents !== undefined) argv.push("--agents", JSON.stringify(options.agents));
+    if (options.tools !== undefined) argv.push("--tools", options.tools.join(","));
     if (options.allowedTools?.length) argv.push("--allowedTools", options.allowedTools.join(","));
     if (options.disallowedTools?.length)
       argv.push("--disallowedTools", options.disallowedTools.join(","));
+    for (const directory of options.additionalDirectories ?? []) argv.push("--add-dir", directory);
     if (options.settings) argv.push("--settings", options.settings);
     if (options.settingSources) argv.push("--setting-sources", options.settingSources.join(","));
     if (options.canUseTool) argv.push("--permission-prompt-tool", "stdio");
@@ -245,6 +307,7 @@ export function query(input: {
       diagnostic("process_closed", { pid: proc.pid, exit_code: code, signal });
       inputAbort.abort("CLI closed");
     });
+    const hasExited = () => proc.exitCode !== null || proc.signalCode !== null;
     const waitForClose = async (timeoutMs: number): Promise<boolean> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -259,11 +322,13 @@ export function query(input: {
       }
     };
     let termination: Promise<void> | undefined;
+    let nativeTerminationStarted = false;
     const terminate = () =>
       (termination ??= (async () => {
         diagnostic("termination_started", { pid: proc.pid });
         requestShutdown();
-        if (!(await waitForClose(250))) {
+        if (!(await waitForClose(250)) && !hasExited()) {
+          nativeTerminationStarted = true;
           diagnostic("native_termination_started", { pid: proc.pid });
           try {
             await terminateOwnedProcess(proc);
@@ -275,9 +340,10 @@ export function query(input: {
         }
       })());
     const abortInput = () => {
-      requestShutdown();
       inputAbort.abort(options.signal?.reason);
+      rejectAllPending(queryAbortError());
       abortPermissionCallbacks("query aborted");
+      requestShutdown();
       // Cleanup proceeds even when the consumer is paused. The local shutdown
       // frame cancels execution before native tree termination can finish.
       void terminate().catch(() => {});
@@ -297,8 +363,15 @@ export function query(input: {
         if (await waitForClose(1000)) return;
       }
       await terminate();
-      if (!(await waitForClose(1000)))
-        throw new Error("CLI process did not close after termination", { cause });
+      if (await waitForClose(1000)) return;
+      if (hasExited()) {
+        // A descendant may still hold an inherited pipe after the CLI has exited.
+        proc.stdin.destroy();
+        proc.stdout.destroy();
+        proc.stderr.destroy();
+        if (await waitForClose(1000)) return;
+      }
+      throw new Error("CLI process did not close after termination", { cause });
     };
     void finished.catch(() => {});
     let inputFailed = false;
@@ -358,6 +431,9 @@ export function query(input: {
       } catch (error) {
         inputFailed = true;
         inputFailure = error;
+        inputAbort.abort("prompt input failed");
+        abortPermissionCallbacks("prompt input failed");
+        rejectAllPending("Prompt input failed before the control response arrived");
         void terminate().catch(() => {});
       } finally {
         inputAbort.signal.removeEventListener("abort", releaseInput);
@@ -405,6 +481,7 @@ export function query(input: {
         session_id: message.session_id,
         event_type: message.event_type ?? streamEvent?.type,
         event_count: message.event_count,
+        last_event_at: message.last_event_at,
         attempt: message.attempt,
         provider: message.provider,
         model: message.model,
@@ -425,6 +502,7 @@ export function query(input: {
         reason: message.reason,
         tool_name: message.tool_name,
         result_count: message.result_count,
+        tool_batch: message.tool_batch,
         result_is_error: message.type === "result" ? message.is_error === true : undefined,
         result_text:
           message.type === "result" ? String(message.result ?? "").slice(-4000) : undefined,
@@ -507,6 +585,7 @@ export function query(input: {
               });
               continue;
             }
+            if (inputAbort.signal.aborted) continue;
             const requestId = message.request_id;
             const request = message.request as
               | {
@@ -554,6 +633,7 @@ export function query(input: {
               void (async () => {
                 try {
                   const decision = await canUseTool(request.tool_name ?? "", request.input ?? {}, {
+                    requestId,
                     signal: callbackSignal,
                     suggestions: request.permission_suggestions ?? [],
                   });
@@ -654,18 +734,16 @@ export function query(input: {
           }
           push(message);
         }
-        inputAbort.abort("CLI output ended");
+        finishOutput();
         await feeder;
+        // Replies can no longer arrive. Close the owned process independently
+        // of the consumer, while retaining messages already queued for delivery.
+        const missingResults = !sessionFailed && resultsSeen < promptsSent;
+        const eofNeedsCleanup = !closing && !(await waitForClose(0));
+        if (eofNeedsCleanup) await stopOwnedProcess();
         const code = await finished;
         if (inputFailed) throw inputFailure;
-        if (options.signal?.aborted)
-          throw Object.assign(
-            new Error("The operation was aborted", { cause: options.signal.reason }),
-            {
-              name: "AbortError",
-              code: "ABORT_ERR",
-            },
-          );
+        if (options.signal?.aborted) throw queryAbortError();
         // Review fix ("异常终止被当作正常结束"): signal kills surface as
         // code === null and were silently treated as success; and once ANY result
         // frame had been seen, later non-zero exits were ignored too. Both paths
@@ -673,22 +751,29 @@ export function query(input: {
         // non-zero (or was signalled, unless WE aborted it) → emit an error frame
         // so consumers can distinguish complete from truncated runs.
         const abortedByUs = code === null && options.signal?.aborted === true;
+        const forcedIncompleteExit = missingResults && eofNeedsCleanup && nativeTerminationStarted;
         if (code !== 0 && !abortedByUs) {
-          if (!resultSeen) throw new Error(`CLI exited ${code ?? "on a signal"}: ${stderr}`);
+          if (!resultSeen && !forcedIncompleteExit)
+            throw new Error(`CLI exited ${code ?? "on a signal"}: ${stderr}`);
+          const boundary = resultSeen ? "after the result frame" : "after stdout closed";
           push({
             type: "system",
             subtype: "abnormal_exit",
             is_error: true,
-            message: `CLI exited ${code ?? "on a signal"} after the result frame: ${stderr.slice(-500)}`,
+            message: `CLI exited ${code ?? "on a signal"} ${boundary}: ${stderr.slice(-500)}`,
           });
         }
-        if (!sessionFailed && resultsSeen < promptsSent && !options.signal?.aborted && !closing)
+        if (missingResults && !options.signal?.aborted && !closing)
           throw new Error(`CLI closed before all query results (${resultsSeen}/${promptsSent})`);
       } catch (error) {
+        if (!outputEnded) {
+          finishOutput();
+          if (!closing) void terminate().catch(() => {});
+        }
         readerFailed = true;
         readerError = error;
       } finally {
-        rejectAllPending("CLI exited before the control response arrived");
+        finishOutput();
         readerDone = true;
         notify();
       }

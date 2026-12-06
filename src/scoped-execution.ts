@@ -26,6 +26,18 @@ export function scopedHooks(
   if (!count) return parent;
   if (!parent) return registry;
   return {
+    hasBlockingStopHook() {
+      return parent.hasBlockingStopHook?.() === true || registry.hasBlockingStopHook();
+    },
+    hasToolHooks(toolName) {
+      return (parent.hasToolHooks?.(toolName) ?? true) || registry.hasToolHooks(toolName);
+    },
+    hasPostToolHook(toolName, failed) {
+      return (
+        (parent.hasPostToolHook?.(toolName, failed) ?? true) ||
+        registry.hasPostToolHook(toolName, failed)
+      );
+    },
     async runPre(payload) {
       const first = await parent.runPre(payload);
       if (first.block) return first;
@@ -46,13 +58,16 @@ export function scopedHooks(
     },
     async runStop(payload) {
       const first = await parent.runStop?.(payload);
+      payload.abortSignal?.throwIfAborted();
       if (first?.blockingError || first?.preventContinuation) return first;
       return registry.runStop(payload);
     },
-    async runEvent(event, payload) {
-      const first = (await parent.runEvent?.(event, payload)) || undefined;
+    async runEvent(event, payload, abortSignal) {
+      const cancellation: [AbortSignal?] = abortSignal ? [abortSignal] : [];
+      const first = (await parent.runEvent?.(event, payload, ...cancellation)) || undefined;
+      abortSignal?.throwIfAborted();
       if (first?.block) return first;
-      const second = await registry.runEvent(event, payload);
+      const second = await registry.runEvent(event, payload, ...cancellation);
       // mergeEventOutcomes keeps the STRONGEST permission decision across
       // layers — an inner "allow" must not override an outer deny/ask.
       const merged = mergeEventOutcomes(first, second);

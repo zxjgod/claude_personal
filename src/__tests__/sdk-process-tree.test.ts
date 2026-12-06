@@ -43,7 +43,10 @@ for (const [surface, background] of [
   ["Python disconnect", true],
   ["Python cancelled", false],
   ["Python cancelled", true],
-] as const)
+  ["Python native fallback", true],
+] as const) {
+  const pythonNative = surface === "Python native fallback";
+  const ignoreShutdown = surface === "TS resume after stop" || pythonNative;
   it.skipIf(surface.startsWith("Python") && !hasPython)(
     `${surface} stops the real CLI and its process tree (background=${background})`,
     async () => {
@@ -61,7 +64,7 @@ for (const [surface, background] of [
         cli,
         `import fs from 'node:fs';fs.writeFileSync('cli.pid',String(process.pid));
 ${
-  surface === "TS resume after stop"
+  ignoreShutdown
     ? `
 // Simulate a host without cooperative shutdown, forcing the native tree fallback.
 const {PassThrough}=await import('node:stream');
@@ -69,7 +72,8 @@ const readline=await import('node:readline');
 const raw=process.stdin, filtered=new PassThrough();
 Object.defineProperty(process,'stdin',{value:filtered});
 void(async()=>{for await(const line of readline.createInterface({input:raw})) {
-  if(JSON.parse(line).request?.subtype!=='shutdown') filtered.write(line+'\\n');
+  if(JSON.parse(line).request?.subtype==='shutdown') fs.writeFileSync('shutdown.filtered','received');
+  else filtered.write(line+'\\n');
 }filtered.end();})();`
     : ""
 }
@@ -191,7 +195,7 @@ await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
       );
       try {
         if (surface.startsWith("Python")) {
-          const script = `import asyncio,os
+          const script = `import asyncio,os,signal,sys
 from pathlib import Path
 from ccr_sdk import CCRClient
 async def main():
@@ -209,6 +213,10 @@ async def main():
             else: await client.disconnect()
     except asyncio.CancelledError:
         if os.environ['CANCEL_CLIENT']!='1': raise
+    if os.environ['NATIVE_FALLBACK']=='1':
+        assert Path('shutdown.filtered').read_text()=='received'
+        if sys.platform=='linux':
+            assert client._process.returncode==-signal.SIGKILL,client._process.returncode
 asyncio.run(asyncio.wait_for(main(),30))
 `;
           await execute(python, ["-c", script], {
@@ -221,6 +229,7 @@ asyncio.run(asyncio.wait_for(main(),30))
               PYTHONPATH: path.resolve("python"),
               CLI_PATH: cli,
               CANCEL_CLIENT: surface === "Python cancelled" ? "1" : "0",
+              NATIVE_FALLBACK: pythonNative ? "1" : "0",
             },
           });
         } else {
@@ -346,3 +355,4 @@ asyncio.run(asyncio.wait_for(main(),30))
     },
     50000,
   );
+}

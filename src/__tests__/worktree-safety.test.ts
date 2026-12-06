@@ -48,6 +48,22 @@ afterEach(() => {
   resetWorktrees("safe-wt");
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
+
+it("preserves Git's process status when adding a worktree fails", async () => {
+  await worktreeGit(["branch", "codex/occupied"], root);
+
+  const failed = createIsolatedWorktree(root, "occupied");
+  await expect(failed).rejects.toMatchObject({
+    code: expect.any(Number),
+    signal: null,
+    killed: false,
+  });
+  const error = await failed.catch((rejection: unknown) => rejection);
+  if (!(error instanceof Error) || !("code" in error)) throw new Error("Expected a Git failure");
+  expect(String(error)).toContain("worktree add");
+  expect(String(error)).toContain(`code=${error.code}, signal=null, killed=false`);
+});
+
 it.skipIf(process.platform !== "win32")(
   "reopens and safely cleans worktrees created through a Windows short path",
   async ({ skip }) => {

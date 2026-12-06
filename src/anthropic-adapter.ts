@@ -20,8 +20,7 @@ import {
 import { prepareMultimodalMessages } from "./multimodal.js";
 import { checkResponseForCacheBreak, recordPromptState } from "./prompt-cache.js";
 import { DYNAMIC_BOUNDARY } from "./system-prompt.js";
-import { DEFAULT_MAX_RESULT_CHARS, truncateToolResult } from "./tools/truncation.js";
-import { resolveTool } from "./tools/utils/official-names.js";
+import { modelToolResultText } from "./tools/truncation.js";
 import type {
   Message,
   ModelCaller,
@@ -31,6 +30,7 @@ import type {
   ThinkingBlock,
   Tool,
 } from "./types.js";
+import { isToolResultError } from "./types.js";
 import { createStallController } from "./utils/cancellation.js";
 
 // --- Types kept intentionally local ---
@@ -94,13 +94,6 @@ export function formatSystemForAnthropic(
 }
 
 // --- Message conversion ---
-
-/** Get the max chars cap for a tool. Returns DEFAULT_MAX_RESULT_CHARS as fallback. */
-function getToolMaxChars(toolName: string, tools: Tool[]): number {
-  const tool = resolveTool(toolName, tools);
-  if (tool?.maxResultSizeChars) return tool.maxResultSizeChars;
-  return DEFAULT_MAX_RESULT_CHARS;
-}
 
 export function convertMessagesToAnthropic(
   messages: Message[],
@@ -190,9 +183,7 @@ export function convertMessagesToAnthropic(
       case "tool": {
         // P0-1 Fix: truncate tool result at API-call time, not in message history.
         // The full result is preserved in messages[] for session snapshot / resume.
-        const maxChars = getToolMaxChars(msg.name ?? "", tools);
-        const truncated = truncateToolResult(msg.content, maxChars);
-        const apiContent = truncated.truncated ? truncated.preview : msg.content;
+        const apiContent = modelToolResultText(msg, tools);
         // Anthropic requires tool results in a user message.
         out.push({
           role: "user",
@@ -201,6 +192,7 @@ export function convertMessagesToAnthropic(
               type: "tool_result",
               tool_use_id: msg.tool_call_id,
               content: apiContent,
+              ...(isToolResultError(msg) && { is_error: true }),
             },
           ],
         });
@@ -500,12 +492,45 @@ export const anthropicCaller: ModelCaller = async function* (
     // and are COMPLETE at that block's content_block_stop — no need to wait
     // for finalMessage(). Emitting tool_use at the block boundary lets the
     // agent loop's StreamingToolExecutor start safe tools (Read/Grep/…) while
-    // the model is still generating the rest of the turn. Blocks are tracked
-    // by stream index (interleaved thinking can open blocks out of order).
-    const pendingToolUseByIndex = new Map<
-      number,
-      { id: string; name: string; jsonBuf: string; startInput: unknown }
-    >();
+    // the model is still generating the rest of the turn. A later block can
+    // close first, so publish only the ready prefix in message order.
+    type PendingToolUse = {
+      id: string;
+      name: string;
+      jsonBuf: string;
+      startInput: unknown;
+      inInitialMessage?: true;
+      closed?: true;
+    };
+    const pendingToolUseByIndex = new Map<number, PendingToolUse>();
+    const nonToolBlockIndexes = new Set<number>();
+    let nextBlockIndex = 0;
+    const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+      !!value && typeof value === "object" && !Array.isArray(value);
+    function readToolInput(pending: PendingToolUse): unknown {
+      if (!pending.jsonBuf) return pending.startInput;
+      try {
+        return JSON.parse(pending.jsonBuf);
+      } catch {
+        return undefined;
+      }
+    }
+    // Compatible relays can put complete blocks in message_start. Capture
+    // them before the SDK mutates the initial message into its stream snapshot.
+    stream.on("streamEvent", (event) => {
+      if (event.type !== "message_start") return;
+      for (const [index, block] of event.message.content.entries()) {
+        if (block.type === "tool_use")
+          pendingToolUseByIndex.set(index, {
+            id: block.id,
+            name: block.name,
+            jsonBuf: "",
+            startInput: block.input,
+            inInitialMessage: true,
+          });
+        else nonToolBlockIndexes.add(index);
+      }
+    });
     const emittedToolUseIds = new Set<string>();
     let messageStopped = false;
 
@@ -530,7 +555,7 @@ export const anthropicCaller: ModelCaller = async function* (
             // such a stream doesn't execute the tool with empty input.
             startInput: event.content_block.input,
           });
-        }
+        } else nonToolBlockIndexes.add(event.index);
       } else if (event.type === "content_block_delta") {
         if (event.delta.type === "text_delta") {
           yield { type: "text_delta", delta: event.delta.text };
@@ -546,29 +571,21 @@ export const anthropicCaller: ModelCaller = async function* (
         }
       } else if (event.type === "content_block_stop") {
         const pending = pendingToolUseByIndex.get(event.index);
-        if (pending) {
-          pendingToolUseByIndex.delete(event.index);
-          let input: Record<string, unknown>;
-          const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-            !!v && typeof v === "object" && !Array.isArray(v);
-          if (!pending.jsonBuf) {
-            // No deltas arrived for this block: fall back to the start
-            // block's complete input (relay case) instead of parsing an
-            // empty buffer into {}.
-            input = isPlainObject(pending.startInput) ? pending.startInput : {};
-          } else {
-            try {
-              const parsed = JSON.parse(pending.jsonBuf);
-              input = isPlainObject(parsed) ? parsed : {};
-            } catch {
-              // Malformed/fragmented stream — skip; finalMessage() below is
-              // the authoritative fallback and still emits this block.
-              continue;
-            }
-          }
-          emittedToolUseIds.add(pending.id);
-          yield { type: "tool_use", id: pending.id, name: pending.name, input };
+        if (pending) pending.closed = true;
+      }
+      for (;;) {
+        if (nonToolBlockIndexes.delete(nextBlockIndex)) {
+          nextBlockIndex++;
+          continue;
         }
+        const pending = pendingToolUseByIndex.get(nextBlockIndex);
+        if (!pending?.closed) break;
+        const parsed = readToolInput(pending);
+        if (pending.jsonBuf && parsed === undefined) break;
+        pendingToolUseByIndex.delete(nextBlockIndex++);
+        const input = isPlainObject(parsed) ? parsed : {};
+        emittedToolUseIds.add(pending.id);
+        yield { type: "tool_use", id: pending.id, name: pending.name, input };
       }
     }
 
@@ -582,24 +599,42 @@ export const anthropicCaller: ModelCaller = async function* (
 
     if (!messageStopped) throw new IncompleteModelStreamError("message_stop");
     const final = confirmedMessage ?? (await stream.finalMessage());
+    // M40: use the shared length continuation path for Anthropic's output limit.
+    const stopReason = final.stop_reason;
+    const finishReason = stopReason === "max_tokens" ? "length" : (stopReason ?? "unknown");
 
     // Collect signed thinking blocks alongside tool_use. They are attached to
     // the `done` event (atomic handoff: the signature only exists here, never
     // in deltas) and the agent loop stores them on the assistant message for
     // verbatim passback in convertMessagesToAnthropic above.
     const thinkingBlocks: Array<ThinkingBlock | RedactedThinkingBlock> = [];
-    for (const block of final.content) {
+    for (const [index, block] of final.content.entries()) {
       if (block.type === "tool_use") {
         // Blocks already emitted at their content_block_stop boundary are
-        // skipped — re-emitting would double-fire the loop's early-start
-        // executor. Blocks that only exist here (malformed stream, or the
-        // loop broke early on a boundary parse failure) still emit.
+        // skipped — re-emitting would double-fire the loop's executor.
         if (emittedToolUseIds.has(block.id)) continue;
+        let input: unknown;
+        if (finishReason === "length") {
+          // The SDK accepts partial JSON in its snapshot. A truncated turn
+          // can only publish fallback blocks backed by complete wire input.
+          const pending = pendingToolUseByIndex.get(index);
+          if (
+            !pending ||
+            pending.id !== block.id ||
+            pending.name !== block.name ||
+            !(pending.closed || pending.jsonBuf || pending.inInitialMessage)
+          )
+            continue;
+          input = readToolInput(pending);
+          if (!isPlainObject(input)) continue;
+        } else {
+          input = block.input ?? {};
+        }
         yield {
           type: "tool_use",
           id: block.id,
           name: block.name,
-          input: (block.input ?? {}) as Record<string, unknown>,
+          input: input as Record<string, unknown>,
         };
       } else if (block.type === "thinking") {
         thinkingBlocks.push({
@@ -633,14 +668,6 @@ export const anthropicCaller: ModelCaller = async function* (
           `(cache read ${cacheRead} tokens, creation ${cacheCreation})`,
       );
     }
-
-    // M40: Anthropic reports output truncation as stop_reason "max_tokens",
-    // but the agent loop's truncation recovery keys off the OpenAI-style
-    // finish_reason "length". Normalize here so a truncated Anthropic stream
-    // triggers the same continue-and-recover path instead of silently
-    // returning a half answer as if complete.
-    const stopReason = final.stop_reason;
-    const finishReason = stopReason === "max_tokens" ? "length" : (stopReason ?? "end_turn");
 
     yield {
       type: "done",

@@ -29,6 +29,7 @@ import {
   acknowledgeCheckpointRewind,
   type RestoreResult,
   readCheckpointRewind,
+  recoverCheckpointWrite,
   resetCheckpoints,
   restoreToTurn,
   turnOfMessage,
@@ -40,6 +41,7 @@ import { deleteRunsInDir } from "./subagent-store.js";
 import { SCHEDULE_INPUT_RETENTION_MS } from "./tools/extended/schedule-scope.js";
 import { firstUserPreview } from "./tui/history-replay.js";
 import {
+  isCompleteTextFinishReason,
   isUnknownToolOutcome,
   type Message,
   type SystemMessage,
@@ -150,8 +152,10 @@ function toolBatchResults(block: Message[]): Map<string, ToolResultMessage> {
   return results;
 }
 
-function hasKnownToolOutcome(message: ToolResultMessage | undefined): boolean {
-  return message !== undefined && !isUnknownToolOutcome(message);
+function toolResultProgress(message: ToolResultMessage | undefined): number {
+  if (!message) return 0;
+  if (isUnknownToolOutcome(message)) return 1;
+  return message.outputPending ? 2 : 3;
 }
 
 function mergeToolBlock(preferred: Message[], other: Message[]): Message[] {
@@ -164,9 +168,7 @@ function mergeToolBlock(preferred: Message[], other: Message[]): Message[] {
     const saved = existing.get(id);
     const alternative = incoming.get(id);
     const result =
-      !saved || (!hasKnownToolOutcome(saved) && hasKnownToolOutcome(alternative))
-        ? alternative
-        : saved;
+      toolResultProgress(alternative) > toolResultProgress(saved) ? alternative : saved;
     if (result) results.push(result);
   }
   return [first, ...results];
@@ -206,8 +208,8 @@ function reconcileToolProgress(disk: Message[], local: Message[], previous: Mess
     const advanced = merged.some(
       (message) =>
         message.role === "tool" &&
-        hasKnownToolOutcome(message) &&
-        !hasKnownToolOutcome(oldResults.get(message.tool_call_id)),
+        !isUnknownToolOutcome(message) &&
+        toolResultProgress(message) > toolResultProgress(oldResults.get(message.tool_call_id)),
     );
     if (!advanced) continue;
     // Bring back a shared batch that one summary omitted before the other
@@ -419,7 +421,7 @@ export function normalizeFinishReason(raw: string | undefined): string | undefin
   if (!raw) return undefined;
   const lower = raw.toLowerCase();
   // Natural completion
-  if (["stop", "end_turn", "completed", "end"].includes(lower)) return "stop";
+  if (isCompleteTextFinishReason(raw)) return "stop";
   // Token limit reached
   if (["length", "max_tokens", "token_limit"].includes(lower)) return "length";
   // Tool use
@@ -543,11 +545,22 @@ interface SessionSaveOptions {
   name?: string;
   /** A final save waits for the session lock and reports acquisition failure. */
   waitForLock?: boolean;
+  /** Use the normal retry budget and report failure to acquire the session lock. */
+  requireLock?: boolean;
+  /** Cancel the save up to the atomic publication of the new snapshot. */
+  signal?: AbortSignal;
   scheduledInputKey?: string;
 }
 
 interface SessionSaveRequest extends SessionSaveOptions {
   rewrite?: { observed: Message[]; files?: RewindTarget };
+  /** The caller will replace its live history with the committed messages. */
+  adoptSavedMessages?: boolean;
+}
+
+interface SessionSaveResult {
+  messages: Message[];
+  restored?: RestoreResult;
 }
 
 interface RewindTarget {
@@ -723,10 +736,22 @@ export class SessionMemory {
     });
   }
 
-  private async publishSnapshot(filePath: string, json: string): Promise<void> {
+  private async publishSnapshot(
+    filePath: string,
+    json: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const tmpPath = `${filePath}.${process.pid}.tmp`;
-    await fsPromises.writeFile(tmpPath, json, "utf-8");
-    await renameWithRetry(tmpPath, filePath);
+    try {
+      await fsPromises.writeFile(tmpPath, json, { encoding: "utf-8", signal });
+      await renameWithRetry(tmpPath, filePath, undefined, () => signal?.throwIfAborted());
+    } catch (error) {
+      if (signal) {
+        await fsPromises.rm(tmpPath, { force: true }).catch(() => {});
+        signal.throwIfAborted();
+      }
+      throw error;
+    }
   }
 
   private async finishPendingRewind(sessionId: string, filePath: string): Promise<void> {
@@ -1112,6 +1137,22 @@ export class SessionMemory {
     await this.enqueueSave(sessionId, messages, options);
   }
 
+  /** Commit a manual compaction and return the exact transcript published under the session lock. */
+  async saveCompaction(
+    sessionId: string,
+    messages: Message[],
+    signal?: AbortSignal,
+  ): Promise<Message[]> {
+    const saved = await this.enqueueSave(sessionId, messages, {
+      taskState: "paused",
+      requireLock: true,
+      signal,
+      adoptSavedMessages: true,
+    });
+    if (!saved) throw new Error("Compacted session was not saved");
+    return saved.messages;
+  }
+
   /** Validate what the caller saw before replacing history and fencing older writers. */
   async rewriteHistory(
     sessionId: string,
@@ -1119,18 +1160,19 @@ export class SessionMemory {
     messages: Message[],
     files?: RewindTarget,
   ): Promise<RestoreResult | undefined> {
-    return this.enqueueSave(sessionId, messages, {
+    const saved = await this.enqueueSave(sessionId, messages, {
       taskState: "paused",
       waitForLock: true,
       rewrite: { observed: [...observed], files },
     });
+    return saved?.restored;
   }
 
   private enqueueSave(
     sessionId: string,
     messages: Message[],
     options?: SessionSaveRequest,
-  ): Promise<RestoreResult | undefined> {
+  ): Promise<SessionSaveResult | undefined> {
     // A queued save keeps the messages and revision it was requested with.
     const snapshot = [...messages];
     const revision = this.historyRevisions.get(sessionId);
@@ -1149,7 +1191,8 @@ export class SessionMemory {
     messages: Message[],
     revision: string | undefined,
     options: SessionSaveRequest | undefined,
-  ): Promise<RestoreResult | undefined> {
+  ): Promise<SessionSaveResult | undefined> {
+    options?.signal?.throwIfAborted();
     this.ensureDir();
 
     const filePath = this.sessionPath(sessionId);
@@ -1179,6 +1222,7 @@ export class SessionMemory {
       try {
         release = await this.lockSession(sessionId, options?.waitForLock === true);
       } catch (lockError) {
+        if (options?.waitForLock || options?.requireLock) throw lockError;
         // Lock budget exhausted (another process holds it — the exact
         // dual-terminal case the lock exists for) or lockfile I/O failure.
         // SKIP this save instead of rejecting (review follow-up H1): callers
@@ -1186,10 +1230,6 @@ export class SessionMemory {
         // there surfaces as an unhandledRejection that tears down the whole
         // REPL. The next turn re-saves the same (in-memory) messages, so
         // skipping costs at most one save point. Warn once per session.
-        // EXCEPTION (review fix): a waitForLock save is the FINAL save —
-        // skipping it silently loses the tail of the conversation, so it
-        // throws and the exit path reports the failure.
-        if (options?.waitForLock) throw lockError;
         if (!this.warnedLockSkip.has(sessionId)) {
           this.warnedLockSkip.add(sessionId);
           console.warn(
@@ -1200,6 +1240,7 @@ export class SessionMemory {
         }
         return;
       }
+      options?.signal?.throwIfAborted();
       if (fs.existsSync(`${filePath}.rewind`)) await this.finishPendingRewind(sessionId, filePath);
 
       // P2: prefer the in-memory last-written object over re-loading (and
@@ -1345,7 +1386,7 @@ export class SessionMemory {
           ),
         );
       }
-      await this.publishSnapshot(filePath, json);
+      await this.publishSnapshot(filePath, json, options?.signal);
       if (rewindTarget && data.historyRevision) {
         try {
           acknowledgeCheckpointRewind(sessionId, data.historyRevision);
@@ -1367,7 +1408,7 @@ export class SessionMemory {
       writtenStamp = await sessionFileStamp(filePath);
       this.rememberSnapshot(sessionId, {
         data,
-        localMessages: messages,
+        localMessages: options?.adoptSavedMessages ? data.messages : messages,
         fileStamp: writtenStamp,
       });
     } finally {
@@ -1400,7 +1441,7 @@ export class SessionMemory {
       // Catalog update is best-effort; don't fail the save if it errors
       console.warn("session-memory: failed to update catalog preview:", error);
     }
-    return restoreResult;
+    return { messages: data.messages, restored: restoreResult };
   }
 
   /**
@@ -1536,6 +1577,7 @@ export class SessionMemory {
     const before = await sessionFileStamp(filePath);
     const data = await this.load(sessionId);
     if (!data) return null;
+    recoverCheckpointWrite(sessionId, this.workspaceRoot);
     const after = await sessionFileStamp(filePath);
     this.historyRevisions.set(sessionId, data.historyRevision);
     // Keep what the caller read even if a concurrent write made the file stamp

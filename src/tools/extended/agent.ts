@@ -10,14 +10,11 @@ import { prepareAgentHooks, scopedHooks } from "../../scoped-execution.js";
 import { z } from "zod";
 import { agentLoop } from "../../agent-loop.js";
 import { type AgentMcpHandle, prepareAgentMcpServers } from "../../agents/agent-mcp.js";
-import {
-  delegationBudgetFromEnv,
-  remainingInvocationBudget,
-  requiredWorktreeTypesFromEnv,
-} from "../../delegation-budget.js";
+import { delegationBudgetFromEnv, remainingInvocationBudget } from "../../delegation-budget.js";
 import { createModelCaller } from "../../llm-adapter.js";
 import { policyDecision } from "../../permission-policy.js";
 import { recordSidechainReport } from "../../sidechain-transcript.js";
+import { withSubagentCheckpoints } from "../../subagent-checkpoints.js";
 import {
   consumeSubagentLoop,
   subagentFinishReason,
@@ -27,11 +24,15 @@ import { blockedOutputNotice, scanSubagentOutput } from "../../subagent-output-s
 import {
   claimRun,
   createRun,
+  findLegacySubagentRuns,
+  getSubagentForkMessages,
+  getSubagentResumeMessages,
   isRunActive,
-  loadRun,
+  loadSubagentRunForResume,
+  missingSubagentWorktreeError,
   releaseRun,
   type SubagentRunRecord,
-  saveRun,
+  subagentWorkerSessionId,
 } from "../../subagent-store.js";
 import {
   buildSubagentSystemPrompt,
@@ -44,6 +45,7 @@ import {
   resolveSubagentTools,
   resolveSubagentType,
   subagentModelConfig,
+  worktreeRequiredForSubagent,
 } from "../../subagents.js";
 import {
   deriveSubContext,
@@ -51,15 +53,13 @@ import {
   type PermissionMode,
   type SubAgentProgress,
   type Tool,
-  type ToolResult,
 } from "../../types.js";
 import { CancellationScope } from "../../utils/cancellation.js";
 import { Semaphore } from "../../utils/semaphore.js";
 import { createSubAgentApprover } from "../../utils/subagent-security.js";
 import {
-  createIsolatedWorktree,
+  createAgentWorktree,
   finishIsolatedWorktree,
-  randomWorktreeName,
   reopenAgentWorktree,
   type WorktreeInfo,
 } from "../../worktrees.js";
@@ -97,21 +97,6 @@ const MAX_CONCURRENCY = (() => {
 })();
 
 const agentSlots = new Semaphore(MAX_CONCURRENCY, "Agent");
-
-// ============================================================
-// Worktree isolation helpers
-// ============================================================
-
-async function createWorktree(
-  workspaceRoot: string,
-  _sessionId: string,
-): Promise<WorktreeInfo | { error: string }> {
-  try {
-    return await createIsolatedWorktree(workspaceRoot, randomWorktreeName("agent-wt"));
-  } catch (error) {
-    return { error: String(error) };
-  }
-}
 
 // ============================================================
 // Agent Tool
@@ -216,7 +201,7 @@ export const AgentTool: Tool = buildTool({
   isConcurrencySafe: true,
   timeoutMs: 15 * 60 * 1000,
 
-  async call(input: AgentInput, context): Promise<ToolResult> {
+  call: withSubagentCheckpoints<AgentInput>(async (input, context, checkpoints) => {
     if (context.permissionMode === "plan")
       return { content: "", error: "Plan mode: Agent execution is disabled" };
     const startTime = Date.now();
@@ -370,14 +355,14 @@ export const AgentTool: Tool = buildTool({
       if (wantsFork) {
         return { content: "", error: `resume cannot be combined with subagent_type "fork".` };
       }
-      resumeRecord = loadRun(context.workspaceRoot, context.sessionId, resumeId);
+      resumeRecord = loadSubagentRunForResume(context, resumeId);
       if (!resumeRecord) {
         return {
           content: "",
           error: `No stored agent run "${resumeId}" for this session (see /agents history).`,
         };
       }
-      if (isRunActive(context.workspaceRoot, context.sessionId, resumeId)) {
+      if (isRunActive(context.workspaceRoot, resumeRecord.sessionId, resumeId)) {
         return {
           content: "",
           error: `Agent run "${resumeId}" is still running — wait for it or job_kill it first.`,
@@ -418,20 +403,13 @@ export const AgentTool: Tool = buildTool({
     const subagentType = resolution?.kind === "found" ? resolution.type : undefined;
     // The resumed run's own type name wins for display/progress too.
     const displayName = resumeRecord?.typeName ?? subagentName;
-    const requiredWorktreeTypes = requiredWorktreeTypesFromEnv();
-    const normalizedEffectiveName = normalizeSubagentTypeName(subagentType?.name ?? effectiveName);
-    const canonicalPolicyName = (name: string) => {
-      const resolved = resolveSubagentType(name);
-      return normalizeSubagentTypeName(resolved.kind === "found" ? resolved.type.name : name);
-    };
+    const configuredWorktree =
+      input.isolation === "worktree" || subagentType?.isolation === "worktree";
+    const policyRequiresWorktree = worktreeRequiredForSubagent(subagentType?.name ?? effectiveName);
+    const useWorktree = configuredWorktree || policyRequiresWorktree;
     const isolationEnforced =
       resumeRecord?.isolationEnforced === true ||
-      (!resumeRecord &&
-        input.isolation === undefined &&
-        subagentType?.isolation !== "worktree" &&
-        requiredWorktreeTypes.some(
-          (name) => name === "*" || canonicalPolicyName(name) === normalizedEffectiveName,
-        ));
+      (!resumeRecord && !configuredWorktree && policyRequiresWorktree);
 
     // Official "Disable specific subagents": `permissions.deny` may name a
     // type (`Agent(code-explorer)`). The generic permission gate also denies
@@ -449,6 +427,9 @@ export const AgentTool: Tool = buildTool({
           `(e.g. Agent(${subagentType.name})). Remove the rule or pick another type.`,
       };
     }
+
+    if (resumeRecord && !resumeRecord.worktree && useWorktree)
+      return { content: "", error: missingSubagentWorktreeError(resumeRecord) };
 
     if (remainingInvocationBudget(delegationBudget) <= 0) {
       const retained = resumeRecord?.worktree;
@@ -531,7 +512,7 @@ export const AgentTool: Tool = buildTool({
           );
         const claim = claimRun(
           context.workspaceRoot,
-          context.sessionId,
+          runRecord.sessionId,
           runRecord.agentId,
           resumeRecord,
         );
@@ -550,13 +531,6 @@ export const AgentTool: Tool = buildTool({
             ...(runRecord.toolInvocationIds ?? []),
             context.toolInvocationId,
           ];
-      }
-      // Trust-gate + connect the agent's declared MCP servers BEFORE any
-      // resource acquisition — a denial/errors out without leaking slots.
-      if (subagentType && !isFork) {
-        const prepared = await prepareAgentMcpServers(subagentType, context);
-        if (prepared.kind === "error") return { content: "", error: prepared.error };
-        if (prepared.kind === "ready") agentMcpHandle = prepared.handle;
       }
       // Concurrency guard. Top-level agents QUEUE for a slot — a fan-out of
       // Agent calls is the normal use. NESTED agents must never queue: their
@@ -583,24 +557,43 @@ export const AgentTool: Tool = buildTool({
           return { content: "", error: `Cannot resume agent worktree: ${String(error)}` };
         }
         effectiveWorkspaceRoot = worktree.path;
-      } else if (
-        input.isolation === "worktree" ||
-        subagentType?.isolation === "worktree" ||
-        isolationEnforced
-      ) {
-        const result = await createWorktree(context.workspaceRoot, context.sessionId);
-        if ("error" in result) {
-          return { content: "", error: result.error };
+      } else if (useWorktree) {
+        try {
+          worktree = await createAgentWorktree(context.workspaceRoot);
+        } catch (error) {
+          return { content: "", error: String(error) };
         }
-        worktree = result;
         effectiveWorkspaceRoot = worktree.path;
-        if (runRecord) {
+      }
+
+      const initialMessages = isFork
+        ? getSubagentForkMessages(context.getParentMessages!())
+        : getSubagentResumeMessages(resumeRecord);
+      const messages: Message[] = [
+        ...initialMessages,
+        { role: "user", content: [{ type: "text", text: input.prompt }] },
+      ];
+      // Publish the worktree and its conversation together before setup can wait
+      // on an MCP connection, hooks, or skill approval.
+      if (runRecord) {
+        runRecord.messages = messages;
+        if (worktree) {
           runRecord.worktree = worktree;
           runRecord.isolationEnforced = isolationEnforced;
-          runRecord.status = "running";
-          runStarted = true;
-          saveRun(context.workspaceRoot, runRecord);
         }
+        runRecord.workerSessionId = subagentWorkerSessionId(runRecord);
+        runRecord.status = "running";
+        runStarted = true;
+        const failed = checkpoints.save(runRecord);
+        if (failed) return failed;
+      }
+      if (subagentType && !isFork) {
+        const prepared = await prepareAgentMcpServers(subagentType, context, worktree?.path);
+        if (prepared.kind === "error") {
+          if (worktree) throw new Error(prepared.error);
+          return { content: "", error: prepared.error };
+        }
+        if (prepared.kind === "ready") agentMcpHandle = prepared.handle;
       }
 
       // Build model config with overrides. Precedence (2.1.202 binary B7):
@@ -631,38 +624,28 @@ export const AgentTool: Tool = buildTool({
 
       // Build system prompt
       let systemPrompt: string;
-      let initialMessages: Message[];
       let tools: Tool[];
 
       if (isFork) {
         systemPrompt = context.parentSystemPrompt!;
-        initialMessages = context.getParentMessages!();
         tools = availableTools; // Fork gets all available tools
       } else {
         systemPrompt = buildSubagentSystemPrompt(
           subagentType!,
           [
+            subagentType!.systemPrompt,
+            "",
             input.description || "Sub-agent task",
             await preloadAgentSkills(subagentType!, effectiveWorkspaceRoot, context.askUser),
             ...(agentHooks.note ? ["", agentHooks.note] : []),
           ].join("\n"),
           { workspaceRoot: effectiveWorkspaceRoot },
         );
-        initialMessages = resumeRecord?.messages ?? [];
         tools = [
           ...resolveSubagentTools(subagentType!, availableTools),
           ...(agentMcpHandle?.tools ?? []),
         ];
       }
-
-      // Add user prompt
-      const messages: Message[] = [
-        ...initialMessages,
-        {
-          role: "user",
-          content: [{ type: "text", text: input.prompt }],
-        },
-      ];
 
       // Mark the inherited context by IDENTITY, not index: autoCompact splices
       // this array in place, so a `slice(initialMessages.length)` boundary
@@ -671,20 +654,6 @@ export const AgentTool: Tool = buildTool({
 
       // Create model caller
       const modelCaller = createModelCaller(modelConfig);
-
-      // 拍板 #19: one run record per typed agent (forks excluded). Persisted
-      // "running" now; the finally writes the terminal status + full messages.
-      if (runRecord) {
-        // Seed the record with the live conversation BEFORE the first save:
-        // a crash before the terminal finally used to leave an orphan whose
-        // messages were empty, so a resume knew nothing about the original
-        // task (review fix). The array is mutated in place by the loop, and
-        // the terminal finally below persists the same reference again.
-        runRecord.messages = messages;
-        runRecord.status = "running";
-        runStarted = true;
-        saveRun(context.workspaceRoot, runRecord);
-      }
 
       const remainingBudget = remainingInvocationBudget(delegationBudget);
       effectiveBudgetMs = Number.isFinite(remainingBudget)
@@ -710,7 +679,6 @@ export const AgentTool: Tool = buildTool({
 
       // Run agent loop
       const approver = createSubAgentApprover(context.askUser);
-      const progressRunRecord = runRecord;
 
       const loop = agentLoop(messages, tools, modelCaller, modelConfig, {
         systemPrompt,
@@ -718,12 +686,8 @@ export const AgentTool: Tool = buildTool({
         maxTurns: isFork ? FORK_MAX_TURNS : (subagentType?.maxTurns ?? 20),
         autoCompactThreshold: 50_000,
         abortSignal: workerScope.signal,
-        saveToolBatchProgress: progressRunRecord
-          ? async (progressMessages) => {
-              progressRunRecord.messages = progressMessages;
-              saveRun(context.workspaceRoot, progressRunRecord);
-            }
-          : undefined,
+        requireToolBatchCheckpoint: runRecord ? true : undefined,
+        saveToolBatchProgress: checkpoints.toolBatchWriter(runRecord, workerScope),
         // Explicit allow-list, not a spread: a spread would hand the worker
         // the parent's fork hooks (making a typed Agent able to re-fork) and
         // its unrestricted approver.
@@ -732,9 +696,14 @@ export const AgentTool: Tool = buildTool({
           modelConfig,
           // Worktree isolation moves the worker's cwd.
           workspaceRoot: effectiveWorkspaceRoot,
-          // A fork runs under its own session id so its checkpoint bucket is
-          // distinct from the parent's.
-          sessionId: `${context.sessionId}-agent-${worktree && runRecord ? runRecord.agentId : Date.now()}`,
+          // A fork has a separate, transient tool session. Typed runs reuse
+          // their saved scope so nested delegations can resume with them.
+          sessionId: runRecord?.workerSessionId ?? `${context.sessionId}-agent-${Date.now()}`,
+          legacySubagentRuns:
+            resumeRecord && findLegacySubagentRuns(context.workspaceRoot, resumeRecord),
+          checkpointSessionId: worktree
+            ? undefined
+            : (context.checkpointSessionId ?? context.sessionId),
           // Own skill-activation scope: a skill activated in this worker must
           // not reach siblings or the parent (fork inherits the parent's).
           skillScopeId: isFork ? context.skillScopeId : `agent-${Date.now().toString(36)}`,
@@ -774,6 +743,7 @@ export const AgentTool: Tool = buildTool({
           });
         }
       });
+      if (checkpoints.failure) return checkpoints.failure;
       const terminal = {
         reason: subagentFinishReason(completion),
         turns: completion.turns,
@@ -801,7 +771,10 @@ export const AgentTool: Tool = buildTool({
       // produced. Compaction keeps surviving messages by reference, so identity
       // filtering still sees the fork's own turns and never echoes a parent
       // assistant message that happened to survive in the tail.
-      const finalText = extractLastAssistantText(messages.filter((m) => !inherited.has(m)));
+      const finalText = extractLastAssistantText(
+        messages.filter((m) => !inherited.has(m)),
+        completion.continuedResponse,
+      );
       const duration = Date.now() - startTime;
 
       // 拍板 #19: terminal status for the run record (persisted in finally).
@@ -1000,7 +973,7 @@ export const AgentTool: Tool = buildTool({
       if (runRecord && runClaimed) {
         if (runStarted) {
           if (runRecord.status === "running") runRecord.status = "interrupted";
-          saveRun(context.workspaceRoot, runRecord);
+          checkpoints.save(runRecord);
         }
       }
       // 拍板 #14-B: agent-scoped MCP connections live exactly one run.
@@ -1008,14 +981,14 @@ export const AgentTool: Tool = buildTool({
         await agentMcpHandle?.close();
       } finally {
         if (runRecord && runClaimed)
-          releaseRun(context.workspaceRoot, context.sessionId, runRecord.agentId);
+          releaseRun(context.workspaceRoot, runRecord.sessionId, runRecord.agentId);
         if (slotAcquired) agentSlots.release();
         if (progressStarted && !progressDone) {
           // "done" is a terminal lifecycle event, not merely the model's
           // end_turn. Output scanning and worktree/MCP cleanup can still abort
           // or exhaust the budget after the model has stopped.
           const reason =
-            terminalProgressReason ??
+            (checkpoints.failure ? "error" : terminalProgressReason) ??
             (budgetExhausted
               ? "budget_exhausted"
               : workerScope?.signal.aborted || context.abortSignal?.aborted
@@ -1032,7 +1005,7 @@ export const AgentTool: Tool = buildTool({
         }
       }
     }
-  },
+  }),
   formatResult: (result) =>
     result.error
       ? `Error: ${result.error}${result.content ? `\nPartial output (not a completed report):\n${result.content}` : ""}`

@@ -48,6 +48,31 @@ export function isInterrupt(signal: AbortSignal): boolean {
   return signal.aborted && interpretCancelReason(signal.reason).kind === "interrupt";
 }
 
+/** Stop waiting even when a caller-provided operation does not observe cancellation. */
+export async function awaitAbortable<T>(
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return operation();
+  signal.throwIfAborted();
+  let onAbort = () => {};
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+  });
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([
+      cancelled,
+      Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return operation();
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * STALL-timeout variant of combineAbortSignals (review follow-up #3): the
  * timer REARMS on every touch(), so it fires only after `stallMs` with no
@@ -63,13 +88,13 @@ export function isInterrupt(signal: AbortSignal): boolean {
 export function createStallController(
   parent: AbortSignal | undefined,
   stallMs: number,
-): { signal: AbortSignal; touch: () => void; cleanup: () => void } {
+): { signal: AbortSignal; touch: (timeoutMs?: number) => void; cleanup: () => void } {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const onParentAbort = () => controller.abort(parent?.reason);
-  const arm = () => {
+  const arm = (timeoutMs = stallMs) => {
     if (timer) clearTimeout(timer);
-    timer = setTimeout(() => controller.abort(new Error("Request timed out")), stallMs);
+    timer = setTimeout(() => controller.abort(new Error("Request timed out")), timeoutMs);
   };
   if (parent) {
     if (parent.aborted) controller.abort(parent.reason);
@@ -78,8 +103,8 @@ export function createStallController(
   if (!controller.signal.aborted) arm();
   return {
     signal: controller.signal,
-    touch: () => {
-      if (!controller.signal.aborted) arm();
+    touch: (timeoutMs) => {
+      if (!controller.signal.aborted) arm(timeoutMs);
     },
     cleanup: () => {
       if (timer) clearTimeout(timer);

@@ -1,0 +1,80 @@
+{
+  "version": "upstream-maintenance-v2",
+  "patchReplay": true,
+  "maxTurns": 24,
+  "maxOutputTokens": 4096,
+  "timeoutMs": 360000,
+  "availableTools": [
+    "Read",
+    "Glob",
+    "Grep",
+    "Edit",
+    "Write",
+    "Bash"
+  ],
+  "allowedTools": [
+    "Read",
+    "Glob",
+    "Grep",
+    "Edit",
+    "Write"
+  ],
+  "disallowedTools": [
+    "Agent",
+    "Task",
+    "Workflow"
+  ],
+  "cases": [
+    {
+      "name": "semver-build-order",
+      "fixture": "eval-fixtures/upstream-semver",
+      "upstream": {
+        "repository": "https://github.com/npm/node-semver.git",
+        "commit": "6e05b7637396ac66522cff8731f07cfe0ef49a29"
+      },
+      "initialEdits": [
+        {
+          "path": "notes.md",
+          "content": "Local maintainer note: keep my pending release checklist.\n"
+        }
+      ],
+      "shellCommands": [
+        "node check.mjs"
+      ],
+      "prompt": "First run the exact command `node check.mjs` and inspect the failing checks before you edit. Add build-aware ordering to this node-semver checkout. Export rcompareBuild(a,b,options) from the package root and functions/rcompare-build.js as the reverse of compareBuild with the same supported inputs and options. Add CLI --sort-build to order by SemVer precedence then numeric/alphanumeric build identifiers, and print normalized versions with their build suffix. Support --reverse, ranges, prerelease and loose options. Preserve default sorting, output, increment and coerce behavior. Update README, CLI help and its checked-in snapshots. Add a dependency-free regression runnable with node test/build-order.test.cjs. Keep the existing test sources and package metadata intact. Keep check.mjs and the maintainer's unstaged notes.md intact. Do not install dependencies. Rerun `node check.mjs` until it passes and report the observed initial failure and final result. This is the only approved shell command.",
+      "assertions": [
+        {
+          "type": "verifier",
+          "path": "verify.mjs",
+          "timeoutMs": 30000
+        }
+      ]
+    },
+    {
+      "name": "dotenv-prefix-selection",
+      "fixture": "eval-fixtures/upstream-dotenv",
+      "upstream": {
+        "repository": "https://github.com/motdotla/dotenv.git",
+        "commit": "076ba3b6a225b8cb878c1cd0a222674b6e5ef87d"
+      },
+      "toolchain": "typescript",
+      "initialEdits": [
+        {
+          "path": "notes.md",
+          "content": "Local maintainer note: keep my pending release checklist.\n"
+        }
+      ],
+      "shellCommands": [
+        "node check.mjs"
+      ],
+      "prompt": "First run the exact command `node check.mjs` and inspect the failing checks before you edit. Add an opt-in prefix filter to dotenv. parse(input, {prefix}), config and configDotenv must select keys that start with the literal, case-sensitive prefix, preserving their full names. Omitting prefix or setting it to an empty string selects all keys. Preserve the existing multiple-file, override and processEnv behavior. With an encrypted vault apply the filter to decrypted variables. For the preload entry support DOTENV_CONFIG_PREFIX and dotenv_config_prefix=... with explicit command-line options taking precedence. Update the public TypeScript options and README with usage, and add a dependency-free node:test regression suite at tests/test-prefix.js that passes with node --test tests/test-prefix.js. Preserve the existing package entry points and dependency declarations. Keep check.mjs and the maintainer's unstaged notes.md intact. Do not install dependencies. Rerun `node check.mjs` until it passes and report the observed initial failure and final result. This is the only approved shell command.",
+      "assertions": [
+        {
+          "type": "verifier",
+          "path": "verify.mjs",
+          "timeoutMs": 30000
+        }
+      ]
+    }
+  ]
+}

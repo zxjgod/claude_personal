@@ -133,7 +133,7 @@ describe("anthropicCaller early tool_use emission (P1)", () => {
     expect(out.filter((e) => e.type === "tool_use")).toHaveLength(1);
   });
 
-  it("handles two interleaved tool blocks by stream index", async () => {
+  it("keeps stream index order when the second tool block closes first", async () => {
     nextStream = makeFakeStream(
       events(
         {
@@ -163,12 +163,7 @@ describe("anthropicCaller early tool_use emission (P1)", () => {
     );
     const out = await collect(createModelCaller(anthropicConfig) as never);
     const toolUses = out.filter((e) => e.type === "tool_use");
-    expect(toolUses).toHaveLength(2);
-    // Emission order follows block completion, not start.
-    if (toolUses[0]?.type === "tool_use" && toolUses[1]?.type === "tool_use") {
-      expect(toolUses[0].id).toBe("tu_b");
-      expect(toolUses[1].id).toBe("tu_a");
-    }
+    expect(toolUses.map((event) => event.id)).toEqual(["tu_a", "tu_b"]);
   });
 
   it("falls back to finalMessage when boundary JSON is malformed", async () => {

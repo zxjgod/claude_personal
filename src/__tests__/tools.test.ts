@@ -144,6 +144,33 @@ describe("WriteTool", () => {
     expect(content).toBe("old content");
   });
 
+  it("keeps hard-linked names on the same file after writing", async () => {
+    const file = path.join(tmpDir, "target.txt");
+    const link = path.join(tmpDir, "linked.txt");
+    fs.writeFileSync(file, "old");
+    fs.linkSync(file, link);
+    await ReadTool.call({ filePath: file }, ctx);
+
+    const result = await WriteTool.call({ filePath: file, content: "updated" }, ctx);
+    expect(result.error).toBeUndefined();
+    expect(fs.readFileSync(link, "utf8")).toBe("updated");
+    expect(fs.statSync(file).nlink).toBe(2);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "preserves executable bits when replacing a file",
+    async () => {
+      const file = path.join(tmpDir, "tool.sh");
+      fs.writeFileSync(file, "echo old\n");
+      fs.chmodSync(file, 0o751);
+      await ReadTool.call({ filePath: file }, ctx);
+
+      const result = await WriteTool.call({ filePath: file, content: "echo updated\n" }, ctx);
+      expect(result.error).toBeUndefined();
+      expect(fs.statSync(file).mode & 0o777).toBe(0o751);
+    },
+  );
+
   it("should create parent directories", async () => {
     const result = await WriteTool.call(
       { filePath: "deep/nested/dir/file.txt", content: "deep" },
@@ -222,6 +249,128 @@ describe("EditTool", () => {
     );
 
     expect(result.error).toContain("Found 2 matches");
+  });
+
+  it("edits only the repeated match at an exact UTF-16 position", async () => {
+    const file = path.join(tmpDir, "positioned.txt");
+    fs.writeFileSync(file, "log('first');\r\n😀log('second');\r\n");
+    await ReadTool.call({ filePath: file, offset: 2, column: 3 }, ctx);
+    const changed = await EditTool.call(
+      { filePath: file, position: { line: 2, column: 3 }, old_string: "log", new_string: "trace" },
+      ctx,
+    );
+    expect(changed.error).toBeUndefined();
+    expect(changed.metadata?.diffLines?.every(({ line }) => line === 2)).toBe(true);
+    expect(fs.readFileSync(file, "utf8")).toBe("log('first');\r\n😀trace('second');\r\n");
+  });
+
+  it("checks the declared position even when old_string matches elsewhere", async () => {
+    const file = path.join(tmpDir, "wrong-position.txt");
+    const original = "one\r\n😀two\r\n";
+    fs.writeFileSync(file, original);
+    await ReadTool.call({ filePath: file }, ctx);
+    const change = { filePath: file, old_string: "one", new_string: "changed" };
+
+    for (const [position, error] of [
+      [{ line: 2, column: 2 }, "splits a character"],
+      [{ line: 2, column: 3 }, "does not match at line 2, column 3"],
+      [{ line: 1, column: 6 }, "outside the file"],
+    ] as const) {
+      await expect(EditTool.call({ ...change, position }, ctx)).resolves.toMatchObject({
+        error: expect.stringContaining(error),
+      });
+    }
+    const splitEnd = await EditTool.call(
+      { ...change, position: { line: 2, column: 1 }, old_string: "\ud83d" },
+      ctx,
+    );
+    expect(splitEnd).toMatchObject({ error: expect.stringContaining("ends inside a character") });
+    const conflict = await EditTool.call(
+      { ...change, replace_all: true, position: { line: 1, column: 1 } },
+      ctx,
+    );
+    expect(conflict).toMatchObject({ error: expect.stringContaining("replace_all") });
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+  });
+
+  it("suggests nearby exact positions when a repeated indented edit uses stale coordinates", async () => {
+    const file = path.join(tmpDir, "preload-positions.txt");
+    const old_string = "  const file = envFile(t)";
+    const lines = Array(160).fill("// unaffected code");
+    for (const line of [74, 114, 144, 149, 157]) lines[line - 1] = old_string;
+    lines[142] = "test('preload supports DOTENV_CONFIG_PREFIX', t => {";
+    const original = lines.join("\r\n");
+    fs.writeFileSync(file, original);
+    await ReadTool.call({ filePath: file }, ctx);
+    const change = {
+      filePath: file,
+      old_string,
+      new_string: "  const file = envFile(t, preloadInput)",
+    };
+
+    const rejected = await EditTool.call({ ...change, position: { line: 143, column: 16 } }, ctx);
+    expect(rejected.error).toContain("1-based UTF-16");
+    expect(rejected.error?.match(/\(line \d+, column \d+\)/g)).toEqual([
+      "(line 144, column 1)",
+      "(line 149, column 1)",
+      "(line 157, column 1)",
+    ]);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+
+    const retried = await EditTool.call({ ...change, position: { line: 144, column: 1 } }, ctx);
+    expect(retried.error).toBeUndefined();
+    lines[143] = change.new_string;
+    expect(fs.readFileSync(file, "utf8")).toBe(lines.join("\r\n"));
+  });
+
+  it("limits position hints to nearby text while preserving columns within a long line", async () => {
+    const filePath = path.join(tmpDir, "positioned-long.txt");
+    const padding = "x".repeat(64 * 1024);
+    const original = `first\r\n${padding}😀target\r\n`;
+    fs.writeFileSync(filePath, original);
+    await ReadTool.call({ filePath, offset: 1, limit: 1 }, ctx);
+    const change = { filePath, old_string: "target", new_string: "updated" };
+
+    const distant = await EditTool.call({ ...change, position: { line: 1, column: 1 } }, ctx);
+    expect(distant.error).toContain("Re-read that location before editing");
+    expect(distant.error).not.toContain("Nearby exact matches");
+    const nearby = await EditTool.call(
+      { ...change, position: { line: 2, column: padding.length } },
+      ctx,
+    );
+    expect(nearby.error).toContain(`(line 2, column ${padding.length + 3})`);
+    expect(fs.readFileSync(filePath, "utf8")).toBe(original);
+  });
+
+  it("normalizes CRLF at a selected match even when an LF copy occurs earlier", async () => {
+    const file = path.join(tmpDir, "positioned-crlf.txt");
+    fs.writeFileSync(file, "first\nsecond\n😀first\r\nsecond\r\n");
+    await ReadTool.call({ filePath: file }, ctx);
+    const rejected = await EditTool.call(
+      {
+        filePath: file,
+        position: { line: 3, column: 1 },
+        old_string: "first\nsecond",
+        new_string: "first\nupdated",
+      },
+      ctx,
+    );
+    expect(rejected.error?.match(/\(line \d+, column \d+\)/g)).toEqual([
+      "(line 3, column 3)",
+      "(line 1, column 1)",
+    ]);
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n😀first\r\nsecond\r\n");
+    const result = await EditTool.call(
+      {
+        filePath: file,
+        position: { line: 3, column: 3 },
+        old_string: "first\nsecond",
+        new_string: "first\nupdated",
+      },
+      ctx,
+    );
+    expect(result.error).toBeUndefined();
+    expect(fs.readFileSync(file, "utf8")).toBe("first\nsecond\n😀first\r\nupdated\r\n");
   });
 
   it("should reject when old_string not found", async () => {
@@ -603,6 +752,37 @@ describe("GlobTool", () => {
 // --- Grep Tool ---
 
 describe("GrepTool", () => {
+  it("returns UTF-16 columns for repeated Unicode matches and pages by occurrence", async () => {
+    const file = path.join(tmpDir, "positions.txt");
+    const prefix = "\uFEFF😀中 ";
+    fs.writeFileSync(file, `${prefix}match and match\r\n`);
+    fs.writeFileSync(path.join(tmpDir, "binary.bin"), Buffer.from("match\0\n"));
+    const first = await GrepTool.call(
+      { pattern: "match", output_mode: "positions", head_limit: 1 },
+      ctx,
+    );
+    expect(first.error).toBeUndefined();
+    expect(JSON.parse(first.content)).toEqual({
+      file_path: fs.realpathSync.native(file),
+      line: 1,
+      column: prefix.length + 1,
+      match: "match",
+    });
+    expect(first.truncated).toBe(true);
+    const second = await GrepTool.call(
+      { pattern: "match", output_mode: "positions", offset: 1, head_limit: 1 },
+      ctx,
+    );
+    expect(second.error).toBeUndefined();
+    expect(JSON.parse(second.content)).toEqual({
+      file_path: fs.realpathSync.native(file),
+      line: 1,
+      column: prefix.length + "match and ".length + 1,
+      match: "match",
+    });
+    expect(second.truncated).toBe(false);
+  });
+
   it("should search file contents", async () => {
     fs.writeFileSync(path.join(tmpDir, "search-test.txt"), "hello world\nfoo bar\nhello again");
 
@@ -799,28 +979,111 @@ describe("Read per-line truncation (T1)", () => {
   });
 });
 
-describe("Read oversized-file honesty (review follow-up #8)", () => {
+describe("Read column windows", () => {
+  it.each([
+    4096,
+    11 * 1024 * 1024,
+  ])("continues a Unicode line beyond column %i", async (prefixLength) => {
+    const file = path.join(tmpDir, "long-line.txt");
+    const pageText = `start=${"a".repeat(1993)}`;
+    fs.writeFileSync(file, `prior\r\n${"x".repeat(prefixLength)}${pageText}😀tail\r\nnext\r\n`);
+    const column = prefixLength + 1;
+    const nextColumn = column + pageText.length;
+    const page = await ReadTool.call({ filePath: file, offset: 2, column }, ctx);
+    expect(page.error).toBeUndefined();
+    expect(page.content).toBe(
+      `   2:${column}: ${pageText}\n[Use offset 2 with column ${nextColumn} to continue.]`,
+    );
+    expect(page.truncated).toBe(true);
+    expect(page.metadata?.linesRead).toBe(1);
+
+    const tail = await ReadTool.call(
+      { filePath: file, offset: 2, limit: 1, column: nextColumn },
+      ctx,
+    );
+    expect(tail.error).toBeUndefined();
+    expect(tail.content).toBe(`   2:${nextColumn}: 😀tail`);
+    expect(tail.truncated).toBe(false);
+  });
+
+  it("reports column positions that split a character or exceed the line", async () => {
+    fs.writeFileSync(path.join(tmpDir, "unicode.txt"), "a😀\n");
+    const split = await ReadTool.call({ filePath: "unicode.txt", column: 3 }, ctx);
+    expect(split).toMatchObject({ error: expect.stringContaining("Use column 2") });
+    const pastEnd = await ReadTool.call({ filePath: "unicode.txt", column: 9 }, ctx);
+    expect(pastEnd).toMatchObject({ error: expect.stringContaining("exceeds line 1") });
+  });
+
+  it("rejects columns for binary files and for multi-line requests", async () => {
+    fs.writeFileSync(path.join(tmpDir, "example.bin"), Buffer.alloc(32));
+    const binary = await ReadTool.call({ filePath: "example.bin", column: 1 }, ctx);
+    expect(binary).toMatchObject({ error: expect.stringContaining("supported for text files") });
+    fs.writeFileSync(path.join(tmpDir, "example.txt"), "first\nsecond\n");
+    const multiple = await ReadTool.call({ filePath: "example.txt", column: 1, limit: 2 }, ctx);
+    expect(multiple).toMatchObject({ error: expect.stringContaining("single line") });
+  });
+});
+
+describe("Read oversized text files", () => {
   // Built lazily inside each test: tmpDir is assigned in a beforeEach, so a
   // describe-body path.join would see undefined at collection time.
   const SIZE = 11 * 1024 * 1024;
 
-  it("says the file was cut at the byte budget instead of a bare empty read", async () => {
+  it("reports the next line offset after reading the default page", async () => {
     const huge = path.join(tmpDir, "huge-11mb.txt");
-    // 11MB of "a\n" — every line short, so only the 10MB FILE cap can fire.
     fs.writeFileSync(huge, Buffer.alloc(SIZE, "a\n"));
     const result = await ReadTool.call({ filePath: huge }, ctx);
     expect(result.error).toBeUndefined();
-    expect(result.content).toContain("[file truncated:");
+    expect(result.content).toContain("Use offset 2001 to continue");
+    expect(result.metadata?.linesRead).toBe(2000);
     expect(result.truncated).toBe(true);
   }, 30_000);
 
-  it("explains an offset past the readable window instead of returning 'Read 0 lines'", async () => {
+  it("reads a numbered page past 10 MiB and preserves split UTF-8 and CRLF", async () => {
+    const huge = path.join(tmpDir, "tail.log");
+    // Put the first byte of the emoji at the end of a read chunk after the old cutoff.
+    fs.writeFileSync(huge, Buffer.alloc(SIZE - 2, "a\n"));
+    fs.appendFileSync(huge, "A😀\r\nlast");
+    const offset = SIZE / 2;
+    const result = await ReadTool.call({ filePath: huge, offset, limit: 2 }, ctx);
+    expect(result.error).toBeUndefined();
+    expect(result.content).toBe(`${offset}: A😀\n${offset + 1}: last`);
+    expect(result.metadata?.linesRead).toBe(2);
+    expect(result.truncated).toBe(false);
+  }, 30_000);
+
+  it("bounds a giant line while finding the following line", async () => {
+    const huge = path.join(tmpDir, "wide.log");
+    fs.writeFileSync(huge, Buffer.alloc(SIZE, "x"));
+    fs.appendFileSync(huge, "\r\nlast");
+    const result = await ReadTool.call({ filePath: huge, limit: 2 }, ctx);
+    expect(result.error).toBeUndefined();
+    expect(result.content).toContain(`…[+${SIZE - 2000} chars]\n   2: last`);
+    expect(result.content.length).toBeLessThan(2100);
+    expect(result.truncated).toBe(true);
+  }, 30_000);
+
+  it("continues at the first omitted line when a requested page exceeds its byte budget", async () => {
+    const huge = path.join(tmpDir, "many-lines.log");
+    const row = "中".repeat(1800);
+    fs.writeFileSync(huge, `${row}\n`.repeat(2100));
+    const page = await ReadTool.call({ filePath: huge, limit: 2200 }, ctx);
+    expect(page.error).toBeUndefined();
+    const nextOffset = (page.metadata?.linesRead ?? 0) + 1;
+    expect(nextOffset).toBeGreaterThan(1);
+    expect(nextOffset).toBeLessThan(2100);
+    expect(Buffer.byteLength(page.content)).toBeLessThan(10 * 1024 * 1024 + 64);
+    expect(page.content.endsWith(`[Use offset ${nextOffset} to continue.]`)).toBe(true);
+    const continued = await ReadTool.call({ filePath: huge, offset: nextOffset, limit: 1 }, ctx);
+    expect(continued.content.startsWith(`${String(nextOffset).padStart(4)}: ${row}\n`)).toBe(true);
+  }, 30_000);
+
+  it("reports the actual line count when the offset exceeds EOF", async () => {
     const huge = path.join(tmpDir, "huge-11mb.txt");
-    if (!fs.existsSync(huge)) fs.writeFileSync(huge, Buffer.alloc(SIZE, "a\n"));
+    fs.writeFileSync(huge, Buffer.alloc(SIZE, "a\n"));
     const result = await ReadTool.call({ filePath: huge, offset: 99_999_999 }, ctx);
     expect(result.error).toBeUndefined();
-    expect(result.content).toContain("beyond this file's readable window");
-    expect(result.content).toContain("grep");
+    expect(result.content).toContain(`exceeds the file's ${SIZE / 2 + 1} lines`);
     expect(result.metadata?.linesRead).toBe(0);
   }, 30_000);
 });

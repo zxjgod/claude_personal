@@ -33,7 +33,8 @@
 
 import * as path from "node:path";
 import { userConfigRoot } from "../settings.js";
-import { loadDiskEntries } from "../utils/disk-loader.js";
+import { warnUnknownDiskFields } from "../utils/config-diagnostics.js";
+import { loadDiskEntries, markdownDiskLayout } from "../utils/disk-loader.js";
 import { expandDiskTemplate } from "../utils/disk-template.js";
 import { frontmatterString, parseFrontmatter } from "../utils/frontmatter.js";
 import { ccrPath } from "../workspace-config.js";
@@ -47,11 +48,6 @@ export function commandDirRoots(workspaceRoot: string): string[] {
   const roots = [ccrPath(workspaceRoot, "commands")];
   roots.unshift(process.env[USER_COMMANDS_ENV] || path.join(userConfigRoot(), "commands"));
   return roots;
-}
-
-/** Reject a command filename that would escape the commands root. */
-function isSafeCommandName(name: string): boolean {
-  return /^[a-zA-Z0-9_-]+$/.test(name) && name !== "." && name !== "..";
 }
 
 const asString = frontmatterString;
@@ -129,16 +125,11 @@ export function loadCommandsDir(
 ): string[] {
   return loadDiskEntries({
     roots: options.roots ?? commandDirRoots(workspaceRoot),
-    recursive: true,
-    accepts: (entry) => entry.isFile() && entry.name.endsWith(".md"),
-    nameOf: (entry) => {
-      const name = entry.name.slice(0, -".md".length);
-      return isSafeCommandName(name) ? name : undefined;
-    },
-    fileOf: (root, entry) => path.join(root, entry.name),
+    ...markdownDiskLayout,
     parse: (entry) => {
       const { frontmatter, body } = parseFrontmatter(entry.raw);
       if (!body) return undefined;
+      warnUnknownDiskFields(entry.file, frontmatter, ["description"]);
       // Install-is-trust is the explicit policy for project, user, and plugin
       // templates; the loader keeps the trust choice in one visible place.
       return commandFromFile(entry.name, body, frontmatter, true);

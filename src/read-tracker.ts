@@ -8,13 +8,9 @@
 // Keyed by sessionId + resolved path so concurrent sessions don't leak
 // state into each other.
 //
-// Version check (review fix "同 mtime 外部修改不会被发现"): mtime alone
-// misses an external rewrite that preserves/restores mtime or lands inside
-// the filesystem's timestamp granularity. The tracked state therefore also
-// carries the file SIZE and, when cheaply available, a digest of the first
-// DIGEST_CAP bytes; the edit gate recomputes both and rejects on any
-// mismatch. Residual risk (same mtime+size+identical head, different tail)
-// is accepted and noted.
+// Track the filesystem version and a bounded content digest alongside mtime.
+// This catches a replacement or a change past the hashed prefix when the
+// filesystem reports a new file identity or change time.
 // ============================================================
 
 import { createHash } from "node:crypto";
@@ -22,12 +18,21 @@ import * as fs from "node:fs";
 
 /** Digest at most this many leading bytes — full-file hashing on every edit
  *  gate would put large-file reads on the tool hot path for marginal gain. */
-const DIGEST_CAP = 1024 * 1024;
+export const READ_DIGEST_BYTES = 1024 * 1024;
+
+export function digestReadBytes(bytes: Buffer): string {
+  return createHash("sha256").update(bytes.subarray(0, READ_DIGEST_BYTES)).digest("hex");
+}
+
+export function readFileVersion(stat: fs.Stats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
 
 interface ReadState {
   mtimeMs: number;
   size?: number;
   digest?: string;
+  version?: string;
 }
 
 const readState = new Map<string, ReadState>();
@@ -40,34 +45,50 @@ function key(sessionId: string, resolvedPath: string): string {
   return `${sessionId}\x00${identity}`;
 }
 
-/** Cheap identity of a file on disk right now; undefined parts stay unknown. */
-function currentIdentity(resolvedPath: string): { size?: number; digest?: string } {
+/** Check the same file version before and after reading its bounded prefix. */
+function currentIdentity(
+  resolvedPath: string,
+  expectedVersion?: string,
+): { size: number; digest: string } | undefined {
   try {
-    const stat = fs.statSync(resolvedPath);
-    if (!stat.isFile()) return {};
-    const handle = fs.openSync(resolvedPath, "r");
+    const before = fs.statSync(resolvedPath);
+    const version = readFileVersion(before);
+    if (!before.isFile() || (expectedVersion !== undefined && version !== expectedVersion))
+      return undefined;
+    const handle = fs.openSync(
+      resolvedPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0),
+    );
     try {
-      const buffer = Buffer.alloc(Math.min(DIGEST_CAP, stat.size));
+      const stat = fs.fstatSync(handle);
+      if (!stat.isFile() || readFileVersion(stat) !== version) return undefined;
+      const buffer = Buffer.alloc(Math.min(READ_DIGEST_BYTES, stat.size));
       const bytes = fs.readSync(handle, buffer, 0, buffer.length, 0);
+      if (bytes !== buffer.length || readFileVersion(fs.statSync(resolvedPath)) !== version)
+        return undefined;
       return {
         size: stat.size,
-        digest: createHash("sha256").update(buffer.subarray(0, bytes)).digest("hex"),
+        digest: digestReadBytes(buffer),
       };
     } finally {
       fs.closeSync(handle);
     }
   } catch {
-    return {};
+    return undefined;
   }
 }
 
-/** Record that a file was read at the given mtime (optionally with size/digest
- *  the caller already has — read.ts passes the content it just read). */
+/** Reuse a prefetched read only while its file version and bounded digest agree. */
+export function isCurrentReadSnapshot(file: string, version: string, digest: string): boolean {
+  return currentIdentity(file, version)?.digest === digest;
+}
+
+/** Record the mtime and any identity information from the observed snapshot. */
 export function markRead(
   sessionId: string,
   resolvedPath: string,
   mtimeMs: number,
-  extra?: { size?: number; digest?: string },
+  extra?: Omit<ReadState, "mtimeMs">,
 ): void {
   readState.set(key(sessionId, resolvedPath), { mtimeMs, ...extra });
 }
@@ -79,8 +100,7 @@ export interface ReadCheck {
 
 /**
  * Verify a file may be edited: it must have been read this session, its
- * on-disk mtime must match what was seen at read time, and — when known —
- * size and content digest must match too. `currentMtimeMs` of undefined means
+ * on-disk mtime and any recorded file identity must match. An undefined mtime means
  * the file doesn't exist yet (new file) — that's allowed.
  */
 export function checkReadBeforeEdit(
@@ -105,19 +125,12 @@ export function checkReadBeforeEdit(
       reason: "File has changed on disk since it was last read. Re-read it before editing.",
     };
   }
-  // Same mtime: confirm the CONTENT identity too (external same-mtime writes).
-  if (seen.size !== undefined || seen.digest !== undefined) {
-    const current = currentIdentity(resolvedPath);
-    if (seen.size !== undefined && current.size !== undefined && seen.size !== current.size) {
-      return {
-        ok: false,
-        reason: "File has changed on disk since it was last read. Re-read it before editing.",
-      };
-    }
+  if (seen.version !== undefined || seen.size !== undefined || seen.digest !== undefined) {
+    const current = currentIdentity(resolvedPath, seen.version);
     if (
-      seen.digest !== undefined &&
-      current.digest !== undefined &&
-      seen.digest !== current.digest
+      !current ||
+      (seen.size !== undefined && seen.size !== current.size) ||
+      (seen.digest !== undefined && seen.digest !== current.digest)
     ) {
       return {
         ok: false,
@@ -128,19 +141,19 @@ export function checkReadBeforeEdit(
   return { ok: true };
 }
 
-/** Update the tracked state after a successful write/edit (so chained edits work). */
-export function refreshRead(
-  sessionId: string,
-  resolvedPath: string,
-  mtimeMs: number,
-  extra?: { size?: number; digest?: string },
-): void {
-  // Deliberately NOT inheriting the previous size/digest: the file content
-  // just changed under our own write, and the old identity would fail the
-  // next gate comparison (chained-edit regression). Callers that know the
-  // new content pass it in; otherwise tracking degrades to mtime-only,
-  // which is exactly what the pre-digest behavior guaranteed.
-  readState.set(key(sessionId, resolvedPath), { mtimeMs, ...extra });
+/** Keep chained edits working by tracking the bytes that were committed. */
+export function markWrittenFile(sessionId: string, resolvedPath: string, bytes: Buffer): void {
+  try {
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile() || stat.size !== bytes.length) return;
+    markRead(sessionId, resolvedPath, stat.mtimeMs, {
+      size: bytes.length,
+      digest: digestReadBytes(bytes),
+      version: readFileVersion(stat),
+    });
+  } catch {
+    // A completed write remains successful if stat fails after it (e.g. removal).
+  }
 }
 
 /** Drop every tracked read for one session — /clear must not carry the old

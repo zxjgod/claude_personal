@@ -9,7 +9,11 @@
 import * as readline from "node:readline";
 import chalk from "chalk";
 import { logPermissionChange } from "./audit-log.js";
-import { loadPersistentAlwaysAllow, savePersistentAlwaysAllow } from "./permission-policy.js";
+import {
+  isPersistentAlwaysAllowKey,
+  loadPersistentAlwaysAllow,
+  savePersistentAlwaysAllow,
+} from "./permission-policy.js";
 import { promptPermissionMenu, promptSelectMenu } from "./tui/cli-interactive.js";
 import { renderPermissionPrompt } from "./tui/cli-renderer.js";
 import { sanitizeTerminalText } from "./tui/terminal-width.js";
@@ -31,13 +35,20 @@ export function askYesNo(question: string): Promise<boolean> {
 }
 
 /** Tool+target key identifying an "always allow" decision. */
-export const permissionKey = (toolName: string, input: Record<string, unknown>): string => {
+export const permissionKey = (
+  toolName: string,
+  input: Record<string, unknown>,
+  approvalFingerprint?: string,
+): string => {
   const target =
     (typeof input.filePath === "string" && input.filePath) ||
     (typeof input.command === "string" && input.command) ||
     (typeof input.url === "string" && input.url) ||
     "";
-  return `${toolName}::${target}${typeof input.__approvalFingerprint === "string" ? `::${input.__approvalFingerprint}` : ""}`;
+  const fingerprint =
+    approvalFingerprint ??
+    (typeof input.__approvalFingerprint === "string" ? input.__approvalFingerprint : undefined);
+  return `${toolName}::${target}${fingerprint !== undefined ? `::${fingerprint}` : ""}`;
 };
 
 export interface UserPrompters {
@@ -75,7 +86,7 @@ export function createUserPrompters(deps: {
   const askUserImpl: AskUserFn = async (tool, input, riskHint, requestContext) => {
     const signal = requestContext?.signal ?? requestContext?.toolContext?.abortSignal;
     if (signal?.aborted) return false;
-    const key = permissionKey(tool.name, input);
+    const key = permissionKey(tool.name, input, requestContext?.approvalFingerprint);
     // Already approved as "always" for this tool+target this session.
     if (alwaysAllow.has(key)) return true;
     input = { ...input };
@@ -96,7 +107,7 @@ export function createUserPrompters(deps: {
       if (signal?.aborted) return false;
       if (choice === "always") {
         alwaysAllow.add(key);
-        savePersistentAlwaysAllow(alwaysAllow);
+        if (isPersistentAlwaysAllowKey(key)) savePersistentAlwaysAllow(alwaysAllow);
         // Top10 follow-up A8: an always-allow grant CHANGES the security
         // posture — it must leave an audit trail (permission_change was a
         // declared-but-never-written operation type).
@@ -121,7 +132,7 @@ export function createUserPrompters(deps: {
 
     if (answer === "a" || answer === "always") {
       alwaysAllow.add(key);
-      savePersistentAlwaysAllow(alwaysAllow);
+      if (isPersistentAlwaysAllowKey(key)) savePersistentAlwaysAllow(alwaysAllow);
       void logPermissionChange({
         change: `always-allow: ${key}`,
         workspaceRoot: process.env.WORKSPACE_ROOT || process.cwd(),

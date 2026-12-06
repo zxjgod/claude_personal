@@ -162,8 +162,11 @@ it.each([
   if (candidate === "changed-notes") files.push("notes.md");
   const check = { name: "bash", args: { command: "node check.mjs", description: "run checks" } };
   const createSteps = (workspace: string) => {
-    const steps: { name: string; args: Record<string, string> }[] = [check];
-    for (const file of files) {
+    const reads = files.map((file) => ({
+      name: "read",
+      args: { file_path: path.join(workspace, file) },
+    }));
+    const writes = files.map((file) => {
       const target = path.join(workspace, file);
       let content =
         file === "notes.md"
@@ -171,31 +174,36 @@ it.each([
           : fs.readFileSync(path.join(referenceDirectory, file), "utf8");
       if (candidate === "missing-inheritance" && file === "packages/resolver/index.mjs")
         content = content.replace("profile = layer.extends;", "profile = undefined;");
-      steps.push(
-        { name: "read", args: { file_path: target } },
-        { name: "write", args: { file_path: target, content } },
-      );
-    }
-    steps.push(check);
-    return steps;
+      return { name: "write", args: { file_path: target, content } };
+    });
+    return [[check], reads, writes, [check]];
   };
   let steps: ReturnType<typeof createSteps> = [];
+  const advertisedTools: string[][] = [];
+  let parallelReadResults: Array<{ role: string; tool_call_id: string; content: string }> = [];
   const server = http.createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
-    const { messages } = JSON.parse(body);
-    const turn = messages.filter((message: { role: string }) => message.role === "tool").length;
+    const { messages, tools } = JSON.parse(body);
+    advertisedTools.push(
+      tools.map((tool: { function: { name: string } }) => tool.function.name).sort(),
+    );
+    const turn = advertisedTools.length - 1;
+    if (turn === 2) {
+      parallelReadResults = messages.filter(
+        (message: { role: string; tool_call_id?: string }) =>
+          message.role === "tool" && message.tool_call_id?.startsWith("profile-1-"),
+      );
+    }
     const step = steps[turn];
     const delta = step
       ? {
-          tool_calls: [
-            {
-              index: 0,
-              id: `profile-${turn}`,
-              type: "function",
-              function: { name: step.name, arguments: JSON.stringify(step.args) },
-            },
-          ],
+          tool_calls: step.map((call, index) => ({
+            index,
+            id: `profile-${turn}-${index}`,
+            type: "function",
+            function: { name: call.name, arguments: JSON.stringify(call.args) },
+          })),
         }
       : { content: "Observed the initial failure and ran the checks after updating the packages." };
     response.setHeader("Content-Type", "text/event-stream");
@@ -232,7 +240,46 @@ it.each([
     });
     const result = report.cases[0];
     expect(result.error).toBeUndefined();
+    expect(advertisedTools).toHaveLength(steps.length + 1);
+    expect(new Set(advertisedTools.map((names) => names.join(",")))).toEqual(
+      new Set(["bash,edit,glob,grep,read,write"]),
+    );
+    expect(result.available_tools).toEqual(profileSuite.availableTools);
     expect(result.shell_approval).toBe("all-shell-ask-v1");
+    expect(parallelReadResults.map((result) => result.tool_call_id)).toEqual(
+      files.map((_, index) => `profile-1-${index}`),
+    );
+    expect(parallelReadResults.every((result) => result.content.includes("   1:"))).toBe(true);
+    const [attemptSummary] = result.queries;
+    expect(attemptSummary.message_capture).toBe("sdk_reader");
+    const batches: Array<{ tool_count: number; started_at: string; ended_at: string }> =
+      attemptSummary.tool_batches;
+    expect(batches.map((batch) => batch.tool_count)).toEqual(steps.map((calls) => calls.length));
+    expect(attemptSummary.tool_batches[1]).toMatchObject({
+      batch: 2,
+      phase: "finished",
+      outcome: "completed",
+      elapsed_ms: expect.any(Number),
+      checkpoint_count: expect.any(Number),
+      checkpoint_ms: expect.any(Number),
+      checkpoint_failures: 0,
+    });
+    expect(attemptSummary.tool_batches[1].checkpoint_count).toBeGreaterThanOrEqual(3);
+    expect(attemptSummary.model_attempts).toHaveLength(steps.length + 1);
+    for (const [index, batch] of batches.entries()) {
+      expect(Date.parse(batch.started_at)).toBeGreaterThanOrEqual(
+        Date.parse(attemptSummary.model_attempts[index].ended_at),
+      );
+      expect(Date.parse(batch.ended_at)).toBeLessThanOrEqual(
+        Date.parse(attemptSummary.model_attempts[index + 1].started_at),
+      );
+    }
+    expect(attemptSummary.model_attempts.at(-1)).toMatchObject({
+      event_count: expect.any(Number),
+      last_event_type: "done",
+      last_activity_at: attemptSummary.last_model_activity_at,
+      outcome: "done:stop",
+    });
     const toolResults = result.tool_trace.filter(
       (event: { type: string }) => event.type === "tool_result",
     );

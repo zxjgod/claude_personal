@@ -4,7 +4,9 @@ import json
 import os
 import re
 import signal
+import sys
 from collections import deque
+from collections.abc import Iterable
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable, Optional, Dict, Any
 from uuid import uuid4
@@ -34,6 +36,15 @@ def _pid_running(pid: int) -> bool:
             return kernel.WaitForSingleObject(handle, 0) != 0
         finally:
             kernel.CloseHandle(handle)
+    if sys.platform == "linux":
+        try:
+            stat = Path("/proc", str(pid), "stat").read_bytes()
+            # The process name can contain parentheses and arbitrary bytes.
+            # Zombies still accept signal 0 while awaiting reaping.
+            if stat.rpartition(b") ")[2][:2] in (b"Z ", b"X "):
+                return False
+        except OSError:
+            pass  # Fall back to a read-only signal probe if procfs is unavailable.
     try:
         os.kill(pid, 0)
         return True
@@ -43,26 +54,50 @@ def _pid_running(pid: int) -> bool:
         return True
 
 
+async def _wait_for_processes_to_stop(pids: Iterable[int]) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1
+    running = [pid for pid in pids if _pid_running(pid)]
+    while running:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(.02, remaining))
+        running = [pid for pid in running if _pid_running(pid)]
+    return True
+
+
 class CCRClient:
     """One persistent local CLI session. Use ``async with`` to own its lifetime.
 
     ``query`` queues a turn; ``receive_response`` reads through its result.
     A background reader services approvals and RPCs independently of consumers.
+    A can_use_tool callback receives the CLI approval's request_id in its context.
     Only one message iterator may be active at a time. After ``finish`` no new
     prompts are accepted; stdin closes once every queued turn has a result.
     A disconnected client is terminal: create another client to reconnect.
+    cli_executable selects a stream-json executable directly. Otherwise cli
+    selects a JavaScript module to launch with Node.
     """
 
     def __init__(self, *, cwd: Optional[str] = None,
                  env: Optional[Dict[str, str]] = None, model: Optional[str] = None,
                  max_turns: int = 8, resume: Optional[str] = None,
+                 agents: Optional[dict[str, dict[str, Any]]] = None,
                  can_use_tool: Optional[CanUseTool] = None,
-                 cli: Optional[str] = None, control_timeout: float = 60):
+                 tools: Optional[list[str]] = None,
+                 additional_directories: Optional[list[str]] = None,
+                 cli: Optional[str] = None, cli_executable: Optional[str] = None,
+                 control_timeout: float = 60):
         if control_timeout <= 0:
             raise ValueError("control_timeout must be positive")
         self._cwd, self._env, self._model = cwd, env, model
         self._max_turns, self._resume = max_turns, resume
+        self._agents_json = None if agents is None else json.dumps(agents, separators=(",", ":"))
+        self._tools = None if tools is None else ",".join(tools)
+        self._additional_directories = tuple(additional_directories or ())
         self._can_use_tool, self._cli = can_use_tool, cli
+        self._cli_executable = cli_executable
         self._control_timeout = control_timeout
         self._process = None
         self._reader_task = None
@@ -82,6 +117,7 @@ class CCRClient:
         self._closing = False
         self._closed = False
         self._reader_done = False
+        self._output_closed = False
         self._session_failed = False
         self._receiving = False
         self._failure = None
@@ -96,11 +132,23 @@ class CCRClient:
     async def connect(self) -> None:
         if self._process is not None or self._closed:
             raise RuntimeError("CCR client already connected or closed")
-        cli_path = Path(self._cli) if self._cli else Path(__file__).resolve().parent.parent / "dist" / "cli.js"
-        args = ["node", str(cli_path), "--print", "--input-format", "stream-json",
-                "--output-format", "stream-json", "--max-turns", str(self._max_turns)]
+        if self._cli_executable is not None:
+            args = [self._cli_executable, "--print", "--verbose"]
+        else:
+            cli_path = Path(self._cli) if self._cli else Path(__file__).resolve().parent.parent / "dist" / "cli.js"
+            args = ["node", str(cli_path), "--print"]
+        args.extend(["--input-format", "stream-json", "--output-format", "stream-json",
+                     "--max-turns", str(self._max_turns)])
         if self._resume:
             args.extend(["--resume", self._resume])
+        if self._cli_executable is not None and self._model:
+            args.extend(["--model", self._model])
+        if self._agents_json is not None:
+            args.extend(["--agents", self._agents_json])
+        if self._tools is not None:
+            args.extend(["--tools", self._tools])
+        for directory in self._additional_directories:
+            args.extend(["--add-dir", directory])
         if self._can_use_tool is not None:
             args.extend(["--permission-prompt-tool", "stdio"])
         config = dict(os.environ)
@@ -118,6 +166,8 @@ class CCRClient:
     def _require_open(self) -> None:
         if self._session_failed:
             raise RuntimeError("CLI session failed")
+        if self._output_closed:
+            raise RuntimeError("CLI output is closed")
         if self._process is None or self._closing or self._closed or self._reader_done:
             raise RuntimeError("CCR client is not connected or is closed")
 
@@ -173,8 +223,19 @@ class CCRClient:
         request_id = "python-{}".format(self._sequence)
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        drain_task = None
+
+        async def watch_drain(stream):
+            try:
+                await self._drain(stream)
+            except Exception as error:
+                if not future.done():
+                    future.set_exception(error)
+
         try:
-            await self._write({"type": "control_request", "request_id": request_id, "request": request})
+            stream = self._send_frame({"type": "control_request", "request_id": request_id, "request": request})
+            # A response can arrive while unrelated writes still keep stdin backed up.
+            drain_task = asyncio.create_task(watch_drain(stream))
             try:
                 await asyncio.wait_for(future, timeout=self._control_timeout)
             except asyncio.TimeoutError as error:
@@ -184,11 +245,17 @@ class CCRClient:
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
-                # A terminal failure can reject a control while drain() is still pending.
                 future.exception()
+            if drain_task is not None and not drain_task.done():
+                drain_task.cancel()
+                await asyncio.gather(drain_task, return_exceptions=True)
 
     async def interrupt(self) -> None:
         """Interrupt the active turn; its result remains in the message stream."""
+        self._require_open()
+        # A legacy CLI may acknowledge the interrupt before withdrawing approvals
+        # or publishing the result. Suppress decisions for the requests active now.
+        self._cancel_permissions()
         await self._control({"subtype": "interrupt"})
 
     async def set_model(self, model: str) -> None:
@@ -256,7 +323,7 @@ class CCRClient:
         try:
             decision = await self._can_use_tool(
                 request.get("tool_name", ""), request.get("input") or {},
-                {"suggestions": request.get("permission_suggestions") or []})
+                {"request_id": request_id, "suggestions": request.get("permission_suggestions") or []})
             response = {"subtype": "success", "request_id": request_id, "response": decision}
         except Exception as error:
             response = {"subtype": "error", "request_id": request_id, "error": str(error)}
@@ -289,6 +356,8 @@ class CCRClient:
                     future.set_exception(RuntimeError(str(response.get("error", "Control request failed"))))
                 else:
                     future.set_exception(RuntimeError("Invalid control response subtype: {}".format(subtype)))
+            return
+        if self._closing:
             return
         if self._session_failed:
             self._diagnostic("invalid_protocol_message", "Control request after CLI session failure")
@@ -366,16 +435,23 @@ class CCRClient:
                     self._cancel_permissions()
                     self._maybe_close_input()
                 self._messages.put_nowait(message)
+            # No future approval, RPC reply, or result can arrive over stdout.
+            # Close protocol work even if the child ignores EOF on its output.
+            self._output_closed = True
+            self._cancel_permissions()
+            self._reject_pending("CLI output closed before the control response arrived")
+            missing_results = not self._session_failed and self._results < self._sent
+            forced_stop = await asyncio.shield(self._start_stopping_process(
+                cancel_work=self._session_failed or missing_results))
             code = await self._process.wait()
             await self._stderr_task
-            if self._stop_task is not None:
-                await asyncio.shield(self._stop_task)
             errors = self._stderr.decode("utf-8", "replace")
             if code != 0:
-                if self._results == 0 and not self._session_failed:
+                if self._results == 0 and not self._session_failed and not forced_stop:
                     raise RuntimeError("CCR exited {}: {}".format(code, errors))
-                self._diagnostic("abnormal_exit", "CCR exited {} after the result frame: {}".format(code, errors[-500:]))
-            if not self._session_failed and self._results < self._sent:
+                boundary = "after the result frame" if self._results or self._session_failed else "after stdout closed"
+                self._diagnostic("abnormal_exit", "CCR exited {} {}: {}".format(code, boundary, errors[-500:]))
+            if missing_results:
                 raise RuntimeError("CLI closed before all query results ({}/{})".format(self._results, self._sent))
         except asyncio.CancelledError:
             if not self._closing:
@@ -415,10 +491,7 @@ class CCRClient:
                             targets.append(int(match.group(1)))
                     if not targets and ('"{}"'.format(process.pid)).encode() in diagnostic:
                         targets.append(process.pid)
-                    deadline = asyncio.get_running_loop().time() + 1
-                    while targets and any(_pid_running(pid) for pid in targets) and asyncio.get_running_loop().time() < deadline:
-                        await asyncio.sleep(.02)
-                    if not targets or any(_pid_running(pid) for pid in targets):
+                    if not targets or not await _wait_for_processes_to_stop(targets):
                         raise RuntimeError(diagnostic.decode("utf-8", errors="replace")[-500:])
             else:
                 listing = await asyncio.create_subprocess_exec(
@@ -444,6 +517,8 @@ class CCRClient:
                         os.kill(pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                if not await _wait_for_processes_to_stop(owned):
+                    raise RuntimeError("Signalled processes did not stop before the termination deadline")
         except Exception as error:
             try:
                 process.kill()
@@ -456,10 +531,10 @@ class CCRClient:
             self._stop_task = asyncio.create_task(self._stop_process(cancel_work=cancel_work))
         return self._stop_task
 
-    async def _stop_process(self, *, cancel_work: bool) -> None:
+    async def _stop_process(self, *, cancel_work: bool) -> bool:
         process = self._process
         if process.returncode is not None:
-            return
+            return False
         # EOF drains queued turns. For unfinished or failed sessions, request
         # cancellation instead and bound the grace period even if stdin is full.
         if not cancel_work:
@@ -482,6 +557,8 @@ class CCRClient:
                 except ProcessLookupError:
                     pass
                 await asyncio.wait_for(process.wait(), timeout=1)
+            return True
+        return False
 
     async def disconnect(self) -> None:
         """Cancel owned work and wait for the owned CLI process to exit."""
@@ -510,11 +587,16 @@ class CCRClient:
 async def query(prompt: Prompt, *, cwd: Optional[str] = None,
                 env: Optional[Dict[str, str]] = None, model: Optional[str] = None,
                 max_turns: int = 8, resume: Optional[str] = None,
+                agents: Optional[dict[str, dict[str, Any]]] = None,
                 can_use_tool: Optional[CanUseTool] = None,
-                cli: Optional[str] = None) -> AsyncIterator[Dict[str, Any]]:
+                tools: Optional[list[str]] = None,
+                additional_directories: Optional[list[str]] = None,
+                cli: Optional[str] = None, cli_executable: Optional[str] = None) -> AsyncIterator[Dict[str, Any]]:
     """One-shot query. Consume the stream to include post-result exit diagnostics."""
     async with CCRClient(cwd=cwd, env=env, model=model, max_turns=max_turns,
-                         resume=resume, can_use_tool=can_use_tool, cli=cli) as client:
+                         resume=resume, agents=agents, can_use_tool=can_use_tool, tools=tools,
+                         additional_directories=additional_directories, cli=cli,
+                         cli_executable=cli_executable) as client:
         await client.query(prompt)
         await client.finish()
         async for message in client.receive_messages():

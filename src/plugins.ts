@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { satisfies, validRange } from "semver";
 import { userConfigRoot } from "./settings.js";
+import { warnUnknownDiskFields } from "./utils/config-diagnostics.js";
 import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
 import { ccrPath } from "./workspace-config.js";
 
@@ -21,6 +22,21 @@ export interface PluginManifest {
   lspServers?: string | Record<string, unknown>;
   disabled?: boolean;
 }
+
+const PLUGIN_FIELDS = [
+  "name",
+  "version",
+  "description",
+  "dependencies",
+  "skills",
+  "commands",
+  "agents",
+  "hooks",
+  "mcp",
+  "mcpServers",
+  "lspServers",
+  "disabled",
+] as const satisfies readonly (keyof PluginManifest)[];
 export interface MarketplaceIndex {
   plugins: Array<PluginManifest & { source: string }>;
 }
@@ -73,16 +89,11 @@ export function validatePluginManifest(value: unknown): PluginManifest {
 }
 export function readManifest(dir: string): PluginManifest | null {
   try {
-    return validatePluginManifest(
-      JSON.parse(
-        fs.readFileSync(
-          fs.existsSync(path.join(dir, ".claude-plugin", "plugin.json"))
-            ? path.join(dir, ".claude-plugin", "plugin.json")
-            : path.join(dir, "plugin.json"),
-          "utf8",
-        ),
-      ),
-    );
+    const nested = path.join(dir, ".claude-plugin", "plugin.json");
+    const file = fs.existsSync(nested) ? nested : path.join(dir, "plugin.json");
+    const manifest = validatePluginManifest(JSON.parse(fs.readFileSync(file, "utf8")));
+    warnUnknownDiskFields(path.resolve(file), manifest, PLUGIN_FIELDS);
+    return manifest;
   } catch {
     return null;
   }
@@ -161,8 +172,8 @@ export function pluginDirs(workspaceRoot: string): string[] {
 export function pluginComponentRoots(
   dir: string,
   kind: "skills" | "agents" | "commands",
+  manifest = readManifest(dir),
 ): string[] {
-  const manifest = readManifest(dir);
   const declared = manifest?.[kind];
   const values = [path.join(dir, ".claude", kind), path.join(dir, kind)];
   if (declared) values.push(path.resolve(dir, declared));

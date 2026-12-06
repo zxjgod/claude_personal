@@ -8,7 +8,7 @@ import { z } from "zod";
 import { recordChange } from "../../change-tracker.js";
 import { withCheckpointedFileEdit } from "../../checkpoint.js";
 import { checkDangerousPattern, isBlockedPath } from "../../permissions.js";
-import { checkReadBeforeEdit, refreshRead } from "../../read-tracker.js";
+import { checkReadBeforeEdit } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
 import { invalidateToolWritableScopes } from "../../utils/fs-cache.js";
 import { InputValidator } from "../../utils/input-validator.js";
@@ -21,7 +21,7 @@ const WriteSchema = z.strictObject({
   content: z.string().describe("Content to write to the file"),
 });
 
-export const WriteTool: Tool = buildTool({
+const fileWrite = buildTool({
   name: "write",
   description: "Create or overwrite a file",
   promptDescription:
@@ -29,7 +29,8 @@ export const WriteTool: Tool = buildTool({
     "Creates parent directories automatically if they don't exist. " +
     "Parameters: file_path (required, absolute path where to write; `filePath` " +
     "is also accepted), " +
-    "content (required, the text content to write). " +
+    "Specify content (the text to write), or content_from_tool_use_id when retrying " +
+    "a missing-path Write that explicitly offered its body for reuse. Supply exactly one. " +
     "Use for creating new files or replacing entire file contents. " +
     "For partial edits, use the edit tool instead.",
   schema: WriteSchema,
@@ -69,7 +70,7 @@ export const WriteTool: Tool = buildTool({
     }
 
     try {
-      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+      return withCheckpointedFileEdit(context, filePath, (write): ToolResult => {
         // Overwriting an existing file without having read it silently clobbers
         // unseen content — enforce the same read-before-write gate the Edit
         // tools use (new files pass unconditionally).
@@ -87,10 +88,6 @@ export const WriteTool: Tool = buildTool({
 
         write(input.content);
         invalidateToolWritableScopes(context); // M3: listing cache
-
-        // Keep the read tracker current so a follow-up Edit sees fresh state.
-        const after = statMtimeMs(filePath);
-        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
 
         const size = Buffer.byteLength(input.content, "utf-8");
         const action = existed ? "Updated" : "Created";
@@ -138,3 +135,21 @@ export const WriteTool: Tool = buildTool({
     return { allowed: true };
   },
 });
+
+// The executor resolves a body reference before validating the ordinary file
+// write. Hooks and approvals continue to receive the complete path and content.
+export const WriteTool: Tool = {
+  ...fileWrite,
+  inputSchema: {
+    ...fileWrite.inputSchema,
+    properties: {
+      ...fileWrite.inputSchema.properties,
+      content_from_tool_use_id: {
+        type: "string",
+        description:
+          "Reuse the complete content from the specified failed Write instead of resending it.",
+      },
+    },
+    required: fileWrite.inputSchema.required.filter((name) => name !== "content"),
+  },
+};

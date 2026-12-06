@@ -32,7 +32,8 @@
 import * as path from "node:path";
 import { userConfigRoot } from "../settings.js";
 import { registerSubagentType, type SubagentType } from "../subagents.js";
-import { loadDiskEntries } from "../utils/disk-loader.js";
+import { warnUnknownDiskFields } from "../utils/config-diagnostics.js";
+import { loadDiskEntries, markdownDiskLayout } from "../utils/disk-loader.js";
 import { frontmatterList, frontmatterString, parseFrontmatter } from "../utils/frontmatter.js";
 import { ccrPath } from "../workspace-config.js";
 
@@ -46,14 +47,31 @@ export function agentDirRoots(workspaceRoot: string): string[] {
   return roots;
 }
 
-/** Reject an agent filename that would escape the agents root. */
-function isSafeAgentName(name: string): boolean {
-  return /^[a-zA-Z0-9_-]+$/.test(name) && name !== "." && name !== "..";
-}
-
 const asString = frontmatterString;
 
 const asList = frontmatterList;
+
+const AGENT_FIELDS = [
+  "name",
+  "description",
+  "whenToUse",
+  "tools",
+  "disallowedTools",
+  "disallowed-tools",
+  "model",
+  "effort",
+  "thinking",
+  "skills",
+  "permissionMode",
+  "hooks",
+  "background",
+  "isolation",
+  "omitClaudeMd",
+  "omit-claude-md",
+  "mcpServers",
+  "maxTurns",
+  "memory",
+];
 
 /** Validate a frontmatter mcpServers map (拍板 #14-B). Defensive: entries
  * without a valid transport type are dropped; prototype-polluting keys too. */
@@ -135,21 +153,15 @@ export function loadAgentsDir(
   );
   return loadDiskEntries({
     roots: options.roots ?? agentDirRoots(workspaceRoot),
-    recursive: true,
-    accepts: (entry) => entry.isFile() && entry.name.endsWith(".md"),
-    nameOf: (entry) => {
-      const name = entry.name.slice(0, -".md".length);
-      return isSafeAgentName(name) ? name : undefined;
-    },
-    fileOf: (root, entry) => path.join(root, entry.name),
+    ...markdownDiskLayout,
     parse: (entry) => {
       const { frontmatter, body } = parseFrontmatter(entry.raw);
-      return body
-        ? {
-            ...agentFromFile(entry.name, body, frontmatter),
-            hooksTrusted: path.resolve(entry.root) === userRoot,
-          }
-        : undefined;
+      if (!body) return undefined;
+      warnUnknownDiskFields(entry.file, frontmatter, AGENT_FIELDS);
+      return {
+        ...agentFromFile(entry.name, body, frontmatter),
+        hooksTrusted: path.resolve(entry.root) === userRoot,
+      };
     },
     register: (agent) =>
       registerSubagentType(

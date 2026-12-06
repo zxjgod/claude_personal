@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { expect, it } from "vitest";
-import { query } from "../sdk.js";
+import { type QueryOptions, query } from "../sdk.js";
 
 it("feeds prompts and yields protocol messages from a local CLI module", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-"));
@@ -35,6 +35,62 @@ it("feeds prompts and yields protocol messages from a local CLI module", async (
   }
 });
 
+it("passes directory grants and per-process inline agent definitions as distinct CLI arguments", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-add-dir-"));
+  const file = path.join(root, "fixture.mjs");
+  fs.writeFileSync(
+    file,
+    `import readline from 'node:readline';
+for await (const line of readline.createInterface({input:process.stdin})) {
+  if (JSON.parse(line).type === 'user')
+    console.log(JSON.stringify({type:'result',argv:process.argv.slice(2)}));
+}`,
+  );
+  const directories = [path.join(root, "secondary checkout"), "other, checkout"];
+  const agents = {
+    reviewer: { description: "审阅", prompt: 'Check "a b".\nReport findings.', tools: ["Read"] },
+    helper: { description: "Another agent", systemPrompt: "Keep this path: C:\\work" },
+  };
+  const baseArgs = [
+    "--print",
+    "--verbose",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+  ];
+  try {
+    const cases: QueryOptions[] = [
+      {},
+      { additionalDirectories: [] },
+      { additionalDirectories: directories },
+      { agents },
+      { resume: "prior-session", agents, additionalDirectories: directories },
+      { resume: "prior-session" },
+      { agents: {} },
+    ];
+    for (const extra of cases) {
+      const results = [];
+      for await (const message of query({
+        prompt: "go",
+        options: { cwd: root, cliModule: file, ...extra },
+      })) {
+        if (message.type === "result") results.push(message.argv);
+      }
+      const directoryArgs = (extra.additionalDirectories ?? []).flatMap((dir) => [
+        "--add-dir",
+        dir,
+      ]);
+      const resumeArgs = extra.resume ? ["--resume", extra.resume] : [];
+      const agentArgs =
+        extra.agents === undefined ? [] : ["--agents", JSON.stringify(extra.agents)];
+      expect(results).toEqual([[...baseArgs, ...resumeArgs, ...agentArgs, ...directoryArgs]]);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("forwards partial messages and observes real process cleanup", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-diagnostics-"));
   const file = path.join(root, "fixture.mjs");
@@ -46,6 +102,7 @@ for await (const line of readline.createInterface({input:process.stdin})) {
   const input=JSON.parse(line);
   if(input.type!=='user') continue;
   console.log(JSON.stringify({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'partial'}}}));
+  console.log(JSON.stringify({type:'system',subtype:'model_attempt_finished',attempt:1,event_count:3,event_type:'thinking',last_event_at:'2026-12-05T12:00:00.000Z',outcome:'stream_closed'}));
   console.log(JSON.stringify({type:'result',session_id:'fixture',result:'done'}));
 }`,
   );
@@ -87,6 +144,14 @@ for await (const line of readline.createInterface({input:process.stdin})) {
         (event) => event.type === "message_received" && event.text_delta === "partial",
       ),
     ).toBe(true);
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({
+        type: "message_received",
+        message_subtype: "model_attempt_finished",
+        event_type: "thinking",
+        last_event_at: "2026-12-05T12:00:00.000Z",
+      }),
+    );
     expect(diagnostics.find((event) => event.type === "process_closed")).toMatchObject({
       exit_code: 0,
       signal: null,
@@ -166,6 +231,7 @@ it("round-trips can_use_tool through the canUseTool callback", async () => {
         canUseTool: async (name, input, context) => {
           seen.push({ name, input });
           expect(context.suggestions).toEqual([]);
+          expect(context.requestId).toBe("perm-1");
           expect(context.signal.aborted).toBe(false);
           return { behavior: "allow", updatedInput: { command: "pwd" } };
         },

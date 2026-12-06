@@ -47,10 +47,23 @@ TS `stopOwnedProcess`、输入源失败和 Node spawn 的 AbortSignal 默认处�
 
 定位：`src/sdk.ts:131` 的关闭请求、`src/sdk.ts:229` 的收尾与 feeder 异常路径；`src/headless.ts:201` 输入泵关闭、`src/headless-control.ts:62` shutdown handler；`python/ccr_sdk.py:325` 的树终止与 `python/ccr_sdk.py:386` 的 disconnect，Windows 探测见 `python/ccr_sdk.py:15`。
 
+## Linux 实测与 Python 强停修复（2026-12-06）
+
+Python `CCRClient.disconnect()` 原先向枚举出的后代从叶到根发送 `SIGKILL`，随后只等待 CLI 根进程退出。Linux 对照让一个真实叶进程关闭继承的标准流并持续写心跳。在 CLI 已退出时，测试将发往这个叶进程的信号延迟 200 毫秒交付。旧 SDK 在叶进程仍能运行时返回；修复版等待叶进程停止，随后再次读心跳，字节数保持一致。两次使用同一个 Linux 客体、测试和 Node CLI 夹具。现在若一秒内仍能观测到已枚举的进程在运行，SDK 会向调用方返回错误。[Python 终止实现](../../python/ccr_sdk.py) · [Linux 对照用例](../../python/test_ccr_client.py)
+
+验收运行在本机无外部网络接口的 Alpine x86-64 客体，内核 `6.12.115-0-virt`、Node `22.23.5`、Python `3.12.16`。七个 Vitest 文件共 132/132。14 个 SDK 进程树用例同时检查 CLI 与三级命令进程、三个心跳文件和一个无关进程。一个用例在新 CLI 恢复后还读回原后台任务的诊断并验证心跳持续静止。四个委派审批用例覆盖输入改写与撤回、迟到审批，以及重启后获准写入。Python 协议入口另执行 33 个子测试。原始串口和抽出的 PID、心跳字节数、退出状态分别保存在 `.claude/evaluations/linux-sdk-native-c6579c0d3e53f7.log` 和同名 `.json`。
+
+在装有 Node、Python 3、Git 和 `/bin/ps` 的 Linux 克隆中，安装锁文件依赖后可按以下入口复核。测试使用本地模型回环。
+
+```sh
+npm test -- --maxWorkers=1 src/__tests__/sdk-input-lifecycle.test.ts src/__tests__/sdk-process-tree.test.ts src/__tests__/sdk-delegated-approval.test.ts src/__tests__/sdk-python.test.ts src/__tests__/job-process-tree.test.ts src/__tests__/external-url.test.ts src/__tests__/tools.test.ts
+python3 -m unittest discover -s python -p 'test_ccr_client.py' -k test_disconnect_waits_for_signalled_leaf_after_cli_exit -v
+```
+
 ## 保留边界
 
 后续[工程任务门禁](20261112-repository-task-evaluation.md)又复现原生 taskkill 非零返回码 255，现对非零数值返回均以实际报告目标的存活状态核验，补充 128/255 回归，避免将单次 OS 样本写成固定返回码契约。
 
-Windows 普通自有进程树已本机实测；Unix 实现保留在相同契约路径，但不能把本机结果表述为 Linux/macOS 已实测。树枚举与终止不是原子 containment：已被外部杀掉的 CLI、主动重设父关系/脱离的后代、持续 fork 的竞争窗口以及 OS 拒绝终止仍需要更强的宿主监督机制。任意外部 SIGKILL 不在本轮保证内。
+Windows 和 Linux 的普通自有进程树已有本机实测，macOS 仍待实测。父子关系取自枚举时的进程表。已失去父关系的后代、枚举后新创建的进程，以及 CLI 被宿主直接强杀的情形，仍需宿主监督机制覆盖。
 
 硬停止不会执行 CLI finally 或保存最终 killed；新进程将最后快照中的 running 标为中断。正常结束仍使用清理后保存的 terminal 记录。Shell 修改仍不进入 checkpoint；本轮没有调用付费 provider，不构成编码效果等价证明。

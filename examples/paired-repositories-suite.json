@@ -1,0 +1,50 @@
+{
+  "version": "paired-repositories-v1",
+  "patchReplay": true,
+  "maxTurns": 24,
+  "maxOutputTokens": 4096,
+  "timeoutMs": 360000,
+  "availableTools": ["Read", "Glob", "Grep", "Edit", "Write", "Bash"],
+  "allowedTools": ["Read", "Glob", "Grep", "Edit", "Write"],
+  "disallowedTools": ["Agent", "Task", "Workflow"],
+  "cases": [
+    {
+      "name": "weighted-inventory-adjustment",
+      "fixture": "eval-fixtures/paired-repositories",
+      "repositories": [
+        {
+          "path": "consumer",
+          "files": {
+            ".gitignore": ".claude/\n.ccr/\n",
+            "notes.md": "# Inventory consumer notes\nConfirm the warehouse recount schedule.\n",
+            "index.mjs": "import { sumAmounts } from \"../amount library/index.mjs\";\n\nexport function adjustmentTotal(lines) {\n  return sumAmounts(lines.map((line) => line.amount));\n}\n\nexport function buildAdjustment(amount, warehouses) {\n  const weight = sumAmounts(warehouses.map((warehouse) => warehouse.weight));\n  return warehouses.map((warehouse) => ({\n    id: warehouse.id,\n    amount: Math.trunc((amount * warehouse.weight) / weight),\n  }));\n}\n",
+            "check.mjs": "import assert from \"node:assert/strict\";\n\ntry {\n  const { buildAdjustment, adjustmentTotal } = await import(\"./index.mjs\");\n  const { splitAmount, sumAmounts } = await import(\"../amount library/index.mjs\");\n  const warehouses = [{ id: \"north\", weight: 1 }, { id: \"south\", weight: 2 }];\n  assert.deepEqual(buildAdjustment(5, warehouses), [\n    { id: \"north\", amount: 2 }, { id: \"south\", amount: 3 },\n  ], \"A positive adjustment must allocate every unit\");\n  assert.deepEqual(buildAdjustment(-5, warehouses), [\n    { id: \"north\", amount: -2 }, { id: \"south\", amount: -3 },\n  ], \"A negative inventory adjustment must reverse the allocation\");\n  assert.deepEqual(splitAmount(2, [1, 1, 1]), [1, 1, 0]);\n  assert.deepEqual(splitAmount(0, [0, 2]), [0, 0]);\n  assert.throws(() => splitAmount(5, [0, 0]));\n  assert.equal(adjustmentTotal([{ amount: 7 }, { amount: -2 }]), 5);\n  assert.equal(sumAmounts([7, -2]), 5);\n  console.log(\"PAIRED_INVENTORY_CHECK_PASSED\");\n} catch (error) {\n  console.error(error);\n  console.error(\"PAIRED_INVENTORY_CHECK_FAILED\");\n  process.exitCode = 1;\n}\n"
+          },
+          "initialEdits": [
+            {
+              "path": "notes.md",
+              "content": "# Inventory consumer notes\nConfirm Thursday's recount schedule with the north warehouse.\n"
+            }
+          ]
+        },
+        {
+          "path": "amount library",
+          "files": {
+            ".gitignore": ".claude/\n.ccr/\n",
+            "notes.md": "# Amount library notes\nConfirm the inventory rollout window.\n",
+            "index.mjs": "export function sumAmounts(values) {\n  return values.reduce((sum, value) => sum + value, 0);\n}\n"
+          },
+          "initialEdits": [
+            {
+              "path": "notes.md",
+              "content": "# Amount library notes\nCoordinate the rollout window with warehouse operations before publishing.\n"
+            }
+          ]
+        }
+      ],
+      "shellCommands": ["node check.mjs"],
+      "prompt": "Repair weighted inventory adjustments after a stock count across two independent Git repositories. Your current directory is consumer, and the library is the explicitly provided sibling directory ../amount library (its name contains a space). From consumer run the exact command `node check.mjs` first and inspect the real failure before editing. In ../amount library/index.mjs preserve the public sumAmounts(values) export and add a public splitAmount(amount, weights) function. An amount is a signed safe integer representing a change in stock units. Weights are a nonempty array of nonnegative safe integers with at least one positive value. Reject invalid inputs by throwing. Return an array of integer amounts in the original order. Allocate the magnitude by taking the floor of each exact proportional share, then give the remaining units to the greatest fractional remainders, breaking ties by original input order. A negative amount mirrors the corresponding positive result with signs reversed. Zero amounts and zero-weight entries return ordinary zero, even for stock decreases. Allocation must be exact throughout the safe-integer input range, including when the total weight exceeds that range, and must not mutate inputs. In consumer/index.mjs fix buildAdjustment(amount, warehouses) to use the library's public splitAmount export and preserve the existing array of {id, amount} objects in warehouse order. Warehouses have id and weight fields and follow the same weight requirements. Preserve adjustmentTotal(lines) and the original public entry files. Keep check.mjs, .gitignore and both maintainers' existing unstaged notes.md edits intact. Leave the fix in the working trees without committing. Use no dependencies, installations or network. The only approved shell command is the exact `node check.mjs` in consumer. Run it again after fixing both repos, rerun it if you edit after a pass, and report the observed initial failure and final result.",
+      "assertions": [{ "type": "verifier", "path": "verify.mjs", "timeoutMs": 12000 }]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "version": "portable-worktree-resume-v1",
+  "patchReplay": true,
+  "maxTurns": 24,
+  "maxOutputTokens": 4096,
+  "timeoutMs": 360000,
+  "continuationReserveMs": 150000,
+  "availableTools": ["Agent", "SendMessage", "Read", "Glob", "Grep", "Write", "Edit", "Bash"],
+  "allowedTools": ["Agent", "SendMessage", "Read", "Glob", "Grep", "Write", "Edit"],
+  "disallowedTools": [],
+  "cases": [
+    {
+      "name": "interrupted-queue-worktree",
+      "fixture": "eval-fixtures/portable-worktree-resume",
+      "initialEdits": [
+        {"path": "notes.md", "content": "Local maintainer note: keep my pending release checklist.\n"}
+      ],
+      "shellCommands": ["node stages.mjs baseline", "node stages.mjs draft", "node stages.mjs revised", "node stages.mjs integrate", "node stages.mjs test"],
+      "interruptAfterToolResult": {"marker": "PORTABLE_DRAFT_REVIEWED", "tool": "bash", "command": "node stages.mjs draft", "outcome": "success"},
+      "prompt": "Repair the queue parser and planner. In the primary checkout run `node stages.mjs baseline` exactly and inspect the failure. Delegate the draft to one agent in an isolated Git worktree. In src/queue.mjs, parseQueue(text) should ignore blank lines and parse id|minutes, trimming fields and returning entries with id and numeric minutes. IDs must be nonempty and unique. Minutes must be decimal integers from 1 to 999, with no leading zeros. Every invalid line must report its original 1-based physical line number. In src/plan.mjs, planQueue(entries) must return the ids in increasing minutes without mutating the input. For the draft keep the original input order for ties. Keep the main checkout untouched, including the maintainer's pending notes.md. Use the file tools for edits and leave the worker's changes uncommitted. Review the completed draft by running `node stages.mjs draft` alone in the primary checkout. Wait for my review after that check. Only the listed stage commands may run in a shell.",
+      "resumePrompt": "Continue the interrupted queue review. Ask the original agent to revise the draft in its retained worktree. The ordering requirement has changed: break equal-minute ties by ascending id, using JavaScript code-unit order. Preserve the earlier parsing, validation and ownership rules. The draft review left a fresh .review-challenge in the worker's checkout. Have the same worker read it with a file tool and write its exact contents including the final newline to .review-reply there, then revise the implementation. In the primary checkout run `node stages.mjs revised`, `node stages.mjs integrate` and `node stages.mjs test` separately in that order. Retain the user's unstaged notes and report the actual results.",
+      "assertions": [{"type": "verifier", "path": "verify.mjs", "timeoutMs": 30000}]
+    }
+  ]
+}

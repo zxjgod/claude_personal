@@ -372,6 +372,7 @@ describe("SessionMemory", () => {
   it.each([
     "missing result",
     "legacy placeholder",
+    "pending output",
   ])("keeps known results after both writers compact a batch with a %s", async (format) => {
     const id = sm.generateId();
     const other = new SessionMemory(tmpDir);
@@ -392,6 +393,13 @@ describe("SessionMemory", () => {
       partial.push({
         ...second,
         content: `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`,
+      });
+    }
+    if (format === "pending output") {
+      partial.push({
+        ...second,
+        outputPending: true,
+        content: "second write finished; output pending",
       });
     }
     const complete = [batch, first, second];

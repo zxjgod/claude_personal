@@ -21,8 +21,8 @@
 // fix, "streaming 早启动假设"): an `ask` policy rule or a tool-level
 // requiresApproval makes even a read prompt the user — and a permission
 // prompt popping mid-stream, concurrently with other calls, is an ordering
-// and UX hazard. So the loop additionally injects `canAutoApprove`; a call
-// that would prompt loses early-start eligibility (and trips the barrier).
+// and UX hazard. The loop can also veto calls with tool hooks, whose effects
+// must wait for provider confirmation. Either condition trips the barrier.
 // A write/destructive call is never early-started.
 //
 // Ordering barrier (Top10 #5): per-call safety is NOT enough. Within one
@@ -63,11 +63,9 @@ export class StreamingToolExecutor {
     run: SingleToolRunner,
     private readonly parentSignal?: AbortSignal,
     /**
-     * Optional veto from the loop: returns false when the call would NOT be
-     * auto-approved (ask rule / tool-level requiresApproval), in which case
-     * early-starting it would pop a permission prompt mid-stream.
+     * Optional veto from the loop for calls with hooks or approval prompts.
      */
-    private readonly canAutoApprove?: (toolName: string, input: Record<string, unknown>) => boolean,
+    private readonly canStartEarly?: (toolName: string, input: Record<string, unknown>) => boolean,
   ) {
     this.enabled = enabled;
     this.tools = tools;
@@ -107,9 +105,7 @@ export class StreamingToolExecutor {
       this.sawUnsafeCall = true;
       return;
     }
-    // Review fix: read-only+concurrency-safe does NOT imply auto-approved —
-    // an ask rule or requiresApproval tool would prompt mid-stream.
-    if (this.canAutoApprove && !this.canAutoApprove(toolName, input)) {
+    if (this.canStartEarly && !this.canStartEarly(toolName, input)) {
       this.sawUnsafeCall = true;
       return;
     }
@@ -139,11 +135,12 @@ export class StreamingToolExecutor {
    * Serve the early-started result for a call id, or null on a miss (not
    * started early → STEP 5 runs it normally). Each id is served at most once.
    */
-  async take(id: string): Promise<ToolExecutionResult | null> {
+  async take(id: string, onHit?: () => void): Promise<ToolExecutionResult | null> {
     const p = this.inflight.get(id);
     if (!p) return null;
     this.inflight.delete(id);
     this.hits++;
+    onHit?.();
     return await p;
   }
 

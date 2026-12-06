@@ -2,8 +2,10 @@
 // Tests: Native Anthropic adapter
 // ============================================================
 
+import { createServer } from "node:http";
 import { describe, expect, it } from "vitest";
 import {
+  anthropicCaller,
   convertMessagesToAnthropic,
   formatSystemForAnthropic,
   formatToolsForAnthropic,
@@ -42,6 +44,249 @@ const openaiConfig: ModelConfig = {
   model: "gpt-4o",
   apiKey: "test-key",
 };
+
+it("keeps an omitted stop reason distinguishable from a completed text response", async () => {
+  const server = createServer((request, response) => {
+    request.resume();
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const events = [
+      {
+        type: "message_start",
+        message: {
+          id: "summary",
+          role: "assistant",
+          type: "message",
+          content: [],
+          model: "fixture",
+          stop_reason: null,
+          usage: { input_tokens: 4, output_tokens: 0 },
+        },
+      },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Early notes" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_stop" },
+    ];
+    response.end(
+      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = {
+      ...anthropicConfig,
+      baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    };
+    const output = [];
+    for await (const event of anthropicCaller(
+      [],
+      [],
+      "Summarize",
+      config,
+      AbortSignal.timeout(5_000),
+    )) {
+      output.push(event);
+    }
+    expect(output).toContainEqual({ type: "text_delta", delta: "Early notes" });
+    expect(output.at(-1)).toMatchObject({ type: "done", finish_reason: "unknown" });
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+describe("Anthropic stream tool arguments at the output limit", () => {
+  it.each([
+    { stopReason: "max_tokens", closeTail: true, fallback: false },
+    { stopReason: "max_tokens", closeTail: false, fallback: false },
+    { stopReason: "tool_use", closeTail: true, fallback: true },
+  ])("handles the partial last tool with stop_reason=$stopReason and block_stop=$closeTail", async ({
+    stopReason,
+    closeTail,
+    fallback,
+  }) => {
+    const complete = [
+      {
+        id: "toolu_complete",
+        chunks: ['{"filePa', 'th":"first.txt"}'],
+        input: { filePath: "first.txt" },
+      },
+      { id: "toolu_empty", name: "empty_fixture", chunks: ["{}"], input: {} },
+      { id: "toolu_empty_relay", name: "empty_fixture", chunks: [], input: {} },
+      { id: "toolu_schema_invalid", chunks: ['{"other":false}'], input: { other: false } },
+      { id: "toolu_relay", chunks: [], input: { filePath: "relay.txt" } },
+    ];
+    const initialTool = {
+      type: "tool_use",
+      id: "toolu_initial",
+      name: "read",
+      input: { filePath: "initial.txt" },
+    };
+    let responseReady!: (finish: () => void) => void;
+    const ready = new Promise<() => void>((resolve) => (responseReady = resolve));
+    const server = createServer((request, response) => {
+      request.resume();
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (type: string, fields: Record<string, unknown> = {}) =>
+        response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+      const toolBlock = (
+        index: number,
+        id: string,
+        chunks: string[],
+        input = {},
+        name = "read",
+      ) => {
+        send("content_block_start", {
+          index,
+          content_block: { type: "tool_use", id, name, input },
+        });
+        for (const partial_json of chunks)
+          send("content_block_delta", { index, delta: { type: "input_json_delta", partial_json } });
+      };
+      send("message_start", {
+        message: {
+          id: "msg_fixture",
+          type: "message",
+          role: "assistant",
+          model: anthropicConfig.model,
+          content: [initialTool, { ...initialTool, id: "toolu_initial_partial" }],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 7, output_tokens: 0 },
+        },
+      });
+      send("content_block_delta", {
+        index: 1,
+        delta: { type: "input_json_delta", partial_json: '{"filePath":"initial-replaced.txt"' },
+      });
+      for (const [index, { id, chunks, input, name }] of complete.entries()) {
+        toolBlock(index + 2, id, chunks, chunks.length ? {} : input, name);
+        send("content_block_stop", { index: index + 2 });
+      }
+      const unclosed = complete.length + 2;
+      toolBlock(unclosed, "toolu_unclosed_complete", ['{"filePath":"whole.txt"}']);
+      const index = unclosed + 1;
+      // Missing the final brace. The official SDK can still produce { filePath: ... }.
+      toolBlock(index, "toolu_partial", ['{"filePath":"tail.txt"']);
+      if (closeTail) send("content_block_stop", { index });
+      responseReady(() => {
+        if (response.writableEnded) return;
+        send("message_delta", {
+          delta: { stop_reason: stopReason, stop_sequence: null },
+          usage: { output_tokens: 40 },
+        });
+        send("message_stop");
+        response.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const config = {
+      ...anthropicConfig,
+      baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    };
+    const stream = anthropicCaller(
+      [{ role: "user", content: [{ type: "text", text: "Inspect the source files." }] }],
+      [
+        testTool,
+        {
+          ...testTool,
+          name: "empty_fixture",
+          inputSchema: { type: "object", properties: {}, required: [] },
+        },
+      ],
+      "Read the requested files.",
+      config,
+      AbortSignal.timeout(5_000),
+    );
+    try {
+      const first = stream.next();
+      const finish = await ready;
+      finish();
+      const remaining = [(await first).value];
+      for await (const event of stream) remaining.push(event);
+      const terminal = expect.objectContaining({
+        type: "done",
+        finish_reason: stopReason === "max_tokens" ? "length" : "tool_use",
+        usage: expect.objectContaining({ input_tokens: 7, output_tokens: 40 }),
+      });
+      expect(remaining).toEqual([
+        initialTool,
+        ...(fallback
+          ? [
+              {
+                ...initialTool,
+                id: "toolu_initial_partial",
+                input: { filePath: "initial-replaced.txt" },
+              },
+            ]
+          : []),
+        ...complete.map(({ id, input, name = "read" }) => ({ type: "tool_use", id, name, input })),
+        { ...initialTool, id: "toolu_unclosed_complete", input: { filePath: "whole.txt" } },
+        ...(fallback
+          ? [{ ...initialTool, id: "toolu_partial", input: { filePath: "tail.txt" } }]
+          : []),
+        terminal,
+      ]);
+    } finally {
+      await stream.return(undefined);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+it("streams completed tool blocks in request order before the message stops", async () => {
+  let finish: (() => void) | undefined;
+  const server = createServer((request, response) => {
+    request.resume();
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const send = (type: string, fields: Record<string, unknown> = {}) =>
+      response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+    send("message_start", {
+      message: {
+        id: "msg_ordered",
+        role: "assistant",
+        type: "message",
+        content: [],
+        model: anthropicConfig.model,
+        stop_reason: null,
+        usage: { input_tokens: 2, output_tokens: 0 },
+      },
+    });
+    send("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+    for (const [index, name] of ["Edit", "Read"].entries()) {
+      send("content_block_start", {
+        index: index + 1,
+        content_block: { type: "tool_use", id: `toolu_${index}`, name, input: {} },
+      });
+    }
+    send("content_block_stop", { index: 2 });
+    send("content_block_stop", { index: 1 });
+    send("content_block_stop", { index: 0 });
+    finish = () => {
+      send("message_delta", { delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } });
+      send("message_stop");
+      response.end();
+    };
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const config = {
+    ...anthropicConfig,
+    baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+  };
+  const stream = anthropicCaller([], [], "Edit then read.", config, AbortSignal.timeout(5_000));
+  try {
+    expect((await stream.next()).value).toMatchObject({ type: "tool_use", name: "Edit" });
+    expect((await stream.next()).value).toMatchObject({ type: "tool_use", name: "Read" });
+    if (!finish) throw new Error("Missing local SSE response");
+    finish();
+    expect((await stream.next()).value).toMatchObject({ type: "done", finish_reason: "tool_use" });
+  } finally {
+    await stream.return(undefined);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 describe("formatSystemForAnthropic", () => {
   it("splits stable and dynamic sections and caches only the stable prefix", () => {
@@ -214,6 +459,65 @@ describe("convertMessagesToAnthropic", () => {
         ],
       },
     ]);
+  });
+
+  it("sends Anthropic failure flags for persisted and legacy results without mistaking literal output for failure", () => {
+    const wrapped = "<tool_use_error>Error: nonzero exit\nactual: 3\nexpected: 4</tool_use_error>";
+    const cases = [
+      { id: "legacy-failure", state: { content: wrapped }, failed: true },
+      { id: "literal-success", state: { content: wrapped, isError: false }, failed: false },
+      {
+        id: "partial-tag",
+        state: { content: "<tool_use_error> comes from source" },
+        failed: false,
+      },
+      {
+        id: "archived-failure",
+        state: { content: "Archived exit status", isError: true },
+        failed: true,
+      },
+      {
+        id: "unknown",
+        state: { content: "Check the side effect", outcomeUnknown: true },
+        failed: true,
+      },
+      {
+        id: "pending-success",
+        state: { content: wrapped, isError: false, outputPending: true },
+        failed: false,
+      },
+      {
+        id: "pending-failure",
+        state: { content: "Failed before the post hook", isError: true, outputPending: true },
+        failed: true,
+      },
+    ] as const;
+    const saved: Message[] = [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: cases.map(({ id }) => ({
+          id,
+          type: "function",
+          function: { name: "bash", arguments: "{}" },
+        })),
+      },
+      ...cases.map(({ id, state }) => ({
+        role: "tool" as const,
+        name: "bash",
+        tool_call_id: id,
+        ...state,
+      })),
+    ];
+    const [, message] = convertMessagesToAnthropic(JSON.parse(JSON.stringify(saved)));
+    expect(message.content).toEqual(
+      cases.map(({ id, state, failed }) => ({
+        type: "tool_result",
+        tool_use_id: id,
+        content: state.content,
+        ...(failed && { is_error: true }),
+      })),
+    );
   });
 
   it("merges adjacent same-role messages for Anthropic", () => {

@@ -33,6 +33,38 @@ export interface UserMessage {
   scheduledInputKey?: string;
   /** True for runtime-injected continuation/attachment messages, not human turns. */
   synthetic?: boolean;
+  /** A rejected Stop review remains outstanding until a later draft is accepted. */
+  stopReviewPending?: boolean;
+}
+
+export const STOP_REVIEW_INSTRUCTION =
+  "Continue the user's task after completing the Stop hook's requested work. Keep the user's deliverables, constraints, and final reporting requirements in effect.";
+
+export function pendingStopReviewIndex(messages: readonly Message[]): number {
+  let legacyMayBePending = true;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "user") {
+      if (message.synthetic && message.stopReviewPending !== undefined)
+        return message.stopReviewPending ? i : -1;
+      if (
+        message.synthetic &&
+        message.content[1]?.type === "text" &&
+        message.content[1].text === STOP_REVIEW_INSTRUCTION
+      )
+        return legacyMayBePending ? i : -1;
+      if (!isSyntheticUserMessage(message)) legacyMayBePending = false;
+    } else if (message.role === "assistant" && !message.tool_calls?.length) {
+      legacyMayBePending = false;
+    }
+  }
+  return -1;
+}
+
+export function closePendingStopReview(messages: Message[]): void {
+  const index = pendingStopReviewIndex(messages);
+  const review = messages[index];
+  if (review?.role === "user") messages[index] = { ...review, stopReviewPending: false };
 }
 
 /** Recognize runtime-injected messages, including history written before the synthetic flag. */
@@ -70,10 +102,25 @@ export interface ToolResultMessage {
   tool_call_id: string;
   name?: string;
   content: string;
+  /** Execution status. Older session snapshots represented errors in the content envelope. */
+  isError?: boolean;
+  /** Settled exit status reported by a foreground shell, when available. */
+  foregroundExitCode?: number;
   /** A saved progress placeholder until this invocation has returned a result. */
   outcomeUnknown?: true;
+  /** The tool returned but its post-processed output is unavailable. */
+  outputPending?: true;
   /** Local identity of an unresolved delegation, independent of provider call IDs. */
   toolInvocationId?: string;
+  /** Only issued for an unexecuted built-in Write containing just its complete body. */
+  writeContentRetry?: WriteContentRetry;
+}
+
+export interface WriteContentRetry {
+  ownerSessionId: string;
+  scope: readonly string[];
+  workspaceRoot: string;
+  digest: string;
 }
 
 export const UNKNOWN_TOOL_OUTCOME =
@@ -83,8 +130,23 @@ export const UNKNOWN_TOOL_OUTCOME =
 export function isUnknownToolOutcome(message: ToolResultMessage): boolean {
   return (
     message.outcomeUnknown === true ||
-    message.content === `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`
+    (message.isError === undefined &&
+      message.content === `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`)
   );
+}
+
+export function isToolResultError(message: ToolResultMessage): boolean {
+  return (
+    message.outcomeUnknown === true ||
+    (message.isError ??
+      (typeof message.content === "string" &&
+        message.content.startsWith("<tool_use_error>") &&
+        message.content.endsWith("</tool_use_error>")))
+  );
+}
+
+export function isPendingToolResult(message: ToolResultMessage): boolean {
+  return message.outputPending === true || isUnknownToolOutcome(message);
 }
 
 export interface SystemMessage {
@@ -230,15 +292,14 @@ export interface ToolResultMetadata {
   todos?: TodoDisplayItem[];
   incomplete?: boolean;
   /**
-   * Speculative-read promotion metadata (Top10 #6). Set by Read ONLY when the
-   * call ran as a SpeculationCache prefetch (context.speculative): the resolved
-   * path and the mtime of the version being returned. The prefetch skips
-   * markRead; when the cached result is actually served to the model,
-   * tool-executor promotes it into the read-before-edit tracker with these
-   * values. Never set on ordinary (non-speculative) reads.
+   * Deferred Read tracking. Prefetched and early reads carry the original file
+   * identity until their result reaches the conversation. Prefetch cache hits
+   * also verify this identity before returning a result.
    */
   readPath?: string;
   readMtimeMs?: number;
+  readDigest?: string;
+  readVersion?: string;
 }
 
 /**
@@ -286,6 +347,12 @@ export interface ToolContext extends ToolInteraction {
   workspaceRoot: string;
   allowedDirectories?: string[];
   sessionId: string;
+  /** File rewind owner when a worker uses a separate tool session in the same checkout. */
+  checkpointSessionId?: string;
+  /** Older child checkpoints linked to this run by saved delegation calls. */
+  legacySubagentRuns?: LegacySubagentRuns;
+  /** This provider response ended before a normal tool decision was confirmed. */
+  incompleteToolTurn?: true;
   /** Conversation that owns background jobs, independent of worker checkpoints. */
   jobOwnerSessionId?: string;
   /** Delegation path: a worker may manage its own subtree, never siblings/parents. */
@@ -295,12 +362,9 @@ export interface ToolContext extends ToolInteraction {
   getPermissionMode?: () => PermissionMode;
   setPermissionMode?: (mode: PermissionMode) => void;
   /**
-   * True only while executing a SPECULATIVE prefetch (SpeculationCache,
-   * Top10 #6). The result may never reach the model (a miss discards it), so
-   * the execution must not satisfy conversation-level gates: Read skips
-   * markRead (read-before-edit) and instead reports {readPath, readMtimeMs}
-   * in metadata, which the cache-hit consumer promotes into the tracker when
-   * — and only when — the content actually goes to the model.
+   * The result may be discarded, as with prefetch and early streamed Read.
+   * Carry the read identity in metadata so the consumer can track it when
+   * the result reaches the conversation.
    */
   speculative?: boolean;
   /** Optional: model config for sub-agents (Task tool) */
@@ -373,6 +437,11 @@ export interface ToolContext extends ToolInteraction {
   skillScopeId?: string;
 }
 
+export interface LegacySubagentRuns {
+  workspaceRoot: string;
+  links: readonly { agentId: string; sessionId: string; invocationId: string }[];
+}
+
 /**
  * Build a SUB-AGENT's ToolContext from its parent's — an explicit allow-list,
  * not a spread.
@@ -399,6 +468,9 @@ export function deriveSubContext(
     subagentDepth?: number;
     /** Session id override — a fork may run under `<parent>-agent-<ts>`. */
     sessionId?: string;
+    /** Explicit owner of file rewind for a worker in the same checkout. */
+    checkpointSessionId?: string;
+    legacySubagentRuns?: LegacySubagentRuns;
     permissionMode?: PermissionMode;
     /** Workspace override — the Agent tool isolates via a git worktree. */
     workspaceRoot?: string;
@@ -413,9 +485,15 @@ export function deriveSubContext(
     jobScopeKey?: string;
   } = {},
 ): ToolContext {
+  const workspaceRoot = overrides.workspaceRoot ?? parent.workspaceRoot;
+  const { legacySubagentRuns } = overrides;
   return {
-    workspaceRoot: overrides.workspaceRoot ?? parent.workspaceRoot,
+    workspaceRoot,
     sessionId: overrides.sessionId ?? parent.sessionId,
+    ...(legacySubagentRuns?.workspaceRoot === workspaceRoot && { legacySubagentRuns }),
+    checkpointSessionId:
+      overrides.checkpointSessionId ??
+      (workspaceRoot === parent.workspaceRoot ? parent.checkpointSessionId : undefined),
     jobOwnerSessionId: parent.jobOwnerSessionId ?? parent.sessionId,
     jobScope: [...(parent.jobScope ?? []), overrides.jobScopeKey ?? randomUUID()],
     permissionMode: overrides.permissionMode ?? parent.permissionMode,
@@ -675,6 +753,13 @@ export type StreamEvent =
     }
   | { type: "error"; error: Error };
 
+/** Natural text completion reasons used by the supported model protocols and gateways. */
+export function isCompleteTextFinishReason(reason: string | undefined): boolean {
+  return ["stop", "end_turn", "stop_sequence", "completed", "end"].includes(
+    reason?.toLowerCase() ?? "",
+  );
+}
+
 // --- Agent Loop ---
 // ============================================================================
 
@@ -778,6 +863,8 @@ export interface Terminal {
   reason: TerminalReason;
   /** Turns completed when the loop exited. */
   turns: number;
+  /** Complete final answer when the provider delivered it in multiple responses. */
+  continuedResponse?: string;
   /** Underlying error for model_error / prompt_too_long / blocking_limit. */
   error?: unknown;
 }
@@ -787,6 +874,11 @@ export interface ToolExecutionResult {
   result?: ToolResult;
   error?: string;
   formatted: string;
+  /** The tool may have affected state before it stopped returning a result. */
+  outcomeUnknown?: true;
+  /** The tool returned but its post-processed output is unavailable. */
+  outputPending?: true;
+  writeContentRetry?: WriteContentRetry;
   /**
    * P0-1 Fix: modelContent has been removed. The full `formatted` result is now
    * stored in message history; truncation for the API call happens in the
@@ -819,12 +911,22 @@ export interface LoopOptions {
   contextHardLimit?: number;
   systemPrompt: string;
   abortSignal?: AbortSignal;
+  /** Absolute wall-clock deadline for new requests in this query. */
+  queryDeadlineAt?: number;
   /** Partial context to thread into each tool call (sessionId, workspaceRoot, permissionMode). */
   toolContext?: Partial<ToolContext>;
   /** Callback to prompt the user when a tool requires confirmation. */
   askUser?: AskUserFn;
   /** Save the history paired with known results and placeholders for pending calls. */
-  saveToolBatchProgress?: (messages: Message[]) => Promise<void>;
+  saveToolBatchProgress?: (messages: Message[], required?: true) => Promise<void>;
+  /** Persist a blocked Stop review before requesting more model output. */
+  saveModelContinuation?: (messages: Message[]) => Promise<void>;
+  /** Require a durable checkpoint for every batch or for batches that can change state. */
+  requireToolBatchCheckpoint?: true | "mutating";
+  /** Archive exact outputs removed by lightweight compaction for later sessions. */
+  archiveCompactedResults?: boolean;
+  /** Observe the start of executing a confirmed tool batch. */
+  onToolBatchStart?: (toolCount: number) => void;
   /** Optional hook registry to intercept tool calls (PreToolUse/PostToolUse). */
   hooks?: HookRunner;
   /**
@@ -906,6 +1008,12 @@ export interface LoopOptions {
 
 /** Structural type for the hook registry — see src/hooks.ts. */
 export interface HookRunner {
+  /** Whether this runner has a Stop handler whose decision can affect completion. */
+  hasBlockingStopHook?(): boolean;
+  /** Whether executing this tool can trigger a lifecycle hook. */
+  hasToolHooks?(toolName: string): boolean;
+  /** Whether a result may wait on PostToolUse or PostToolUseFailure. */
+  hasPostToolHook?(toolName: string, failed: boolean): boolean;
   runPre(payload: {
     toolName: string;
     input: Record<string, unknown>;
@@ -918,24 +1026,17 @@ export interface HookRunner {
     reason?: string;
     input?: Record<string, unknown>;
   }>;
-  runPost(payload: {
-    toolName: string;
-    input: Record<string, unknown>;
-    result: ToolResult;
-  }): Promise<{ result?: ToolResult }>;
+  runPost(payload: import("./hooks.js").PostToolUsePayload): Promise<{ result?: ToolResult }>;
   /**
    * Stop hook (M32). Optional — runners predating M32 omit it and the loop
    * simply skips the stop gate. Returning `blockingError` injects a meta user
    * message and continues; `preventContinuation` hard-stops the loop.
    */
-  runStop?(payload: { messages: unknown[]; stopHookActive: boolean }): Promise<{
-    blockingError?: string;
-    preventContinuation?: boolean;
-    reason?: string;
-  }>;
+  runStop?(payload: import("./hooks.js").StopPayload): Promise<import("./hooks.js").StopOutcome>;
   runEvent?(
     event: string,
     payload: Record<string, unknown>,
+    abortSignal?: AbortSignal,
   ): Promise<import("./hooks.js").HookEventOutcome | undefined> | Promise<void>;
 }
 
@@ -950,6 +1051,8 @@ export type AskUserFn = (
     signal?: AbortSignal;
     /** Local execution scope for approval rewrites; never serialized to SDK peers. */
     toolContext?: ToolContext;
+    /** Local identity of the tool instance the user is approving. */
+    approvalFingerprint?: string;
   },
 ) => Promise<boolean>;
 

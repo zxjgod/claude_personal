@@ -1,37 +1,33 @@
 // /review — review the current git diff (M18.3)
 // ============================================================
-// Injects a code-review prompt into the agent loop. The model reads the
-// workspace diff itself (via the bash/git tools) and returns a structured
-// review. This mirrors B's `commands/review` (`type: 'prompt'`) but works
-// against the local working tree instead of a GitHub PR, since this is a
-// local-first tool.
+// Interactive and headless review pass the same prompt through the agent loop.
 // ============================================================
 import chalk from "chalk";
+import { activeWorkspace } from "../worktrees.js";
 import type { CommandResult, SlashCommand } from "./types.js";
+
+export function buildReviewPrompt(workspaceRoot: string): string {
+  return [
+    `You are an expert code reviewer. Review the current uncommitted changes in ${JSON.stringify(workspaceRoot)}. Respect the active tool permissions and leave the working tree and index unchanged.`,
+    "",
+    `When read-only Git commands are permitted, run \`git status --short\` for the worktree and index status and \`git ls-files --others --exclude-standard\` to list individual untracked files. Run \`git diff HEAD --\` to inspect the combined tracked diff. If there is no HEAD, inspect \`git diff --cached --\` and \`git diff --\` separately.`,
+    "If Git access is restricted, review the supplied patch and paths with permitted tools. State which changes you could inspect and which remain outside the review.",
+    "Open relevant untracked files with the file-reading tools, especially new tests and fixtures outside the tracked diff. Read surrounding code and affected call sites as needed.",
+    "For each behavior change, compare the contract at the call site with all observable effects. Check returned values, mutations to caller-owned objects, and any persisted state or other side effects. Read what the tests actually assert. A passing test can miss an unintended change in state if it only checks the return value.",
+    "",
+    "Lead with actionable findings in severity order. Cite file:line and explain which caller or scenario is affected. Include performance or security effects where the changes affect them, and follow relevant repository conventions. If there are no substantive findings or no changes, say so and mention any meaningful verification gaps. End with a short verdict.",
+  ].join("\n");
+}
 
 export const reviewCommand: SlashCommand = {
   name: "review",
   description: "Review the current git changes (working-tree diff)",
   run: (_args, ctx): CommandResult | undefined => {
-    const prompt = [
-      `You are an expert code reviewer. Review the current uncommitted changes in the workspace at \`${ctx.workspaceRoot}\`.`,
-      ``,
-      `Steps:`,
-      `1. Run \`git status\` and \`git diff HEAD\` to see what changed.`,
-      `2. Read the changed files for full context where needed.`,
-      `3. Provide a concise but thorough review:`,
-      `   - Overview of what the changes do`,
-      `   - Correctness issues or bugs`,
-      `   - Adherence to project conventions (check CLAUDE.md if present)`,
-      `   - Performance / security considerations`,
-      `   - Concrete, specific suggestions (cite file:line)`,
-      `4. End with a short "Verdict: looks good / needs changes" summary.`,
-      ``,
-      `Focus on substance, not style nits. If there are no changes, say so.`,
-    ].join("\n");
-
     console.log(chalk.gray("  Reviewing current changes…"));
-    return { handled: true, prompt };
+    return {
+      handled: true,
+      prompt: buildReviewPrompt(activeWorkspace(ctx.sessionId, ctx.workspaceRoot)),
+    };
   },
 };
 

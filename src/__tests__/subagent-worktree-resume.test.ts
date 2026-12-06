@@ -1,11 +1,19 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { loadRun } from "../subagent-store.js";
-import { registerSubagentType, setCoreToolsForSubagents } from "../subagents.js";
+import {
+  registerSubagentType,
+  resolveSubagentType,
+  setCoreToolsForSubagents,
+} from "../subagents.js";
 import { AgentTool } from "../tools/extended/agent.js";
 import { TaskTool } from "../tools/extended/task.js";
 import { buildTool } from "../tools/registry.js";
@@ -243,6 +251,142 @@ it.each([
   ).toHaveLength(2);
 });
 
+it.each([
+  "Agent",
+  "Task",
+])("%s resumes a retained Agent worktree through real stdio MCP", async (entry) => {
+  const initial = await AgentTool.call(
+    { prompt: "DRAFT", subagent_type: "review-worker", isolation: "worktree" },
+    context(),
+  );
+  expect(initial.error).toBeUndefined();
+  const id = String(initial.metadata?.agentId);
+  const directory = String(initial.metadata?.worktreePath);
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe("worker draft");
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+
+  const fixture = pathToFileURL(
+    path.resolve("src/__tests__/fixtures/mock-mcp-envtool-stdio-server.mjs"),
+  ).href;
+  const probe = path.join(root, "worktree-probe.mjs");
+  fs.writeFileSync(
+    probe,
+    `import fs from 'node:fs';
+process.env.MOCK_MCP_TAG = fs.readFileSync('feature.txt', 'utf8');
+await import(${JSON.stringify(fixture)});`,
+  );
+  let observed: string | undefined;
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw) as { messages: Message[] };
+    const result = messages.find(
+      (entry) => entry.role === "tool" && entry.tool_call_id === "workspace-probe",
+    );
+    if (result?.role === "tool") observed = result.content;
+    const delta = result
+      ? { content: "checked the retained feature" }
+      : {
+          tool_calls: [
+            {
+              index: 0,
+              id: "workspace-probe",
+              type: "function",
+              function: {
+                name: "mcp__checkout__probe",
+                arguments: JSON.stringify({ message: "feature" }),
+              },
+            },
+          ],
+        };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: result ? "stop" : "tool_calls" }], usage: { prompt_tokens: 6, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseURL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const continuation = "Inspect the retained checkout";
+  const workerModule = pathToFileURL(
+    path.resolve(`src/tools/extended/${entry.toLowerCase()}.ts`),
+  ).href;
+  const script = `
+import { trustMcpConfig } from ${JSON.stringify(pathToFileURL(path.resolve("src/mcp/index.ts")).href)};
+import { loadRun } from ${JSON.stringify(pathToFileURL(path.resolve("src/subagent-store.ts")).href)};
+import { registerSubagentType } from ${JSON.stringify(pathToFileURL(path.resolve("src/subagents.ts")).href)};
+import { ${entry}Tool as workerTool } from ${JSON.stringify(workerModule)};
+const id = ${JSON.stringify(id)};
+const mcpServers = {
+  checkout: { type: "stdio", command: process.execPath, args: [${JSON.stringify(probe)}] }
+};
+trustMcpConfig("agent-mcp:review-worker", JSON.stringify(mcpServers));
+registerSubagentType({
+  name: "review-worker",
+  description: "accept review feedback",
+  systemPrompt: "Inspect your original workspace",
+  toolNames: [],
+  maxTurns: 3,
+  omitClaudeMd: true,
+  mcpServers,
+});
+const trustQuestions = [];
+const result = await workerTool.call(
+  { prompt: ${JSON.stringify(continuation)}, description: "Check the retained feature", resume: id },
+  {
+    workspaceRoot: process.cwd(),
+    sessionId: "review-owner",
+    permissionMode: "default",
+    askUser: async (tool, _input, question) => {
+      if (tool.name === "mcp") {
+        const snapshot = loadRun(process.cwd(), "review-owner", id);
+        const lastUser = snapshot?.messages.filter(({ role }) => role === "user").at(-1);
+        trustQuestions.push({ question, savedPrompt: lastUser?.content });
+      }
+      return true;
+    },
+    modelConfig: { provider: "custom", model: "fixture", apiKey: "fixture-unused", baseURL: ${JSON.stringify(baseURL)} },
+  },
+);
+process.stdout.write(JSON.stringify({ ...result, trustQuestions }) + "\\n");
+`;
+  try {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        "--import",
+        pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href,
+        "--input-type=module",
+        "-e",
+        script,
+      ],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          WORKSPACE_ROOT: root,
+          CCR_TRUST_STORE_MCP: path.join(root, "trusted-mcp.json"),
+        },
+        windowsHide: true,
+        timeout: 25000,
+      },
+    );
+    const result = JSON.parse(stdout.trim().split("\n").at(-1) ?? "");
+    expect(result).not.toHaveProperty("error");
+    expect(result.metadata).toMatchObject({ agentId: id, worktreePath: directory });
+    expect(observed).toBe("worker draft:feature");
+    expect(result.trustQuestions).toEqual([
+      {
+        question: expect.stringContaining(`Working directory: ${directory}`),
+        savedPrompt: [{ type: "text", text: continuation }],
+      },
+    ]);
+    expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 35000);
+
 it("enforces the delegation worktree policy when the model omits isolation", async () => {
   vi.stubEnv("CCR_AGENT_WORKTREE_TYPES", "review-worker");
   const progress: SubAgentProgress[] = [];
@@ -282,6 +426,38 @@ it("applies worktree policy to canonical agent aliases", async () => {
   );
   expect(result.error).toBeUndefined();
   expect(result.metadata).toMatchObject({ isolationEnforced: true });
+  expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
+});
+
+it("honors a worktree added to the agent definition without moving its old checkpoint", async () => {
+  const ctx = context();
+  const first = await TaskTool.call(
+    { prompt: "REPORT_ONLY", description: "Report", subagent_name: "review-worker" },
+    ctx,
+  );
+  expect(first.error).toBeUndefined();
+  const id = String(first.metadata?.agentId);
+  const record = loadRun(root, ctx.sessionId, id);
+  const definition = resolveSubagentType("review-worker");
+  if (definition.kind !== "found") throw new Error("Fixture agent definition missing");
+  registerSubagentType({ ...definition.type, isolation: "worktree" });
+
+  const rejected = await TaskTool.call(
+    { prompt: "REVIEW", description: "Review", resume: id },
+    ctx,
+  );
+  expect(rejected.error).toContain("has no original worktree");
+  expect(loadRun(root, ctx.sessionId, id)).toEqual(record);
+
+  const fresh = await TaskTool.call(
+    { prompt: "DRAFT", description: "Draft", subagent_name: "review-worker" },
+    ctx,
+  );
+  expect(fresh.error).toBeUndefined();
+  const directory = String(fresh.metadata?.worktreePath);
+  expect(fresh.metadata).toMatchObject({ worktreeRetained: true, isolationEnforced: false });
+  expect(contexts.map(({ workspaceRoot }) => workspaceRoot)).toEqual([directory]);
+  expect(fs.readFileSync(path.join(directory, "feature.txt"), "utf8")).toBe("worker draft");
   expect(fs.readFileSync(path.join(root, "feature.txt"), "utf8")).toBe("user's uncommitted edit");
 });
 

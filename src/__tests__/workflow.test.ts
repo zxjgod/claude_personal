@@ -13,6 +13,7 @@
 // were already covered (timeout, abort propagation, concurrency cap).
 // ============================================================
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -264,6 +265,96 @@ describe("runWorkflow", () => {
     expect(aborted).toBe(true);
   });
 
+  it.each([
+    1, 2, 3,
+  ])("reuses v%i reports and the confirmed worker on later recoveries", async (version) => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-old-keys-"));
+    const savedModel =
+      version === 3
+        ? {
+            provider: "custom" as const,
+            model: "fixture",
+            options: { ccrBudget: { limit: 2, spent: 0.5, reserved: 0 } },
+          }
+        : undefined;
+    const scope = {
+      ...ctx,
+      workspaceRoot,
+      ...(savedModel && { modelConfig: { ...savedModel, apiKey: "fixture-unused" } }),
+    };
+    const id = "wf-legacy-keys";
+    const script = plan([{ agent: "first" }, { agent: "second" }]);
+    const oldKey = (prompt: string, step: number) =>
+      createHash("sha256")
+        .update(
+          JSON.stringify([prompt, savedModel ?? null, null, version === 3 ? `steps[${step}]` : 0]),
+        )
+        .digest("hex");
+    const agentRunner = vi.fn(fakeAgent);
+    try {
+      const dir = path.join(workspaceRoot, ".claude", "workflow-runs");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, `${scope.sessionId}-${id}.json`),
+        JSON.stringify({
+          version,
+          id,
+          sessionId: scope.sessionId,
+          startedAt: 1,
+          status: "running",
+          cache: { [oldKey("first", 0)]: "saved first report" },
+          unconfirmed: { [oldKey("second", 1)]: "steps[1]" },
+        }),
+      );
+      const resumed = await runWorkflow(script, scope, {
+        resumeFromRunId: id,
+        agentRunner,
+        reconcileUnconfirmed: {
+          checkpointId: id,
+          reports: { [oldKey("second", 1)]: "confirmed second report" },
+        },
+      });
+      expect(resumed).toMatchObject({ status: "completed", result: "confirmed second report" });
+      expect(
+        await runWorkflow(undefined, scope, { resumeFromRunId: id, agentRunner }),
+      ).toMatchObject({
+        status: "completed",
+        result: "confirmed second report",
+      });
+      expect(agentRunner).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("distinguishes identical calls in alternate branches of a revised plan", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-branch-keys-"));
+    const scope = { ...ctx, workspaceRoot };
+    const branch = {
+      if: {
+        from: 0,
+        includes: "enabled",
+        // biome-ignore lint/suspicious/noThenProperty: This is the Workflow DSL's branch key.
+        then: [{ agent: "inspect" }],
+        else: [{ agent: "inspect" }],
+      },
+    };
+    try {
+      const initial = await runWorkflow(plan([{ agent: "enabled" }, branch]), scope, {
+        agentRunner: fakeAgent,
+      });
+      const agentRunner = vi.fn(async (prompt: string) => `revised:${prompt}`);
+      const resumed = await runWorkflow(plan([{ agent: "disabled" }, branch]), scope, {
+        resumeFromRunId: initial.id,
+        agentRunner,
+      });
+      expect(resumed).toMatchObject({ status: "completed", result: "revised:inspect" });
+      expect(agentRunner.mock.calls.map(([prompt]) => prompt)).toEqual(["disabled", "inspect"]);
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
   it("preserves unknown effects from legacy Workflow branches on the first recovery", async () => {
     const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-legacy-"));
     const scope = { ...ctx, workspaceRoot };
@@ -290,6 +381,12 @@ describe("runWorkflow", () => {
     }
     const worker = vi.fn(fakeAgent);
     try {
+      const legacy = await runWorkflow(undefined, scope, {
+        resumeFromRunId: lineageId,
+        agentRunner: worker,
+      });
+      expect(legacy.status).toBe("failed");
+      expect(legacy.logs.join("\n")).toContain("Supply plan or scriptPath to resume");
       const result = await runWorkflow(plan([{ agent: "review" }]), scope, {
         resumeFromRunId: lineageId,
         agentRunner: worker,
@@ -327,6 +424,96 @@ describe("runWorkflow", () => {
     }
   });
 
+  it("reuses saved worker reports as the live model budget changes across recovery", async () => {
+    const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-budget-resume-"));
+    const effects = path.join(workspaceRoot, "effects.txt");
+    const firstBudget = { limit: 2, spent: 0.1, reserved: 0 };
+    const firstConfig = {
+      provider: "custom" as const,
+      model: "fixture",
+      apiKey: "fixture-unused",
+      options: { ccrBudget: firstBudget },
+    };
+    const scope = { ...ctx, workspaceRoot, modelConfig: firstConfig };
+    const script = plan([
+      { agent: "record verified receipt", label: "verified" },
+      { agent: "record second receipt", label: "second" },
+      { agent: "finish receipt ledger", label: "finish" },
+    ]);
+    try {
+      const initial = await runWorkflow(script, scope, {
+        agentRunner: async (prompt) => {
+          fs.appendFileSync(effects, `${prompt}\n`);
+          firstBudget.spent += 0.2;
+          if (prompt === "record second receipt") throw new Error("stopped before reporting");
+          return "verified receipt recorded";
+        },
+      });
+      expect(initial.status).toBe("failed");
+      expect(initial.unconfirmedWorkers).toMatchObject([{ location: "steps[1]" }]);
+      const unknown = initial.unconfirmedWorkers?.[0];
+      if (!unknown) throw new Error("missing unconfirmed receipt");
+      resetWorkflows();
+
+      const resumedBudget = { limit: 3, spent: 0.05, reserved: 0.01 };
+      const modelConfig = { ...firstConfig, options: { ccrBudget: resumedBudget } };
+      const options = {
+        resumeFromRunId: initial.id,
+        reconcileUnconfirmed: {
+          checkpointId: initial.id,
+          reports: { [unknown.invocationId]: "confirmed second receipt" },
+        },
+        agentRunner: vi.fn(async (prompt: string, workerContext: ToolContext) => {
+          fs.appendFileSync(effects, `${prompt}\n`);
+          expect(workerContext.modelConfig?.options?.ccrBudget).toBe(resumedBudget);
+          return "receipt ledger complete";
+        }),
+      };
+      const differentModel = await runWorkflow(
+        undefined,
+        { ...scope, modelConfig: { ...modelConfig, model: "different-model" } },
+        options,
+      );
+      expect(differentModel.status).toBe("failed");
+      expect(differentModel.logs.join("\n")).toContain("The model settings differ");
+      expect(options.agentRunner).not.toHaveBeenCalled();
+
+      const resumed = await runWorkflow(undefined, { ...scope, modelConfig }, options);
+      expect(resumed, resumed.logs.join("\n")).toMatchObject({
+        status: "completed",
+        result: "receipt ledger complete",
+      });
+      expect(resumed.logs).toContain("resumed: verified");
+      expect(resumed.logs).toContain("resumed: second (caller-confirmed)");
+      expect(options.agentRunner.mock.calls.map(([prompt]) => prompt)).toEqual([
+        "finish receipt ledger",
+      ]);
+      resetWorkflows();
+      const withoutBudget = await runWorkflow(
+        undefined,
+        { ...scope, modelConfig: { ...firstConfig, options: undefined } },
+        { resumeFromRunId: initial.id, agentRunner: options.agentRunner },
+      );
+      expect(withoutBudget, withoutBudget.logs.join("\n")).toMatchObject({
+        status: "completed",
+        result: "receipt ledger complete",
+      });
+      expect(options.agentRunner).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(effects, "utf8")).toBe(
+        "record verified receipt\nrecord second receipt\nfinish receipt ledger\n",
+      );
+      const checkpoint = path.join(
+        workspaceRoot,
+        ".claude",
+        "workflow-runs",
+        `${scope.sessionId}-${resumed.id}.json`,
+      );
+      expect(JSON.parse(fs.readFileSync(checkpoint, "utf8"))).toMatchObject({ version: 4 });
+    } finally {
+      fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
   it("accepts inspected reports through WorkflowTool without starting a model call", async () => {
     const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-workflow-confirm-"));
     const scope: ToolContext = {
@@ -337,13 +524,25 @@ describe("runWorkflow", () => {
     const script = plan([{ agent: "first" }, { agent: "second" }]);
     try {
       const interrupted = await runWorkflow(script, scope, {
+        args: { branch: "review", connector: { apiKey: "exclude-from-recovery" } },
         agentRunner: async (prompt) => {
           if (prompt === "second") throw new Error("report was unavailable after the write");
           return "first report";
         },
       });
+      const snapshot = fs.readFileSync(
+        path.join(
+          workspaceRoot,
+          ".claude",
+          "workflow-runs",
+          `${scope.sessionId}-${interrupted.id}.json`,
+        ),
+        "utf8",
+      );
+      expect(JSON.parse(snapshot).args).toEqual({ branch: "review", connector: {} });
+      expect(snapshot).not.toContain("fixture-unused");
       vi.stubEnv("CCR_QUERY_DEADLINE_MS", String(Date.now() - 1));
-      const input = { plan: script, resumeFromRunId: interrupted.id };
+      const input = { resumeFromRunId: interrupted.id };
       const blocked = await WorkflowTool.call(input, scope);
       const [worker] = interrupted.unconfirmedWorkers ?? [];
       expect(blocked.metadata).toMatchObject({
@@ -360,10 +559,21 @@ describe("runWorkflow", () => {
         },
       });
       if (!confirmed) throw new Error("Workflow input validation is missing");
-      const resumed = await WorkflowTool.call(confirmed, scope);
+      const resumed = await WorkflowTool.call(confirmed, {
+        ...scope,
+        modelConfig: { provider: "custom", model: "fixture", apiKey: "rotated-fixture" },
+      });
       expect(resumed.error).toBeUndefined();
       expect(resumed.content).toContain("Result: checked the write");
       expect(resumed.content).toContain("caller-confirmed");
+      const runWorker = vi.fn(fakeAgent);
+      const changed = await runWorkflow(
+        undefined,
+        { ...scope, modelConfig: { provider: "custom", model: "different", apiKey: "unused" } },
+        { ...input, agentRunner: runWorker },
+      );
+      expect(changed.logs.join("\n")).toContain("model settings differ");
+      expect(runWorker).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(workspaceRoot, { recursive: true, force: true });
     }

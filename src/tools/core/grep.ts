@@ -10,14 +10,23 @@ import { Script } from "node:vm";
 import fg from "fast-glob";
 import { z } from "zod";
 import { isBlockedPath } from "../../permissions.js";
+import { readFileVersion } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
 import { cachedFileListing } from "../../utils/fs-cache.js";
 import { buildTool } from "../registry.js";
+import { isBinary } from "../utils/file.js";
+import {
+  formatRipgrepPositions,
+  grepPosition,
+  parseRipgrepPositions,
+  type RipgrepMatch,
+} from "../utils/grep-positions.js";
 import { resolveInWorkspace } from "../utils/path.js";
 
 const execFileAsync = promisify(execFile);
 
 const DEFAULT_HEAD_LIMIT = 250;
+const MAX_GREP_OUTPUT_BYTES = 10 * 1024 * 1024;
 class RipgrepUnavailableError extends Error {}
 
 // Packaged ripgrep binary (M37). `@vscode/ripgrep` is a thin shim that resolves
@@ -59,10 +68,10 @@ const GrepSchema = z.strictObject({
     .optional()
     .describe("Number of lines to show before and after each match (rg -C)"),
   output_mode: z
-    .enum(["content", "files_with_matches", "count"])
+    .enum(["content", "files_with_matches", "count", "positions"])
     .optional()
     .describe(
-      "Output mode: content (default), files_with_matches (file paths only), or count (per-file match counts)",
+      "Output mode: content (default), files_with_matches (file paths), count (per-file counts), or positions (one JSON record per single-line match)",
     ),
   head_limit: z
     .number()
@@ -117,16 +126,18 @@ export const GrepTool: Tool = buildTool({
     "Search file contents with a regex pattern. Uses ripgrep (fast, respects .gitignore). " +
     "Parameters: pattern (required, regex), path (optional, file or dir, default workspace root), " +
     "type (optional, file type like 'js'/'py'), -i (case-insensitive), -A/-B/-C (context lines), " +
-    "output_mode (content | files_with_matches | count), head_limit (default 250), " +
+    "output_mode (content | files_with_matches | count | positions), head_limit (default 250), " +
     "offset (skip the first N results, for paging past a head_limit window), " +
     "-n (line numbers, default true), -o (only matching part), -e (extended regex), " +
     "multiline (^/$ match lines), glob (file filter like '*.ts'). " +
-    "Returns matching lines as 'path:line:content'.",
+    "Returns matching lines as 'path:line:content'. In positions mode, returns one JSON record per match with file_path, line, column (1-based UTF-16), and match; omits context lines and requires a single-line pattern.",
   schema: GrepSchema,
   isReadOnly: true,
   isConcurrencySafe: true,
 
   async call(input, context): Promise<ToolResult> {
+    if (input.output_mode === "positions" && input.multiline)
+      return { content: "", error: "positions mode requires a single-line search." };
     // Resolve `path` through the workspace containment check so an absolute
     // path cannot override the workspace root and search/read files outside it.
     let searchDir: string;
@@ -165,7 +176,7 @@ export const GrepTool: Tool = buildTool({
     } catch (error) {
       const execError = error as Record<string, unknown>;
       // Interrupt: ripgrep subprocess was killed. Do not fall back.
-      if (execError.name === "AbortError" || context.abortSignal?.aborted) {
+      if (context.abortSignal?.aborted || execError.name === "AbortError") {
         return { content: "Search aborted.", metadata: { aborted: true } };
       }
       // rg exit code 1 with empty stdout means "no matches" (not an error).
@@ -256,12 +267,29 @@ async function runRipgrep(
     "!.git",
   ];
 
+  const positions = input.output_mode === "positions";
   if (input["-i"]) argv.push("-i");
-  if (input["-A"] != null) argv.push("-A", String(input["-A"]));
-  if (input["-B"] != null) argv.push("-B", String(input["-B"]));
-  if (input["-C"] != null) argv.push("-C", String(input["-C"]));
-  if (input["-n"] === false) argv.push("--no-line-number");
-  if (input["-o"]) argv.push("--only-matching");
+  if (positions) {
+    // Work in raw file bytes (including a UTF-8 BOM) and emit only the matches,
+    // so even a multi-megabyte line can yield a short coordinate record.
+    argv.push(
+      "--null",
+      "--column",
+      "--byte-offset",
+      "--only-matching",
+      "--encoding",
+      "none",
+      "--crlf",
+      "--sort",
+      "path",
+    );
+  } else {
+    if (input["-A"] != null) argv.push("-A", String(input["-A"]));
+    if (input["-B"] != null) argv.push("-B", String(input["-B"]));
+    if (input["-C"] != null) argv.push("-C", String(input["-C"]));
+    if (input["-n"] === false) argv.push("--no-line-number");
+    if (input["-o"]) argv.push("--only-matching");
+  }
   if (input["-e"]) argv.push("--pcre2");
   if (input.multiline) argv.push("--multiline");
   if (input.type) argv.push("--type", input.type);
@@ -334,39 +362,82 @@ async function runRipgrep(
       }),
     ),
   ];
+  if (positions) files.sort();
   let stdout = "";
   let sizeCapped = false;
+  const positioned: RipgrepMatch[] = [];
+  const headLimit = input.head_limit ?? DEFAULT_HEAD_LIMIT;
+  const offset = Math.max(0, input.offset ?? 0);
+  let seenPositions = 0;
+  let positionBytes = 0;
   // Bound argv length on Windows and the accumulated result across batches.
   for (let i = 0; i < files.length; i += 32) {
-    const args = [
-      ...argv.slice(1),
-      "--with-filename",
-      "--",
-      input.pattern,
-      ...files.slice(i, i + 32),
-    ];
+    const batch = files.slice(i, i + 32);
+    const args = [...argv.slice(1), "--with-filename", "--", input.pattern, ...batch];
+    const versions = positions
+      ? new Map(
+          await Promise.all(
+            batch.map(
+              async (file) => [file, readFileVersion(await fs.promises.stat(file))] as const,
+            ),
+          ),
+        )
+      : undefined;
     try {
       const result = await execFileAsync(rgPath, args, {
         timeout: 30_000,
-        maxBuffer: 10 * 1024 * 1024,
+        maxBuffer: MAX_GREP_OUTPUT_BYTES,
         signal: abortSignal,
       });
-      stdout += result.stdout;
+      if (versions) {
+        for (const match of parseRipgrepPositions(result.stdout, versions)) {
+          if (seenPositions++ < offset) continue;
+          const byteColumn = match.byteOffset - match.lineStart + 1;
+          const bytes =
+            Buffer.byteLength(grepPosition(match.filePath, match.line, byteColumn, match.match)) +
+            1;
+          if (positioned.length === headLimit || positionBytes + bytes > MAX_GREP_OUTPUT_BYTES) {
+            sizeCapped = true;
+            break;
+          }
+          positioned.push(match);
+          positionBytes += bytes;
+        }
+      } else {
+        stdout += result.stdout;
+      }
     } catch (error) {
       if ((error as { code?: number }).code !== 1) throw error;
     }
-    if (stdout.length >= 10 * 1024 * 1024) {
+    if (sizeCapped) break;
+    if (stdout.length >= MAX_GREP_OUTPUT_BYTES) {
       sizeCapped = true;
       break;
     }
   }
 
+  if (positions) {
+    const rows = await formatRipgrepPositions(
+      positioned,
+      workspaceRoot,
+      allowedDirectories,
+      abortSignal,
+    );
+    return {
+      content: rows.length ? rows.join("\n") : "No matches found.",
+      truncated: sizeCapped,
+      metadata: {
+        linesRead: rows.length,
+        summary: rows.length ? summarize("positions", rows.length) : "No matches",
+      },
+    };
+  }
+
   const rawLines = stdout.trim().split("\n").filter(Boolean);
-  const headLimit = input.head_limit ?? DEFAULT_HEAD_LIMIT;
   // Official `offset` pages past a previous call's window: skip the first N
   // results, then apply head_limit to what remains, so consecutive calls with
   // head_limit=100 / offset=0,100,200 walk the whole result set exactly once.
-  const skip = Math.min(Math.max(0, input.offset ?? 0), rawLines.length);
+  const skip = Math.min(offset, rawLines.length);
   const windowed = rawLines.slice(skip);
   // Stopping early on the size cap leaves later batches unsearched — the
   // result is incomplete even when the line count fits under headLimit.
@@ -416,7 +487,9 @@ async function runNodeFallback(
       error: "Extended PCRE2 search is unavailable without ripgrep.",
     };
   }
-  const flags = input["-i"] ? (input.multiline ? "gim" : "gi") : input.multiline ? "gm" : "g";
+  const positions = input.output_mode === "positions";
+  if (positions) files.sort();
+  const flags = `g${input["-i"] ? "i" : ""}${input.multiline ? "m" : ""}${positions ? "u" : ""}`;
   try {
     new RegExp(input.pattern, flags);
   } catch {
@@ -427,7 +500,7 @@ async function runNodeFallback(
   // The collection loop must produce the skipped prefix too, otherwise `offset`
   // would page a window that is shorter than head_limit. See runRipgrep.
   const skip = Math.max(0, input.offset ?? 0);
-  const collectLimit = skip + headLimit;
+  const collectLimit = skip + headLimit + (positions ? 1 : 0);
   const results: string[] = [];
   const fileMatchCount = new Map<string, number>();
   // Both bounds below are WALL-CLOCK. CI runners are heavily oversubscribed
@@ -450,8 +523,10 @@ async function runNodeFallback(
       if (only) {
         let match = first;
         while (match && matches.length < limit) {
-          matches.push(match[0]);
-          if (match.index === regex.lastIndex) regex.lastIndex++;
+          matches.push([match[0], match.index]);
+          if (match.index === regex.lastIndex) {
+            regex.lastIndex += regex.unicode && lines[i].codePointAt(regex.lastIndex) > 0xffff ? 2 : 1;
+          }
           match = regex.exec(lines[i]);
         }
       }
@@ -484,22 +559,27 @@ async function runNodeFallback(
       const stat = fs.statSync(file);
       if (stat.isDirectory() || stat.size > 1024 * 1024) continue;
 
-      const content = fs.readFileSync(file, "utf-8");
+      const bytes = fs.readFileSync(file);
+      if (positions && isBinary(bytes)) continue;
+      if (positions && readFileVersion(fs.statSync(file)) !== readFileVersion(stat))
+        return { content: "", error: `File changed during the search: ${file}. Search again.` };
+      const content = bytes.toString("utf-8");
       const contentLines = content.split("\n");
+      if (positions && content.endsWith("\n")) contentLines.pop();
       const relPath = path.relative(context.workspaceRoot, file);
 
       const contextBefore = input["-B"] ?? input["-C"] ?? 0;
       const contextAfter = input["-A"] ?? input["-C"] ?? 0;
       // Honor -n:false (suppress line numbers) and -o (only matching substrings).
       const showLineNum = input["-n"] !== false;
-      let hits: Array<[number, string[]]>;
+      let hits: Array<[number, Array<[string, number]>]>;
       try {
         hits = matcher.runInNewContext(
           {
             pattern: input.pattern,
             flags,
-            lines: contentLines,
-            only: !!input["-o"],
+            lines: positions ? contentLines.map((line) => line.replace(/\r$/, "")) : contentLines,
+            only: positions || !!input["-o"],
             limit: collectLimit,
           },
           { timeout: vmTimeout },
@@ -516,11 +596,16 @@ async function runNodeFallback(
           fileMatchCount.set(relPath, (fileMatchCount.get(relPath) ?? 0) + 1);
           continue;
         }
-        if (input["-o"]) {
+        if (positions || input["-o"]) {
           // -o: emit each matching substring (context lines are not emitted with
           // -o; they would duplicate the match on the same line).
-          for (const match of matches) {
-            results.push(showLineNum ? `${relPath}:${i + 1}:${match}` : match);
+          for (const [match, index] of matches) {
+            const row = positions
+              ? grepPosition(file, i + 1, index + 1, match)
+              : showLineNum
+                ? `${relPath}:${i + 1}:${match}`
+                : match;
+            results.push(row);
             if (results.length >= collectLimit) break;
           }
         } else {

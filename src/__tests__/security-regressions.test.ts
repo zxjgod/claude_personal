@@ -2,17 +2,19 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { agentLoop } from "../agent-loop.js";
 import { checkPermission } from "../permissions.js";
 import { checkReadBeforeEdit, markRead } from "../read-tracker.js";
 import { SpeculationCache } from "../speculation.js";
 import { executeSingleTool, promoteSpeculativeRead } from "../tool-executor.js";
 import { BashTool } from "../tools/core/bash.js";
 import { EditTool } from "../tools/core/edit.js";
+import { GlobTool } from "../tools/core/glob.js";
 import { GrepTool } from "../tools/core/grep.js";
 import { PowerShellTool } from "../tools/core/powershell.js";
 import { ReadTool } from "../tools/core/read.js";
 import { WriteTool } from "../tools/core/write.js";
-import type { ToolContext } from "../types.js";
+import type { Message, ModelCaller, StreamEvent, ToolContext } from "../types.js";
 import { createSubAgentApprover } from "../utils/subagent-security.js";
 
 vi.mock("../audit-log.js", () => ({
@@ -210,7 +212,10 @@ describe("speculative prefetch guards (Top10 #6)", () => {
     expect(checkReadBeforeEdit("promo-silent", file, mtimeMs).ok).toBe(false);
   });
 
-  it("deferSpecPromotion holds promotion back until the collector commits it (review M4)", async () => {
+  it.each([
+    "cached",
+    "fresh",
+  ])("defers tracking of an early %s read until collection", async (mode) => {
     // The streaming early-start path passes deferSpecPromotion: an early-started
     // result can still be DISCARDED by a mid-stream error retry, so executing
     // it must not open the gate — runOne promotes when it collects the result
@@ -218,7 +223,7 @@ describe("speculative prefetch guards (Top10 #6)", () => {
     const file = path.join(fixture, "deferred.txt");
     fs.writeFileSync(file, "content\n");
     const ectx = execCtx("promo-defer");
-    const cache = new SpeculationCache(true);
+    const cache = new SpeculationCache(mode === "cached");
     cache.prefetch([{ toolName: "read", input: { filePath: file } }], [ReadTool], ectx);
 
     const res = await executeSingleTool(
@@ -237,13 +242,147 @@ describe("speculative prefetch guards (Top10 #6)", () => {
       { deferSpecPromotion: true },
     );
     expect(res.isError).toBe(false);
-    expect(cache.hits).toBe(1);
+    expect(cache.hits).toBe(mode === "cached" ? 1 : 0);
     const { mtimeMs } = fs.statSync(file);
-    // Executed via cache hit, but NOT promoted — a discarded attempt leaves no trace.
+    // A discarded attempt must leave the gate closed regardless of cache hits.
     expect(checkReadBeforeEdit("promo-defer", file, mtimeMs).ok).toBe(false);
     // The collector (runOne at STEP 5) promotes once the result is committed.
     promoteSpeculativeRead(res, "promo-defer");
     expect(checkReadBeforeEdit("promo-defer", file, mtimeMs).ok).toBe(true);
+  });
+
+  it.each([
+    "same timestamp",
+    "missing file",
+    "different workspace",
+  ])("refreshes a speculative read after a %s change", async (mode) => {
+    const file = path.join(fixture, "entry.txt");
+    const timestamp = new Date("2026-01-01T00:00:00Z");
+    if (mode !== "missing file") {
+      fs.writeFileSync(file, "before\n");
+      fs.utimesSync(file, timestamp, timestamp);
+    }
+    const originalContext = execCtx("before-prefetch");
+    const cache = new SpeculationCache(true);
+    let notify!: () => void;
+    const prefetched = new Promise<void>((resolve) => {
+      notify = resolve;
+    });
+    const read = {
+      ...ReadTool,
+      async call(...args: Parameters<typeof ReadTool.call>) {
+        const result = await ReadTool.call(...args);
+        if (args[1].speculative) notify();
+        return result;
+      },
+    };
+    const input = { filePath: "entry.txt" };
+    cache.prefetch([{ toolName: "read", input }], [read], originalContext);
+    await prefetched;
+    const workspaceRoot = mode === "different workspace" ? path.join(fixture, "second") : fixture;
+    fs.mkdirSync(workspaceRoot, { recursive: true });
+    const currentFile = path.join(workspaceRoot, input.filePath);
+    fs.writeFileSync(currentFile, "after!\n");
+    fs.utimesSync(currentFile, timestamp, timestamp);
+
+    const result = await executeSingleTool(
+      {
+        id: "current-read",
+        type: "function",
+        function: { name: "read", arguments: JSON.stringify(input) },
+      },
+      [read],
+      { ...originalContext, workspaceRoot },
+      async () => true,
+      undefined,
+      cache,
+    );
+    expect(result.isError).toBe(false);
+    expect(result.formatted).toContain("after!");
+    expect(cache.getStats()).toMatchObject({ hits: 0, misses: 1 });
+    expect(
+      checkReadBeforeEdit(originalContext.sessionId, currentFile, fs.statSync(currentFile).mtimeMs)
+        .ok,
+    ).toBe(true);
+  });
+
+  it("uses fresh content for an edit after Glob predicts a Read", async () => {
+    const filePath = "profile.txt";
+    const file = path.join(fixture, filePath);
+    const timestamp = new Date("2026-01-01T00:00:00Z");
+    fs.writeFileSync(file, "before\n");
+    fs.utimesSync(file, timestamp, timestamp);
+    let notify!: () => void;
+    const prefetched = new Promise<void>((resolve) => {
+      notify = resolve;
+    });
+    const read = {
+      ...ReadTool,
+      async call(...args: Parameters<typeof ReadTool.call>) {
+        const result = await ReadTool.call(...args);
+        if (args[1].speculative && result.content.includes("before")) notify();
+        return result;
+      },
+    };
+    const done: StreamEvent = {
+      type: "done",
+      usage: { input_tokens: 1, output_tokens: 1 },
+      finish_reason: "tool_calls",
+    };
+    let request = 0;
+    const caller: ModelCaller = async function* (messages) {
+      switch (++request) {
+        case 1:
+          yield { type: "tool_use", id: "find", name: "glob", input: { pattern: filePath } };
+          break;
+        case 2:
+          await prefetched;
+          fs.writeFileSync(file, "after!\n");
+          fs.utimesSync(file, timestamp, timestamp);
+          yield { type: "tool_use", id: "read", name: "read", input: { file_path: filePath } };
+          break;
+        case 3:
+          expect(
+            messages.find((message) => message.role === "tool" && message.tool_call_id === "read"),
+          ).toMatchObject({ content: expect.stringContaining("after!") });
+          yield {
+            type: "tool_use",
+            id: "edit",
+            name: "edit",
+            input: { file_path: filePath, old_string: "after!", new_string: "approved change" },
+          };
+          break;
+        default:
+          yield { ...done, finish_reason: "stop" };
+          return;
+      }
+      yield done;
+    };
+    const history: Message[] = [
+      { role: "user", content: [{ type: "text", text: "Edit the current profile" }] },
+    ];
+    const loop = agentLoop(
+      history,
+      [GlobTool, read, EditTool],
+      caller,
+      {
+        provider: "custom",
+        model: "fixture",
+        apiKey: "unused",
+        options: { effort: "high" },
+      },
+      {
+        systemPrompt: "",
+        speculation: true,
+        toolContext: execCtx("prefetch-profile"),
+        maxTurns: 4,
+      },
+    );
+    for await (const _ of loop) {
+      /* drain */
+    }
+    expect(request).toBe(4);
+    expect(fs.readFileSync(file, "utf8")).toBe("approved change\n");
   });
 
   it("a completing write invalidates the cached read for that path", async () => {

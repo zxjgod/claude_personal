@@ -2,12 +2,21 @@
 // Tests: read tracker (read-before-edit)
 // ============================================================
 
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { checkReadBeforeEdit, markRead, refreshRead, resetReadTracker } from "../read-tracker.js";
+import {
+  checkReadBeforeEdit,
+  markRead,
+  markWrittenFile,
+  resetReadTracker,
+} from "../read-tracker.js";
+import { promoteSpeculativeRead } from "../tool-executor.js";
+import { EditTool } from "../tools/core/edit.js";
 import { ReadTool } from "../tools/core/read.js";
+import { WriteTool } from "../tools/core/write.js";
 import type { ToolContext } from "../types.js";
 
 beforeEach(() => resetReadTracker());
@@ -39,12 +48,6 @@ describe("checkReadBeforeEdit", () => {
     markRead("s1", "/a.txt", 100);
     expect(checkReadBeforeEdit("s2", "/a.txt", 100).ok).toBe(false);
   });
-
-  it("refreshRead updates the tracked mtime", () => {
-    markRead("s1", "/a.txt", 100);
-    refreshRead("s1", "/a.txt", 300);
-    expect(checkReadBeforeEdit("s1", "/a.txt", 300).ok).toBe(true);
-  });
 });
 
 // ============================================================
@@ -52,9 +55,8 @@ describe("checkReadBeforeEdit", () => {
 // ============================================================
 // A prefetched Read runs before the model ever asked for the file. If it
 // marked the tracker, the model could Edit a file it never read in the
-// conversation. The speculative read instead reports {readPath, readMtimeMs}
-// in metadata; tool-executor promotes it into the tracker only on a cache HIT
-// (when the content actually goes to the model).
+// conversation. The speculative read carries the file version in metadata
+// so tool-executor can promote it only when the content goes to the model.
 // ============================================================
 
 describe("speculative reads vs read-before-edit (Top10 #6)", () => {
@@ -89,20 +91,99 @@ describe("speculative reads vs read-before-edit (Top10 #6)", () => {
   });
 
   it("promotion with the prefetched mtime opens the gate; a later mutation re-closes it", async () => {
-    // Simulates the tool-executor cache-hit promotion.
     const res = await ReadTool.call({ filePath: file }, { ...ctx, speculative: true });
-    const md = res.metadata as { readPath: string; readMtimeMs: number };
-    markRead(ctx.sessionId, md.readPath, md.readMtimeMs);
-    expect(checkReadBeforeEdit(ctx.sessionId, file, md.readMtimeMs).ok).toBe(true);
+    const mtime = fs.statSync(file).mtimeMs;
+    promoteSpeculativeRead({ toolName: "read", result: res }, ctx.sessionId);
+    expect(checkReadBeforeEdit(ctx.sessionId, file, mtime).ok).toBe(true);
 
     // File mutated after the prefetch: the tracker's staleness check rejects
     // (the promoted mtime is the version the model saw, not the new one).
     await new Promise((r) => setTimeout(r, 15)); // ensure a distinct mtime
     fs.writeFileSync(file, "mutated while cached\n");
     const now = fs.statSync(file).mtimeMs;
-    expect(now).not.toBe(md.readMtimeMs);
+    expect(now).not.toBe(mtime);
     const check = checkReadBeforeEdit(ctx.sessionId, file, now);
     expect(check.ok).toBe(false);
     expect(check.reason).toContain("changed on disk");
+  });
+
+  it("rejects a write after promotion when the cached file changed at the same size and mtime", async () => {
+    const timestamp = new Date("2026-01-01T00:00:00Z");
+    fs.utimesSync(file, timestamp, timestamp);
+    const cached = await ReadTool.call({ filePath: file }, { ...ctx, speculative: true });
+    expect(cached.content).toContain("line two");
+
+    fs.writeFileSync(file, "line one\nline six\n");
+    fs.utimesSync(file, timestamp, timestamp);
+    expect(fs.statSync(file).mtimeMs).toBe(cached.metadata?.readMtimeMs);
+    promoteSpeculativeRead({ toolName: "read", result: cached }, ctx.sessionId);
+
+    const result = await WriteTool.call({ filePath: file, content: "replacement\n" }, ctx);
+    expect(result.error).toContain("changed on disk");
+    expect(fs.readFileSync(file, "utf-8")).toBe("line one\nline six\n");
+  });
+
+  it.each([
+    "read",
+    "promoted read",
+    "committed write",
+  ])("preserves a same-size external tail edit after a %s", async (source) => {
+    const prefix = `${"x".repeat(1024 * 1024)}\ntask=old\nowner=`;
+    const original = Buffer.from(`${prefix}left\n`);
+    fs.writeFileSync(file, original);
+    const date = new Date("2026-01-01T00:00:00Z");
+    fs.utimesSync(file, date, date);
+    const observed = fs.statSync(file);
+    if (source === "committed write") {
+      markWrittenFile(ctx.sessionId, file, original);
+    } else {
+      const speculative = source === "promoted read";
+      const cached = await ReadTool.call(
+        { filePath: file, offset: 2, limit: 2 },
+        { ...ctx, speculative },
+      );
+      expect(cached.content).toContain("owner=left");
+      if (speculative) promoteSpeculativeRead({ toolName: "read", result: cached }, ctx.sessionId);
+    }
+
+    execFileSync(
+      process.execPath,
+      [
+        "-e",
+        `
+        const fs = require('node:fs');
+        const [file, offset, timestamp] = process.argv.slice(1);
+        const fd = fs.openSync(file, 'r+');
+        try { fs.writeSync(fd, 'user', Number(offset), 'ascii'); }
+        finally { fs.closeSync(fd); }
+        fs.utimesSync(file, Number(timestamp), Number(timestamp));
+      `,
+        file,
+        String(prefix.length),
+        String(date.getTime() / 1000),
+      ],
+      { windowsHide: true, timeout: 10000 },
+    );
+    expect(fs.statSync(file)).toMatchObject({
+      ino: observed.ino,
+      mtimeMs: observed.mtimeMs,
+      size: observed.size,
+    });
+
+    const stale = await WriteTool.call(
+      { filePath: file, content: `${prefix.replace("task=old", "task=new")}left\n` },
+      ctx,
+    );
+    expect(stale).toMatchObject({ error: expect.stringContaining("changed on disk") });
+    expect(fs.readFileSync(file, "utf8")).toBe(`${prefix}user\n`);
+
+    const latest = await ReadTool.call({ filePath: file, offset: 2, limit: 2 }, ctx);
+    expect(latest.content).toContain("owner=user");
+    const edited = await EditTool.call(
+      { filePath: file, old_string: "task=old", new_string: "task=new" },
+      ctx,
+    );
+    expect(edited.error).toBeUndefined();
+    expect(fs.readFileSync(file, "utf8")).toBe(`${prefix.replace("task=old", "task=new")}user\n`);
   });
 });

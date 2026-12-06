@@ -40,7 +40,8 @@
 import * as path from "node:path";
 import { userConfigRoot } from "../settings.js";
 import { registerSkill, type SkillContext, type SkillDefinition } from "../skills.js";
-import { loadDiskEntries } from "../utils/disk-loader.js";
+import { warnUnknownDiskFields } from "../utils/config-diagnostics.js";
+import { loadDiskEntries, skillDiskLayout } from "../utils/disk-loader.js";
 import { expandDiskTemplate } from "../utils/disk-template.js";
 import {
   frontmatterList,
@@ -53,11 +54,6 @@ import { ccrPath } from "../workspace-config.js";
 // Back-compat alias: the shared parser was previously defined in this module.
 export { parseFrontmatter };
 export type ParsedSkillFile = ParsedFrontmatter;
-
-/** Reject a skill directory name that would escape the skills root. */
-function isSafeSkillName(name: string): boolean {
-  return /^[a-zA-Z0-9_-]+$/.test(name) && name !== "." && name !== "..";
-}
 
 /** User-scope skills root can be redirected for tests / sandboxes. */
 const USER_SKILLS_ENV = "CCR_USER_SKILLS_DIR";
@@ -72,6 +68,24 @@ export function skillDirRoots(workspaceRoot: string): string[] {
 const asString = frontmatterString;
 
 const asList = frontmatterList;
+
+const SKILL_FIELDS = [
+  "name",
+  "description",
+  "group",
+  "whenToUse",
+  "context",
+  "agent",
+  "model",
+  "effort",
+  "hooks",
+  "allowed-tools",
+  "allowedTools",
+  "disallowed-tools",
+  "disallowedTools",
+  "disable-model-invocation",
+  "user-invocable",
+];
 
 /**
  * Expand a disk skill template. trustedShell controls !`cmd` and ${ENV}
@@ -147,16 +161,12 @@ export function loadSkillsDir(
   );
   return loadDiskEntries({
     roots: options.roots ?? skillDirRoots(workspaceRoot),
-    accepts: (entry) => entry.isDirectory() && isSafeSkillName(entry.name),
-    nameOf: (entry) => entry.name,
-    fileOf: (root, entry) => path.join(root, entry.name, "SKILL.md"),
-    parse: (entry) =>
-      defFromFile(
-        entry.name,
-        parseFrontmatter(entry.raw),
-        true,
-        path.resolve(entry.root) === userRoot,
-      ),
+    ...skillDiskLayout,
+    parse: (entry) => {
+      const parsed = parseFrontmatter(entry.raw);
+      warnUnknownDiskFields(entry.file, parsed.frontmatter, SKILL_FIELDS);
+      return defFromFile(entry.name, parsed, true, path.resolve(entry.root) === userRoot);
+    },
     register: (skill) =>
       registerSkill(
         options.namespace ? { ...skill, name: `${options.namespace}:${skill.name}` } : skill,

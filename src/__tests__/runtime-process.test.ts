@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import { createRequire } from "node:module";
@@ -8,8 +8,11 @@ import * as readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import type { SubagentRunRecord } from "../subagent-store.js";
+import type { Message, ToolResultMessage } from "../types.js";
 
 const fixture = path.resolve("src/__tests__/fixtures/runtime-process.ts");
+const workflowFixture = path.resolve("src/__tests__/fixtures/workflow-runtime-process.ts");
 let root: string;
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-runtime-process-"));
@@ -20,7 +23,7 @@ afterEach(() => {
 const args = (mode: string, sessionId = "owner", runId = "", value = "original") => [
   "--import",
   "tsx",
-  fixture,
+  mode.startsWith("workflow-") ? workflowFixture : fixture,
   mode,
   root,
   sessionId,
@@ -62,15 +65,27 @@ async function crashAfterSave(
 }
 
 function restore(mode = "restore", sessionId = "owner", runId = "", value = "original") {
-  return JSON.parse(
-    execFileSync(process.execPath, args(mode, sessionId, runId, value), {
-      env: env(),
-      windowsHide: true,
-      timeout: 30000,
-      encoding: "utf8",
-    }).trim(),
-  );
+  const result = spawnSync(process.execPath, args(mode, sessionId, runId, value), {
+    env: env(),
+    windowsHide: true,
+    timeout: 30000,
+    encoding: "utf8",
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `Runtime fixture ${mode} failed (pid=${result.pid}, status=${result.status}, signal=${result.signal}).\n` +
+        `stderr:\n${result.stderr ?? ""}\nstdout:\n${result.stdout ?? ""}`,
+      { cause: result.error },
+    );
+  }
+  return JSON.parse(result.stdout.trim());
 }
+
+it("reports the runtime fixture exit status and stderr when a child fails", () => {
+  expect(() => restore("missing-diagnostic-mode")).toThrow(
+    /missing-diagnostic-mode failed \(pid=\d+, status=1, signal=null\)\.[\s\S]*stderr:[\s\S]*Unknown fixture mode: missing-diagnostic-mode/,
+  );
+});
 
 function writer(
   mode:
@@ -81,12 +96,14 @@ function writer(
     | "team-write"
     | "team-send"
     | "agent-run"
+    | "agent-checkpoint"
     | "workflow-hold-retry",
   name: string,
   parameter = "",
+  overrides: NodeJS.ProcessEnv = {},
 ) {
   const child = spawn(process.execPath, args(mode, "owner", parameter, name), {
-    env: env(),
+    env: { ...env(), ...overrides },
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -101,7 +118,7 @@ function writer(
   });
   const timer = setTimeout(
     () => child.kill(),
-    mode === "agent-run" || mode.startsWith("team-") || mode === "checkpoints-write"
+    mode.startsWith("agent-") || mode.startsWith("team-") || mode === "checkpoints-write"
       ? 45000
       : 15000,
   );
@@ -132,6 +149,304 @@ function writer(
     },
   };
 }
+
+it("honors the current worktree requirement across Agent and Task processes", async () => {
+  const git = (...command: string[]) =>
+    execFileSync("git", command, {
+      cwd: root,
+      windowsHide: true,
+      timeout: 10000,
+      encoding: "utf8",
+    });
+  git("init", "--quiet", "--template=");
+  git("config", "core.hooksPath", path.join(root, ".git", "no-hooks"));
+  git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "commit",
+    "--allow-empty",
+    "--no-gpg-sign",
+    "--quiet",
+    "-m",
+    "baseline",
+  );
+  const receipt = "receipt.txt";
+  const requests: Message[][] = [];
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw) as { messages: Message[] };
+    requests.push(messages);
+    let user = messages.length - 1;
+    while (user >= 0 && messages[user].role !== "user") user--;
+    const prompt = JSON.stringify(messages[user]?.content);
+    const prior = messages
+      .slice(user + 1)
+      .find((message): message is ToolResultMessage => message.role === "tool");
+    const call = !prior
+      ? prompt.includes("Review")
+        ? { id: "review-read", name: "read", input: { filePath: receipt } }
+        : {
+            id: "draft-write",
+            name: "write",
+            input: {
+              filePath: receipt,
+              content: prompt.includes("Isolated") ? "isolated draft" : "main draft",
+            },
+          }
+      : undefined;
+    const delta = call
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: call.id,
+              type: "function",
+              function: { name: call.name, arguments: JSON.stringify(call.input) },
+            },
+          ],
+        }
+      : {
+          content: prior?.content?.includes("isolated draft")
+            ? "Original isolated draft verified"
+            : "Draft acknowledged",
+        };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: call ? "tool_calls" : "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseURL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const invoke = async (
+    tool: "agent" | "task",
+    input: { prompt: string; resume?: string; isolation?: "worktree" },
+    requirement: string,
+  ) => {
+    const child = writer("agent-checkpoint", tool, baseURL, {
+      CCR_AGENT_WORKTREE_TYPES: requirement,
+    });
+    try {
+      expect(await child.read()).toEqual({ ready: true });
+      child.write(JSON.stringify(input));
+      return await child.read();
+    } finally {
+      await child.close();
+    }
+  };
+  try {
+    const original = await invoke("task", { prompt: "Main draft" }, "");
+    expect(original.isError).toBe(false);
+    const originalId: string = original.result.metadata.agentId;
+    const file = path.join(root, ".claude", "sessions", "subagents-owner", `${originalId}.json`);
+    const snapshot = fs.readFileSync(file);
+    const initialRequests = requests.length;
+    expect(fs.readFileSync(path.join(root, receipt), "utf8")).toBe("main draft");
+    for (const tool of ["agent", "task"] as const) {
+      const rejected = await invoke(
+        tool,
+        { prompt: "Review", resume: originalId },
+        "general-purpose",
+      );
+      expect(rejected).toMatchObject({
+        isError: true,
+        formatted: expect.stringContaining("has no original worktree"),
+      });
+    }
+    const switched = await invoke(
+      "agent",
+      { prompt: "Review", resume: originalId, isolation: "worktree" },
+      "",
+    );
+    expect(switched).toMatchObject({
+      isError: true,
+      formatted: expect.stringContaining("has no original worktree"),
+    });
+    expect(requests).toHaveLength(initialRequests);
+    expect(fs.readFileSync(file)).toEqual(snapshot);
+    expect(git("worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
+
+    const isolated = await invoke("task", { prompt: "Isolated draft" }, "general-purpose");
+    expect(isolated).toMatchObject({
+      isError: false,
+      result: {
+        metadata: {
+          isolationEnforced: true,
+          agentId: expect.any(String),
+          worktreePath: expect.any(String),
+        },
+      },
+    });
+    const { agentId, worktreePath } = isolated.result.metadata;
+    const resumed = await invoke("agent", { prompt: "Review", resume: agentId }, "general-purpose");
+    expect(resumed).toMatchObject({
+      isError: false,
+      formatted: expect.stringContaining("Original isolated draft verified"),
+      result: { metadata: { agentId, worktreePath, isolationEnforced: true } },
+    });
+    expect(fs.readFileSync(path.join(root, receipt), "utf8")).toBe("main draft");
+    expect(fs.readFileSync(path.join(worktreePath, receipt), "utf8")).toBe("isolated draft");
+    expect(git("worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(2);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 55000);
+
+it("rewinds binary originals and turn boundaries byte-for-byte in a fresh process", async () => {
+  const tracked = path.join(root, "tracked.bin");
+  const firstWritten = path.join(root, "first-written.bin");
+  const original = Buffer.from([0x89, 0x00, 0xff, 0x0d, 0x0a]);
+  const betweenTurns = Buffer.from([0xfe, 0xed, 0x00, 0x0a, 0x81]);
+  fs.writeFileSync(tracked, original);
+  fs.writeFileSync(firstWritten, original);
+  expect(restore("checkpoints-seed")).toEqual({ ready: true });
+
+  const editing = writer("checkpoints-write", "replacement");
+  try {
+    expect(await editing.read()).toEqual({ turns: [1] });
+    editing.write("begin");
+    expect(await editing.read()).toEqual({ turn: 2 });
+    editing.write(path.basename(tracked));
+    expect(await editing.read()).toEqual({ written: path.basename(tracked) });
+    await editing.send("save");
+
+    // Replace a tracked file between turns so target 3 restores a boundary blob.
+    fs.writeFileSync(tracked, betweenTurns);
+    editing.write("begin");
+    expect(await editing.read()).toEqual({ turn: 3 });
+    for (const file of [tracked, firstWritten]) {
+      editing.write(path.basename(file));
+      expect(await editing.read()).toEqual({ written: path.basename(file) });
+      expect(fs.readFileSync(file, "utf8")).toBe("replacement");
+    }
+    await editing.send("save");
+  } finally {
+    await editing.close();
+  }
+
+  const resumed = writer("checkpoints-write", "unused");
+  try {
+    expect(await resumed.read()).toEqual({ turns: [1, 2, 3] });
+    resumed.write("rewind");
+    expect(await resumed.read()).toEqual({
+      restored: [fs.realpathSync.native(tracked), fs.realpathSync.native(firstWritten)],
+      deleted: [],
+    });
+  } finally {
+    await resumed.close();
+  }
+  expect(fs.readFileSync(tracked)).toEqual(betweenTurns);
+  expect(fs.readFileSync(firstWritten)).toEqual(original);
+}, 45000);
+
+it("preserves existing file permissions and hard links when rewinding after resume", async () => {
+  const source = path.join(root, "linked.txt");
+  const alias = path.join(root, "alias.txt");
+  const executable = path.join(root, "script.sh");
+  const checkMode = process.platform !== "win32";
+  const targets = checkMode ? [source, executable] : [source];
+  const original = Buffer.from([0x89, 0x00, 0xff, 0x0d, 0x0a]);
+  fs.writeFileSync(source, original);
+  fs.linkSync(source, alias);
+  const identity = fs.statSync(source, { bigint: true });
+  if (checkMode) {
+    fs.writeFileSync(executable, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(executable, 0o751);
+  }
+
+  expect(restore("checkpoints-seed")).toEqual({ ready: true });
+  const editing = writer("checkpoints-write", "replacement");
+  try {
+    expect(await editing.read()).toEqual({ turns: [1] });
+    editing.write("begin");
+    expect(await editing.read()).toEqual({ turn: 2 });
+    for (const file of targets) {
+      editing.write(path.basename(file));
+      expect(await editing.read()).toEqual({ written: path.basename(file) });
+      expect(fs.readFileSync(file, "utf8")).toBe("replacement");
+    }
+    await editing.send("save");
+  } finally {
+    await editing.close();
+  }
+  expect(fs.readFileSync(alias, "utf8")).toBe("replacement");
+  if (checkMode) expect(fs.statSync(executable).mode & 0o777).toBe(0o751);
+
+  const resumed = writer("checkpoints-write", "unused");
+  try {
+    expect(await resumed.read()).toEqual({ turns: [1, 2] });
+    resumed.write("rewind");
+    expect(await resumed.read()).toEqual({
+      restored: targets.map((file) => fs.realpathSync.native(file)),
+      deleted: [],
+    });
+  } finally {
+    await resumed.close();
+  }
+  expect([source, alias].map((file) => fs.readFileSync(file))).toEqual([original, original]);
+  for (const file of [source, alias]) {
+    expect(fs.statSync(file, { bigint: true })).toMatchObject({
+      dev: identity.dev,
+      ino: identity.ino,
+      nlink: 2n,
+    });
+  }
+  if (checkMode) {
+    expect(fs.readFileSync(executable, "utf8")).toBe("#!/bin/sh\nexit 0\n");
+    expect(fs.statSync(executable).mode & 0o777).toBe(0o751);
+  }
+}, 45000);
+
+it("rewinds tracked hard-link aliases to the correct shared preimage in each turn", async () => {
+  const source = path.join(root, "a.txt");
+  const alias = path.join(root, "b.txt");
+  fs.writeFileSync(source, "original");
+  fs.linkSync(source, alias);
+  const readBoth = () => [source, alias].map((file) => fs.readFileSync(file, "utf8"));
+  expect(restore("checkpoints-seed")).toEqual({ ready: true });
+
+  for (const [index, { file, text }] of [
+    { file: source, text: "first write" },
+    { file: alias, text: "second write" },
+  ].entries()) {
+    const editing = writer("checkpoints-write", text);
+    try {
+      expect(await editing.read()).toEqual({ turns: index === 0 ? [1] : [1, 2] });
+      editing.write("begin");
+      expect(await editing.read()).toEqual({ turn: index + 2 });
+      editing.write(path.basename(file));
+      expect(await editing.read()).toEqual({ written: path.basename(file) });
+      await editing.send("save");
+    } finally {
+      await editing.close();
+    }
+  }
+  expect(readBoth()).toEqual(["second write", "second write"]);
+
+  const resumed = writer("checkpoints-write", "unused");
+  try {
+    expect(await resumed.read()).toEqual({ turns: [1, 2, 3] });
+    // The fork rewinds shared files to turn 3 without pruning the source history.
+    resumed.write("fork-rewind");
+    expect(await resumed.read()).toEqual({ rewindStarted: true });
+    expect((await resumed.read()).failures).toBeUndefined();
+    expect(readBoth()).toEqual(["first write", "first write"]);
+
+    // Both aliases are still tracked in the original history; only the earlier
+    // preimage represents the inode before either name was written.
+    resumed.write("rewind:2");
+    expect((await resumed.read()).failures).toBeUndefined();
+    expect(readBoth()).toEqual(["original", "original"]);
+    expect(fs.statSync(source, { bigint: true }).ino).toBe(
+      fs.statSync(alias, { bigint: true }).ino,
+    );
+  } finally {
+    await resumed.close();
+  }
+}, 45000);
 
 it("keeps identical prompts and rewinds their distinct file checkpoints after interleaved saves", async () => {
   expect(restore("checkpoints-seed")).toEqual({ ready: true });
@@ -268,11 +583,14 @@ it.each([
     `import fs from 'node:fs';
 import promises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
 if (${partial}) {
   const rename = fs.renameSync;
   fs.renameSync = (from, to) => {
     rename(from, to);
-    if (to !== ${JSON.stringify(fs.realpathSync.native(paths[0]))} || !from.endsWith('.rewind.tmp')) return;
+    if (to !== ${JSON.stringify(fs.realpathSync.native(paths[0]))} ||
+        typeof from !== 'string' || path.basename(from) !== 'content.tmp' ||
+        !path.basename(path.dirname(from)).startsWith('.ccr-write-')) return;
     process.stderr.write('REWIND_PARKED\\n');
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000);
   };
@@ -428,11 +746,18 @@ it.each([
   }
 }, 45000);
 
-it("recovers a partly written file after the checkpoint lock owner is killed", async () => {
+it.each([
+  "existing",
+  "new",
+  "replaced stage",
+])("keeps the %s target intact when killed during a write", async (kind) => {
   expect(restore("checkpoints-seed")).toEqual({ ready: true });
   const file = "source.txt";
   const target = path.join(root, file);
-  fs.writeFileSync(target, "original", "utf8");
+  const existed = kind !== "new";
+  if (existed) fs.writeFileSync(target, "original", "utf8");
+  const unrelated = ".ccr-write-maintainer.tmp";
+  fs.writeFileSync(path.join(root, unrelated), "keep this");
   const editing = writer("checkpoints-write", "write");
   let stopped = false;
   let rewinding: ReturnType<typeof writer> | undefined;
@@ -443,21 +768,110 @@ it("recovers a partly written file after the checkpoint lock owner is killed", a
     await editing.send("save");
     editing.write(`tear:${file}`);
     expect(await editing.read()).toEqual({ paused: file });
-    expect(fs.readFileSync(target, "utf8")).toBe("partial");
     const signal = await editing.close("SIGKILL");
     stopped = true;
     expect(signal).toBe("SIGKILL");
+    if (existed) expect(fs.readFileSync(target, "utf8")).toBe("original");
+    else expect(fs.existsSync(target)).toBe(false);
+    const stagingEntries = () =>
+      fs.readdirSync(root).filter((name) => name.startsWith(".ccr-write-"));
+    expect(stagingEntries()).toHaveLength(2);
+    const stage = path.join(root, stagingEntries().find((name) => name !== unrelated)!);
+    const movedStage = path.join(root, "moved-stage");
+    if (kind === "replaced stage") {
+      fs.renameSync(stage, movedStage);
+      fs.mkdirSync(stage);
+      fs.writeFileSync(path.join(stage, "content.tmp"), "user replacement");
+    }
 
     rewinding = writer("checkpoints-write", "rewinder");
     expect(await rewinding.read()).toEqual({ turns: [1, 2] });
+    if (kind === "replaced stage") {
+      expect(fs.readFileSync(path.join(stage, "content.tmp"), "utf8")).toBe("user replacement");
+      expect(fs.readFileSync(path.join(movedStage, "content.tmp"), "utf8")).toBe("partial");
+    } else {
+      expect(stagingEntries()).toEqual([unrelated]);
+    }
+    expect(fs.readFileSync(path.join(root, unrelated), "utf8")).toBe("keep this");
     rewinding.write("rewind");
     expect(await rewinding.read()).toEqual({
-      restored: [fs.realpathSync.native(target)],
+      restored: [],
       deleted: [],
     });
-    expect(fs.readFileSync(target, "utf8")).toBe("original");
+    if (existed) expect(fs.readFileSync(target, "utf8")).toBe("original");
+    else expect(fs.existsSync(target)).toBe(false);
+    rewinding.write("begin");
+    expect(await rewinding.read()).toEqual({ turn: 3 });
+    rewinding.write(file);
+    expect(await rewinding.read()).toEqual({ written: file });
+    expect(fs.readFileSync(target, "utf8")).toBe("rewinder");
   } finally {
     await Promise.all([!stopped ? editing.close() : undefined, rewinding?.close()]);
+  }
+}, 45000);
+
+it("waits for a live staged writer when another process resumes the session", async () => {
+  expect(restore("checkpoints-seed")).toEqual({ ready: true });
+  const file = "source.txt";
+  const target = path.join(root, file);
+  fs.writeFileSync(target, "original");
+  const editing = writer("checkpoints-write", "write");
+  let resumed: ReturnType<typeof writer> | undefined;
+  try {
+    expect(await editing.read()).toEqual({ turns: [1] });
+    editing.write("begin");
+    expect(await editing.read()).toEqual({ turn: 2 });
+    await editing.send("save");
+    editing.write(`park:${file}`);
+    expect(await editing.read()).toEqual({ paused: file });
+    resumed = writer("checkpoints-write", "observed-resume");
+    expect(await resumed.read()).toEqual({ resuming: true });
+
+    const loaded = resumed.read();
+    const waiting = Symbol("waiting for the checkpoint lock");
+    const observation = await Promise.race([
+      loaded,
+      new Promise<symbol>((resolve) => setTimeout(() => resolve(waiting), 350)),
+    ]);
+    expect(observation).toBe(waiting);
+    fs.writeFileSync(path.join(root, "release-write"), "");
+    expect(await editing.read()).toEqual({ written: file });
+    expect(await loaded).toEqual({ turns: [1, 2] });
+    expect(fs.readFileSync(target, "utf8")).toBe("changed");
+    expect(fs.readdirSync(root).filter((name) => name.startsWith(".ccr-write-"))).toEqual([]);
+  } finally {
+    await Promise.all([editing.close(), resumed?.close()]);
+  }
+}, 45000);
+
+it.each([
+  "existing",
+  "new",
+])("preserves a concurrent external write to a %s target", async (kind) => {
+  expect(restore("checkpoints-seed")).toEqual({ ready: true });
+  const file = "source.txt";
+  const target = path.join(root, file);
+  if (kind === "existing") fs.writeFileSync(target, "original", "utf8");
+  const editing = writer("checkpoints-write", "write");
+  try {
+    expect(await editing.read()).toEqual({ turns: [1] });
+    editing.write("begin");
+    expect(await editing.read()).toEqual({ turn: 2 });
+    editing.write(`park:${file}`);
+    expect(await editing.read()).toEqual({ paused: file });
+    fs.writeFileSync(target, "unrelated edit", "utf8");
+    fs.writeFileSync(path.join(root, "release-write"), "");
+    expect(await editing.read()).toMatchObject({
+      error: expect.stringContaining("File has changed on disk during this edit"),
+    });
+    expect(fs.readFileSync(target, "utf8")).toBe("unrelated edit");
+    expect(fs.readdirSync(root).filter((name) => name.startsWith(".ccr-write-"))).toEqual([]);
+    await editing.send("save");
+    editing.write("rewind");
+    expect(await editing.read()).toEqual({ restored: [], deleted: [] });
+    expect(fs.readFileSync(target, "utf8")).toBe("unrelated edit");
+  } finally {
+    await editing.close();
   }
 }, 45000);
 
@@ -658,6 +1072,65 @@ it("allows one Team turn per member and restores the latest history after comple
     );
   } finally {
     await Promise.all([firstClosed ? undefined : first.close(), second.close()]);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 50000);
+
+it("recovers the completed Team report when its idle hook is interrupted", async () => {
+  expect(restore("team-seed")).toHaveLength(4);
+  const histories: string[][] = [];
+  const server = http.createServer(async (request, response) => {
+    let data = "";
+    for await (const chunk of request) data += chunk;
+    const messages: Array<{ role: string; content: string | Array<{ text?: string }> }> =
+      JSON.parse(data).messages;
+    const history = messages
+      .filter(({ role }) => role !== "system")
+      .map(({ content }) =>
+        typeof content === "string" ? content : content.map((part) => part.text ?? "").join(""),
+      );
+    histories.push(history);
+    const report = `report for ${history.at(-1)}`;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: report }, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseURL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const owner = writer("team-send", "idle-hook-hold", baseURL);
+  const peer = writer("team-send", "idle-hook-error", baseURL);
+  let ownerClosed = false;
+  try {
+    await Promise.all([owner.read(), peer.read()]);
+    owner.write("draft");
+    expect(await owner.read()).toEqual({ idleHook: true });
+    peer.write("duplicate during idle hook");
+    expect(await peer.read()).toMatchObject({ error: expect.stringMatching(/busy/i) });
+    await owner.close("SIGKILL");
+    ownerClosed = true;
+
+    expect(restore("team-inspect")).toContainEqual(
+      expect.objectContaining({
+        id: "compile",
+        status: "done",
+        lastOutput: "report for draft",
+        messages: expect.arrayContaining([
+          expect.objectContaining({ role: "assistant", content: "report for draft" }),
+        ]),
+      }),
+    );
+    peer.write("continue");
+    expect(await peer.read()).toMatchObject({
+      content: expect.stringContaining("report for continue"),
+    });
+    expect(histories).toEqual([["draft"], ["draft", "report for draft", "continue"]]);
+    expect(restore("team-inspect")).toContainEqual(
+      expect.objectContaining({ id: "compile", status: "done", lastOutput: "report for continue" }),
+    );
+  } finally {
+    await Promise.all([ownerClosed ? undefined : owner.close(), peer.close()]);
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -939,6 +1412,560 @@ it("shares one isolated run claim across Agent and Task, then recovers it after 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 55000);
+
+it("rewinds same-checkout Agent writes in the parent and preserves isolated worktree writes", async () => {
+  const file = "receipt.txt";
+  const receipt = path.join(root, file);
+  const original = "before either Agent writes\n";
+  const checkoutWrite = "from the same checkout\n";
+  const worktreeWrite = "from the isolated checkout\n";
+  const checkoutPrompt = "Update the shared checkout";
+  const worktreePrompt = "Update the isolated worktree";
+  fs.writeFileSync(receipt, original);
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: root });
+  execFileSync("git", ["add", file], { cwd: root });
+  execFileSync(
+    "git",
+    ["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", "seed"],
+    { cwd: root },
+  );
+  expect(restore("checkpoints-seed")).toEqual({ ready: true });
+
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw) as { messages: Message[] };
+    const content = messages.find(({ role }) => role === "user")?.content;
+    const part = typeof content === "string" ? undefined : content?.[0];
+    const prompt = typeof content === "string" ? content : part && "text" in part ? part.text : "";
+    const replacement = prompt === worktreePrompt ? worktreeWrite : checkoutWrite;
+    const results = messages.filter((message) => message.role === "tool");
+    const operation = results.length === 0 ? "read" : results.length === 1 ? "write" : undefined;
+    const delta = operation
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: `agent-${operation}`,
+              type: "function",
+              function: {
+                name: operation,
+                arguments: JSON.stringify({
+                  file_path: file,
+                  ...(operation === "write" && { content: replacement }),
+                }),
+              },
+            },
+          ],
+        }
+      : { content: "Updated receipt" };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: operation ? "tool_calls" : "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseURL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const editing = writer("agent-checkpoint", "agent:rewind", baseURL);
+  let isolatedReceipt = "";
+  try {
+    expect(await editing.read()).toEqual({ ready: true });
+    editing.write(JSON.stringify({ prompt: checkoutPrompt }));
+    expect(await editing.read()).toMatchObject({ isError: false });
+    expect(fs.readFileSync(receipt, "utf8")).toBe(checkoutWrite);
+
+    editing.write(JSON.stringify({ prompt: worktreePrompt, isolation: "worktree" }));
+    const isolated = await editing.read();
+    expect(isolated).toMatchObject({
+      isError: false,
+      result: { metadata: { worktreePath: expect.any(String) } },
+    });
+    isolatedReceipt = path.join(isolated.result.metadata.worktreePath, file);
+    expect(fs.readFileSync(isolatedReceipt, "utf8")).toBe(worktreeWrite);
+    expect(fs.readFileSync(receipt, "utf8")).toBe(checkoutWrite);
+  } finally {
+    await editing.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  const resumed = writer("checkpoints-write", "unused");
+  try {
+    expect(await resumed.read()).toEqual({ turns: [1] });
+    resumed.write("rewind");
+    expect(await resumed.read()).toEqual({
+      restored: [fs.realpathSync.native(receipt)],
+      deleted: [],
+    });
+  } finally {
+    await resumed.close();
+  }
+  expect(fs.readFileSync(receipt, "utf8")).toBe(original);
+  expect(fs.readFileSync(isolatedReceipt, "utf8")).toBe(worktreeWrite);
+}, 55000);
+
+it.each([
+  { format: "current", childTool: "task" },
+  { format: "legacy", childTool: "task" },
+  { format: "legacy", childTool: "agent" },
+] as const)("recovers a nested Task and its confirmed Write from a $format Agent checkpoint using $childTool", async ({
+  format,
+  childTool,
+}) => {
+  const receipt = path.join(root, "receipt.txt");
+  const writeLog = path.join(root, "receipt-writes.jsonl");
+  const body = "confirmed nested receipt\n";
+  const initialParent = "Delegate the receipt";
+  const initialChild = "Write the nested receipt";
+  const resumeParent = "Resume the original child and verify the receipt";
+  const resumeChild = "Verify the previous Write receipt";
+  const requests = new Map<string, Message[][]>();
+  const findResult = (messages: Message[] | undefined, id: string) =>
+    messages?.find(
+      (message): message is ToolResultMessage =>
+        message.role === "tool" && message.tool_call_id === id,
+    );
+  const call = (id: string, name: string, input: Record<string, string>) => ({
+    index: 0,
+    id,
+    type: "function",
+    function: { name, arguments: JSON.stringify(input) },
+  });
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw) as { messages: Message[] };
+    const content = messages.filter(({ role }) => role === "user").at(-1)?.content;
+    const part = typeof content === "string" ? undefined : content?.[0];
+    const prompt = typeof content === "string" ? content : part && "text" in part ? part.text : "";
+    requests.set(prompt, [...(requests.get(prompt) ?? []), messages]);
+
+    const originalWrite = findResult(messages, "nested-write");
+    if (prompt === initialChild && originalWrite) return;
+    let toolCall: ReturnType<typeof call> | undefined;
+    let reply = "Nested recovery is missing";
+    if (prompt === initialParent) {
+      toolCall = call("original-task", "task", {
+        description: "Write receipt",
+        prompt: initialChild,
+      });
+    } else if (prompt === initialChild) {
+      toolCall = call("nested-write", "write", { file_path: receipt, content: body });
+    } else if (prompt === resumeParent) {
+      const childResult = findResult(messages, "resumed-task");
+      const originalTask = findResult(messages, "original-task");
+      const childId = /Saved Task run ([\w.-]+) \(interrupted\)/.exec(
+        originalTask?.content ?? "",
+      )?.[1];
+      if (childResult?.content.includes("Verified the previous Write"))
+        reply = "Original child verified";
+      else if (!childResult && childId) {
+        toolCall = call("resumed-task", childTool, {
+          description: "Verify original receipt",
+          prompt: resumeChild,
+          resume: childId,
+        });
+      }
+    } else if (prompt === resumeChild && originalWrite?.content.includes("receipt.txt")) {
+      reply = "Verified the previous Write";
+    }
+    const delta = toolCall ? { tool_calls: [toolCall] } : { content: reply };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: toolCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseURL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const owner = writer("agent-checkpoint", "agent:nested", baseURL);
+  let ownerClosed = false;
+  let successor: ReturnType<typeof writer> | undefined;
+  let legacyChildFile: string | undefined;
+  try {
+    expect(await owner.read()).toEqual({ ready: true });
+    owner.write(JSON.stringify({ prompt: initialParent }));
+    const { workerStarted: parentId } = await owner.read();
+    const { workerStarted: childId } = await owner.read();
+    expect(parentId).toEqual(expect.any(String));
+    expect(childId).toEqual(expect.any(String));
+    expect(childId).not.toBe(parentId);
+    await expect.poll(() => requests.get(initialChild)?.length, { timeout: 12000 }).toBe(2);
+    const confirmed = findResult(requests.get(initialChild)?.[1], "nested-write");
+    expect(confirmed?.content).toContain("receipt.txt");
+    expect(fs.readFileSync(receipt, "utf8")).toBe(body);
+    const writes = fs.readFileSync(writeLog, "utf8");
+    expect(writes.trim().split("\n")).toHaveLength(1);
+
+    await owner.close("SIGKILL");
+    ownerClosed = true;
+    if (format === "legacy") {
+      const sessions = path.join(root, ".claude", "sessions");
+      const parentFile = path.join(sessions, "subagents-owner", `${parentId}.json`);
+      const parent: SubagentRunRecord = JSON.parse(fs.readFileSync(parentFile, "utf8"));
+      const currentChildFile = path.join(
+        sessions,
+        `subagents-${parent.workerSessionId}`,
+        `${childId}.json`,
+      );
+      const child: SubagentRunRecord = JSON.parse(fs.readFileSync(currentChildFile, "utf8"));
+      const legacySessionId = `owner-agent-${Date.parse(parent.createdAt)}`;
+      const legacyDir = path.join(sessions, `subagents-${legacySessionId}`);
+      fs.mkdirSync(legacyDir);
+      delete child.workerSessionId;
+      delete parent.workerSessionId;
+      legacyChildFile = path.join(legacyDir, `${childId}.json`);
+      fs.writeFileSync(legacyChildFile, JSON.stringify({ ...child, sessionId: legacySessionId }));
+      fs.writeFileSync(parentFile, JSON.stringify(parent));
+      fs.rmSync(currentChildFile);
+    }
+    expect(restore("agent-list")).toEqual([
+      expect.objectContaining({ agentId: parentId, status: "interrupted" }),
+    ]);
+    successor = writer("agent-checkpoint", "task:nested", baseURL);
+    expect(await successor.read()).toEqual({ ready: true });
+    successor.write(JSON.stringify({ prompt: resumeParent, resume: parentId }));
+    expect(await successor.read()).toEqual({ workerStarted: parentId });
+    const resumed = await successor.read();
+
+    expect(findResult(requests.get(resumeParent)?.[0], "original-task")?.content).toContain(
+      `Saved Task run ${childId} (interrupted)`,
+    );
+    expect(resumed).toMatchObject({
+      isError: false,
+      formatted: expect.stringContaining("Original child verified"),
+    });
+    expect(requests.get(resumeChild)).toHaveLength(1);
+    expect(findResult(requests.get(resumeChild)?.[0], "nested-write")).toEqual(confirmed);
+    if (legacyChildFile) {
+      const saved: SubagentRunRecord = JSON.parse(fs.readFileSync(legacyChildFile, "utf8"));
+      expect(saved).toMatchObject({ agentId: childId, status: "completed" });
+    }
+    expect(fs.readFileSync(receipt, "utf8")).toBe(body);
+    expect(fs.readFileSync(writeLog, "utf8")).toBe(writes);
+  } finally {
+    await Promise.all([ownerClosed ? undefined : owner.close(), successor?.close()]);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 55000);
+
+it.each([
+  { kind: "agent", failure: "before" },
+  { kind: "agent", failure: "after" },
+  { kind: "task", failure: "before" },
+  { kind: "task", failure: "after" },
+])("$kind preserves recoverable state when a checkpoint fails $failure a delegated write", async ({
+  kind,
+  failure,
+}) => {
+  const receipt = path.join(root, "receipt.txt");
+  const writeLog = path.join(root, "receipt-writes.jsonl");
+  const writtenText = "confirmed receipt\n";
+  const countWrites = () =>
+    fs.existsSync(writeLog) ? fs.readFileSync(writeLog, "utf8").trim().split("\n").length : 0;
+  const initialRequests: Message[][] = [];
+  const resumedRequests: Message[][] = [];
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw) as { messages: Message[] };
+    const latestUser = messages.filter(({ role }) => role === "user").at(-1);
+    const resuming = JSON.stringify(latestUser?.content ?? "").includes(
+      "Continue the receipt task",
+    );
+    const requests = resuming ? resumedRequests : initialRequests;
+    requests.push(messages);
+    const callId = resuming ? "continue-receipt" : "initial-receipt-write";
+    const readOnly = resuming && failure === "after";
+    const shouldCall = requests.length === 1;
+    const delta = shouldCall
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: callId,
+              type: "function",
+              function: {
+                name: readOnly ? "read" : "write",
+                arguments: JSON.stringify({
+                  filePath: receipt,
+                  ...(!readOnly && { content: writtenText }),
+                }),
+              },
+            },
+          ],
+        }
+      : { content: "Receipt verified" };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: shouldCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseURL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const owner = writer("agent-checkpoint", `${kind}:${failure}`, baseURL);
+  let ownerClosed = false;
+  let resumed: ReturnType<typeof writer> | undefined;
+  try {
+    expect(await owner.read()).toEqual({ ready: true });
+    owner.write(JSON.stringify({ prompt: "Write the original receipt" }));
+    const injected = await owner.read();
+    expect(injected).toMatchObject({ checkpointFailure: failure, agentId: expect.any(String) });
+    const parentResult = await owner.read();
+    expect({ parentResult, writes: countWrites(), requests: initialRequests.length }).toMatchObject(
+      {
+        parentResult: {
+          isError: true,
+          result: { error: expect.stringMatching(/checkpoint.*ENOSPC/i) },
+          formatted: expect.stringMatching(/checkpoint.*ENOSPC/i),
+        },
+        writes: failure === "after" ? 1 : 0,
+        requests: 1,
+      },
+    );
+    expect(fs.existsSync(receipt)).toBe(failure === "after");
+    await owner.close("SIGKILL");
+    ownerClosed = true;
+
+    const unknownResult = expect.objectContaining({
+      role: "tool",
+      tool_call_id: "initial-receipt-write",
+      outcomeUnknown: true,
+      content: expect.stringContaining("outcome is unknown"),
+    });
+    const saved = restore("agent-list");
+    expect(saved).toEqual([expect.objectContaining({ agentId: injected.agentId })]);
+    if (failure === "before")
+      expect(saved[0].messages.map((m: Message) => m.role)).toEqual(["user"]);
+    else expect(saved[0].messages.at(-1)).toEqual(unknownResult);
+
+    resumed = writer("agent-checkpoint", kind, baseURL);
+    expect(await resumed.read()).toEqual({ ready: true });
+    resumed.write(
+      JSON.stringify({ prompt: "Continue the receipt task", resume: injected.agentId }),
+    );
+    expect(await resumed.read()).toMatchObject({
+      isError: false,
+      formatted: expect.stringContaining("Receipt verified"),
+      result: { metadata: { agentId: injected.agentId } },
+    });
+    expect(resumedRequests).toHaveLength(2);
+    expect(JSON.stringify(resumedRequests[0].filter(({ role }) => role === "user"))).toContain(
+      "Write the original receipt",
+    );
+    const earlier = resumedRequests[0].filter(({ role }) => role === "tool");
+    if (failure === "before") expect(earlier).toEqual([]);
+    else {
+      expect(earlier).toEqual([
+        expect.objectContaining({
+          tool_call_id: "initial-receipt-write",
+          content: expect.stringContaining("outcome is unknown"),
+        }),
+      ]);
+      expect(resumedRequests[1]).toContainEqual(
+        expect.objectContaining({
+          role: "tool",
+          tool_call_id: "continue-receipt",
+          content: expect.stringContaining("confirmed receipt"),
+        }),
+      );
+    }
+    expect(fs.readFileSync(receipt, "utf8")).toBe(writtenText);
+    expect(countWrites()).toBe(1);
+  } finally {
+    await Promise.all([ownerClosed ? undefined : owner.close(), resumed?.close()]);
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 60000);
+
+it.each([
+  "agent",
+  "task",
+])("%s resumes a pathless Write and preserves an unconfirmed correction across a second restart", async (kind) => {
+  const file = path.join(root, "receipt.txt");
+  const content = `worker receipt from ${path.basename(root)}\n`;
+  const sourceId = "pathless-receipt";
+  const correction = { file_path: file, content_from_tool_use_id: sourceId };
+  const write = (id: string, input: object) => ({
+    tool_calls: [
+      {
+        index: 0,
+        id,
+        type: "function",
+        function: { name: "write", arguments: JSON.stringify(input) },
+      },
+    ],
+  });
+  const replies = [
+    write(sourceId, { content }),
+    { content: "Waiting for the destination." },
+    write("initial-receipt-write", correction),
+    write("retry-after-crash", correction),
+    { content: "Inspect the effect before continuing." },
+  ];
+  const histories: Message[][] = [];
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    histories.push(JSON.parse(raw).messages);
+    const delta = replies[histories.length - 1] ?? { content: "Unexpected extra request" };
+    const choice = {
+      index: 0,
+      delta,
+      finish_reason: "tool_calls" in delta ? "tool_calls" : "stop",
+    };
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(`data: ${JSON.stringify({ choices: [choice] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseURL = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  let child = writer("agent-checkpoint", kind, baseURL);
+  try {
+    expect(await child.read()).toEqual({ ready: true });
+    child.write(JSON.stringify({ prompt: "Prepare a receipt." }));
+    const draft = await child.read();
+    expect(draft.isError).toBe(false);
+    expect(histories[1].at(-1)).toMatchObject({
+      role: "tool",
+      tool_call_id: sourceId,
+      content: expect.stringContaining("content_from_tool_use_id"),
+    });
+    expect(fs.existsSync(file)).toBe(false);
+    const resume = draft.result.metadata.agentId;
+    await child.close();
+
+    child = writer("agent-checkpoint", `${kind}:after`, baseURL);
+    expect(await child.read()).toEqual({ ready: true });
+    child.write(JSON.stringify({ prompt: "Write the prepared receipt here.", resume }));
+    expect(await child.read()).toMatchObject({ checkpointFailure: "after", agentId: resume });
+    expect(await child.read()).toMatchObject({
+      isError: true,
+      formatted: expect.stringContaining("ENOSPC"),
+    });
+    expect(fs.readFileSync(file, "utf8")).toBe(content);
+    await child.close("SIGKILL");
+
+    child = writer("agent-checkpoint", kind, baseURL);
+    expect(await child.read()).toEqual({ ready: true });
+    child.write(JSON.stringify({ prompt: "Recover the receipt task.", resume }));
+    expect(await child.read()).toMatchObject({
+      isError: false,
+      result: { metadata: { agentId: resume } },
+    });
+    expect(histories).toHaveLength(5);
+    expect(histories[3]).toContainEqual(
+      expect.objectContaining({
+        role: "tool",
+        tool_call_id: "initial-receipt-write",
+        content: expect.stringContaining("outcome is unknown"),
+      }),
+    );
+    expect(histories[4].at(-1)).toMatchObject({
+      role: "tool",
+      tool_call_id: "retry-after-crash",
+      content: expect.stringMatching(/unknown|unconfirmed|pending|uncertain/i),
+    });
+    expect(
+      fs.readFileSync(path.join(root, "receipt-writes.jsonl"), "utf8").trim().split("\n"),
+    ).toHaveLength(1);
+  } finally {
+    await child.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 60000);
+
+it.each([
+  "agent",
+  "task",
+])("%s stops before requesting more work when the Stop review checkpoint fails", async (kind) => {
+  const receipt = path.join(root, "receipt.txt");
+  const histories: Message[][] = [];
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const { messages } = JSON.parse(body) as { messages: Message[] };
+    histories.push(messages);
+    const last = messages.at(-1);
+    const resumed = messages.some(
+      (message) =>
+        message.role === "user" &&
+        JSON.stringify(message.content).includes("Inspect the saved receipt"),
+    );
+    let delta: object;
+    if ((!resumed && histories.length === 1) || (resumed && last?.role === "user")) {
+      delta = {
+        tool_calls: [
+          {
+            index: 0,
+            type: "function",
+            id: resumed ? "inspect-receipt" : "initial-receipt-write",
+            function: {
+              name: resumed ? "read" : "write",
+              arguments: JSON.stringify(
+                resumed ? { file_path: receipt } : { file_path: receipt, content: "recorded\n" },
+              ),
+            },
+          },
+        ],
+      };
+    } else {
+      delta = { content: resumed ? "Inspected the saved receipt." : "The receipt was written." };
+    }
+    const choice = {
+      index: 0,
+      delta,
+      finish_reason: "tool_calls" in delta ? "tool_calls" : "stop",
+    };
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(`data: ${JSON.stringify({ choices: [choice] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  let child = writer("agent-checkpoint", `${kind}:review`, url);
+  try {
+    expect(await child.read()).toEqual({ ready: true });
+    child.write(JSON.stringify({ prompt: "Write the requested receipt." }));
+    const fault = await child.read();
+    expect(fault).toMatchObject({ checkpointFailure: "review", agentId: expect.any(String) });
+    expect(await child.read()).toMatchObject({
+      isError: true,
+      formatted: expect.stringContaining("ENOSPC"),
+    });
+    expect(histories).toHaveLength(2);
+    await child.close("SIGKILL");
+    child = writer("agent-checkpoint", kind, url);
+    expect(await child.read()).toEqual({ ready: true });
+    child.write(JSON.stringify({ prompt: "Inspect the saved receipt.", resume: fault.agentId }));
+    expect(await child.read()).toMatchObject({
+      isError: false,
+      result: { metadata: { agentId: fault.agentId } },
+    });
+    expect(histories).toHaveLength(4);
+    expect(histories[2]).toContainEqual(
+      expect.objectContaining({
+        role: "tool",
+        tool_call_id: "initial-receipt-write",
+        content: expect.stringContaining("Created file"),
+      }),
+    );
+    expect(histories[3].at(-1)).toMatchObject({
+      role: "tool",
+      tool_call_id: "inspect-receipt",
+      content: expect.stringContaining("recorded"),
+    });
+    expect(fs.readFileSync(receipt, "utf8")).toBe("recorded\n");
+    expect(
+      fs.readFileSync(path.join(root, "receipt-writes.jsonl"), "utf8").trim().split("\n"),
+    ).toHaveLength(1);
+  } finally {
+    await child.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 40_000);
 
 it("keeps owner-confirmed background results when a stale session saves after shutdown", async () => {
   const first = writer("background-write", "compile");
@@ -1277,7 +2304,10 @@ it("uses later Workflow checkpoints even when recovery names the original run", 
 
   const recovered = restore("workflow-retry", "owner", original.id, "revised-plan");
   expect(recovered).toMatchObject({ status: "completed", result: "report:second" });
-  expect(restore("workflow-resume", "owner", original.id, "revised-plan").status).toBe("completed");
+  expect(restore("workflow-resume-saved", "owner", original.id)).toMatchObject({
+    status: "completed",
+    logs: expect.arrayContaining(["agent: revised first"]),
+  });
   expect(effects()).toBe("first\nsecond\nrevised first\nrevised first\n");
 }, 35000);
 
@@ -1331,6 +2361,82 @@ it("reuses completed workflow reports after a process crash without repeating th
   expect(result.logs.some((line: string) => line.startsWith("resumed:"))).toBe(true);
   expect(fs.readFileSync(path.join(root, "calls.txt"), "utf8")).toBe("first\nsecond\n");
 });
+
+it("keeps identical Workflow prompts in their original pipeline stages across a crash", async () => {
+  const { runId } = await crashAfterSave("workflow-duplicate-crash");
+  expect(runId).toMatch(/^wf-/);
+  const effects = () => fs.readFileSync(path.join(root, "calls.txt"), "utf8");
+  expect(effects()).toBe("prepare left\nprepare right\ninspect right\n");
+
+  const [checkpoint] = restore("workflow-list");
+  expect(checkpoint).toMatchObject({
+    checkpointId: runId,
+    unconfirmedWorkers: [
+      { location: "steps[0].pipeline[0].stages[0]", invocationId: expect.any(String) },
+    ],
+  });
+  const [pending] = checkpoint.unconfirmedWorkers;
+  const resumed = restore(
+    "workflow-duplicate-resume",
+    "owner",
+    runId,
+    JSON.stringify({
+      checkpointId: runId,
+      reports: { [pending.invocationId]: "report:prepare left" },
+    }),
+  );
+  expect(resumed).toMatchObject({
+    status: "completed",
+    result: "report:inspect left\n\n---\n\nreport:inspect right",
+  });
+  expect(effects()).toBe("prepare left\nprepare right\ninspect right\ninspect left\n");
+}, 35000);
+
+it("discovers a Workflow stopped while publishing its final status and recovers without replay", async () => {
+  const { runId } = await crashAfterSave("workflow-crash-before-completion-rename");
+  expect(runId).toMatch(/^wf-/);
+  const effects = () => fs.readFileSync(path.join(root, "calls.txt"), "utf8");
+  expect(effects()).toBe("first\nsecond\n");
+
+  expect(restore("workflow-list")).toMatchObject([
+    {
+      id: runId,
+      status: "failed",
+      checkpointId: runId,
+      unconfirmedWorkers: [],
+      logs: [expect.stringContaining("Resume to reuse saved reports")],
+    },
+  ]);
+  expect(restore("workflow-list", "another-session")).toEqual([]);
+  expect(restore("workflow-resume-saved", "another-session", runId).status).toBe("failed");
+  const recovered = restore("workflow-resume-saved", "owner", runId);
+  expect(recovered).toMatchObject({ status: "completed", result: "report:second" });
+  expect(recovered.logs.filter((line: string) => line.startsWith("resumed:"))).toHaveLength(2);
+  expect(effects()).toBe("first\nsecond\n");
+  expect(restore("workflow-list")).not.toContainEqual(expect.objectContaining({ id: runId }));
+}, 45000);
+
+it("ignores a Workflow report staged before a crash until its effect is confirmed", async () => {
+  const { runId } = await crashAfterSave("workflow-crash-before-report-rename");
+  expect(runId).toMatch(/^wf-/);
+  const effects = () => fs.readFileSync(path.join(root, "calls.txt"), "utf8");
+  const blocked = restore("workflow-resume-saved", "owner", runId);
+  expect(blocked).toMatchObject({
+    status: "failed",
+    checkpointId: runId,
+    unconfirmedWorkers: [{ location: "steps[1]", invocationId: expect.any(String) }],
+  });
+  expect(effects()).toBe("first\nsecond\n");
+  const [{ invocationId }] = blocked.unconfirmedWorkers;
+  const recovered = restore(
+    "workflow-reconcile-saved",
+    "owner",
+    runId,
+    JSON.stringify({ checkpointId: runId, reports: { [invocationId]: "verified:second" } }),
+  );
+  expect(recovered).toMatchObject({ status: "completed", result: "verified:second" });
+  expect(effects()).toBe("first\nsecond\n");
+}, 35000);
 
 it("executes changed workflow arguments while preserving unknown outcomes from the earlier inputs", async () => {
   const { runId } = await crashAfterSave("workflow-seed");

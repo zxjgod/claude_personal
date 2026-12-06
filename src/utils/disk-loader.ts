@@ -11,17 +11,61 @@ export interface DiskEntry {
   raw: string;
 }
 
-export interface DiskLoaderOptions<T> {
+interface DiskLayout {
   recursive?: boolean;
-  /** Internal shared registry for recursive duplicate diagnostics. */
-  seenNames?: Set<string>;
-  roots: string[];
   accepts: (entry: fs.Dirent) => boolean;
   nameOf: (entry: fs.Dirent) => string | undefined;
   fileOf: (root: string, entry: fs.Dirent) => string;
+}
+
+export interface DiskLoaderOptions<T> extends DiskLayout {
+  roots: string[];
   parse: (entry: DiskEntry) => T | undefined;
   register: (value: T) => void;
   loadedName?: (value: T, entry: DiskEntry) => string;
+}
+
+const isSafeName = (name: string) => /^[a-zA-Z0-9_-]+$/.test(name);
+
+export const skillDiskLayout: DiskLayout = {
+  accepts: (entry) => entry.isDirectory() && isSafeName(entry.name),
+  nameOf: (entry) => entry.name,
+  fileOf: (root, entry) => path.join(root, entry.name, "SKILL.md"),
+};
+
+export const markdownDiskLayout: DiskLayout = {
+  recursive: true,
+  accepts: (entry) => entry.isFile() && entry.name.endsWith(".md"),
+  nameOf: (entry) => {
+    const name = entry.name.slice(0, -".md".length);
+    return isSafeName(name) ? name : undefined;
+  },
+  fileOf: (root, entry) => path.join(root, entry.name),
+};
+
+export function* diskExtensionFiles(
+  roots: string[],
+  layout: DiskLayout,
+): Generator<Omit<DiskEntry, "raw">> {
+  for (const root of roots) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs
+        .readdirSync(root, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name, "en"));
+    } catch {
+      continue;
+    }
+    for (const dirent of entries) {
+      if (layout.recursive && dirent.isDirectory()) {
+        yield* diskExtensionFiles([path.join(root, dirent.name)], layout);
+        continue;
+      }
+      if (!layout.accepts(dirent)) continue;
+      const name = layout.nameOf(dirent);
+      if (name) yield { root, dirent, name, file: path.resolve(layout.fileOf(root, dirent)) };
+    }
+  }
 }
 
 /**
@@ -31,63 +75,39 @@ export interface DiskLoaderOptions<T> {
  */
 export function loadDiskEntries<T>(options: DiskLoaderOptions<T>): string[] {
   const loaded: string[] = [];
-  const names = options.seenNames ?? new Set<string>();
+  const names = new Set<string>();
 
-  for (const root of options.roots) {
-    let entries: fs.Dirent[];
+  for (const candidate of diskExtensionFiles(options.roots, options)) {
+    const { file, name } = candidate;
+    let raw: string;
     try {
-      entries = fs
-        .readdirSync(root, { withFileTypes: true })
-        .sort((a, b) => a.name.localeCompare(b.name, "en"));
+      raw = fs.readFileSync(file, "utf8");
     } catch {
       continue;
     }
 
-    for (const dirent of entries) {
-      if (options.recursive && dirent.isDirectory()) {
-        loaded.push(
-          ...loadDiskEntries({
-            ...options,
-            roots: [path.join(root, dirent.name)],
-            seenNames: names,
-          }),
-        );
-        continue;
-      }
-      if (!options.accepts(dirent)) continue;
-      const name = options.nameOf(dirent);
-      if (!name) continue;
-      const file = options.fileOf(root, dirent);
-      let raw: string;
-      try {
-        raw = fs.readFileSync(file, "utf8");
-      } catch {
-        continue;
-      }
-
-      const entry: DiskEntry = { root, dirent, name, file: path.resolve(file), raw };
-      let value: T | undefined;
-      try {
-        value = options.parse(entry);
-      } catch (error) {
-        // file is a disk path and parse errors (zod) can embed frontmatter —
-        // both project-untrusted; sanitize before printing.
-        console.warn(
-          `Skipped invalid extension ${sanitizeTerminalText(file)}: ${sanitizeTerminalText(String(error))}`,
-        );
-        continue;
-      }
-      if (value === undefined) continue;
-      const registeredName = options.loadedName?.(value, entry) ?? name;
-      const registryKey = registeredName.toLowerCase();
-      if (names.has(registryKey))
-        console.warn(
-          `Duplicate extension name ${sanitizeTerminalText(registeredName)} at ${sanitizeTerminalText(file)}; overriding with deterministic directory precedence`,
-        );
-      names.add(registryKey);
-      options.register(value);
-      loaded.push(options.loadedName?.(value, entry) ?? name);
+    const entry: DiskEntry = { ...candidate, raw };
+    let value: T | undefined;
+    try {
+      value = options.parse(entry);
+    } catch (error) {
+      // file is a disk path and parse errors (zod) can embed frontmatter —
+      // both project-untrusted; sanitize before printing.
+      console.warn(
+        `Skipped invalid extension ${sanitizeTerminalText(file)}: ${sanitizeTerminalText(String(error))}`,
+      );
+      continue;
     }
+    if (value === undefined) continue;
+    const registeredName = options.loadedName?.(value, entry) ?? name;
+    const registryKey = registeredName.toLowerCase();
+    if (names.has(registryKey))
+      console.warn(
+        `Duplicate extension name ${sanitizeTerminalText(registeredName)} at ${sanitizeTerminalText(file)}; overriding with deterministic directory precedence`,
+      );
+    names.add(registryKey);
+    options.register(value);
+    loaded.push(registeredName);
   }
 
   return loaded;

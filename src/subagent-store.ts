@@ -23,7 +23,14 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isUnknownToolOutcome, type Message, type ToolResultMessage } from "./types.js";
+import {
+  closePendingStopReview,
+  isPendingToolResult,
+  type LegacySubagentRuns,
+  type Message,
+  type ToolContext,
+  type ToolResultMessage,
+} from "./types.js";
 import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
 import { processIsAlive } from "./utils/owned-process.js";
 import { ccrPath } from "./workspace-config.js";
@@ -46,6 +53,8 @@ export interface SubagentRunRecord {
   report?: string;
   /** Full conversation — the resume seed. */
   messages: Message[];
+  /** Session used by this worker's tools, including nested delegation checkpoints. */
+  workerSessionId?: string;
   /** Original isolation identity, kept even after an empty worktree is removed. */
   worktree?: WorktreeInfo;
   /** True when delegation policy, rather than model input, required isolation. */
@@ -170,19 +179,40 @@ export function createRun(
   };
 }
 
-/** Persist (create-or-replace) a run record atomically. Never throws. */
+function writeRun(workspaceRoot: string, run: SubagentRunRecord, requireClaim: boolean): void {
+  const file = recordPath(workspaceRoot, run.sessionId, run.agentId);
+  const ownerFile = `${file}.owner`;
+  withFileLock(ownerFile, () => {
+    const token = activeRuns.get(ownerFile);
+    const owner = readOwner(ownerFile);
+    if (requireClaim || token !== undefined) {
+      if (!token || owner?.token !== token || owner.pid !== process.pid)
+        throw new Error("This process does not hold the run claim");
+    } else if (owner && processIsAlive(owner.pid)) {
+      return;
+    }
+    atomicWriteFile(file, JSON.stringify({ ...run, updatedAt: new Date().toISOString() }));
+  });
+}
+
+/** Save a worker checkpoint under its active claim. The caller must stop on failure. */
+export function saveClaimedRun(workspaceRoot: string, run: SubagentRunRecord): void {
+  try {
+    writeRun(workspaceRoot, run, true);
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`Failed to save checkpoint for sub-agent "${run.agentId}": ${reason}`, {
+      cause,
+    });
+  }
+}
+
+/** Best-effort save, including records created outside a running worker. */
 export function saveRun(workspaceRoot: string, run: SubagentRunRecord): void {
   try {
-    const file = recordPath(workspaceRoot, run.sessionId, run.agentId);
-    const ownerFile = `${file}.owner`;
-    const token = activeRuns.get(ownerFile);
-    withFileLock(ownerFile, () => {
-      const owner = readOwner(ownerFile);
-      if (token ? owner?.token !== token : !!owner && processIsAlive(owner.pid)) return;
-      atomicWriteFile(file, JSON.stringify({ ...run, updatedAt: new Date().toISOString() }));
-    });
+    writeRun(workspaceRoot, run, false);
   } catch {
-    // Resume data is best-effort — never break the sub-agent over persistence.
+    // Legacy callers do not require a durable checkpoint.
   }
 }
 
@@ -195,13 +225,143 @@ export function loadRun(
   try {
     const raw = fs.readFileSync(recordPath(workspaceRoot, sessionId, agentId), "utf-8");
     const parsed = JSON.parse(raw) as SubagentRunRecord;
-    if (!parsed || typeof parsed.agentId !== "string" || !Array.isArray(parsed.messages)) {
+    if (
+      !parsed ||
+      parsed.sessionId !== sessionId ||
+      parsed.agentId !== agentId ||
+      !Array.isArray(parsed.messages)
+    ) {
       return undefined;
     }
     return parsed;
   } catch {
     return undefined;
   }
+}
+
+/** Older interrupted runs can have a prompt but no saved conversation yet. */
+export function getSubagentResumeMessages(run?: SubagentRunRecord): Message[] {
+  if (!run) return [];
+  if (run.messages.length > 0 || typeof run.prompt !== "string") return run.messages;
+  return [{ role: "user", content: [{ type: "text", text: run.prompt }] }];
+}
+
+export function missingSubagentWorktreeError(run: SubagentRunRecord): string {
+  return `Agent run "${run.agentId}" has no original worktree. Start a new isolated run with any needed context from this checkpoint.`;
+}
+
+/** Keep the original tool session even when another delegation tool resumes the run. */
+export function subagentWorkerSessionId(run: SubagentRunRecord, shareOwnerSession = false): string {
+  const privateSession = `${run.sessionId}-agent-${run.agentId}`;
+  if (run.workerSessionId === run.sessionId || run.workerSessionId === privateSession)
+    return run.workerSessionId;
+  return shareOwnerSession && !run.worktree ? run.sessionId : privateSession;
+}
+
+/** Link individual old child records without adopting their entire tool session. */
+export function findLegacySubagentRuns(
+  workspaceRoot: string,
+  parent: SubagentRunRecord,
+): LegacySubagentRuns | undefined {
+  if (parent.worktree) return undefined;
+  const pending = new Set<string>();
+  const duplicate = new Set<string>();
+  for (const message of parent.messages) {
+    if (
+      message.role !== "tool" ||
+      !["agent", "task"].includes(message.name?.trim().toLowerCase() ?? "") ||
+      typeof message.toolInvocationId !== "string" ||
+      !message.toolInvocationId ||
+      !isPendingToolResult(message)
+    )
+      continue;
+    if (pending.has(message.toolInvocationId)) duplicate.add(message.toolInvocationId);
+    pending.add(message.toolInvocationId);
+  }
+  for (const id of duplicate) pending.delete(id);
+  if (!pending.size) return undefined;
+  const currentRuns = listRuns(workspaceRoot, subagentWorkerSessionId(parent));
+  const currentIds = new Set(currentRuns.map((run) => run.agentId));
+  for (const run of currentRuns) {
+    if (Array.isArray(run.toolInvocationIds))
+      for (const id of run.toolInvocationIds) pending.delete(id);
+  }
+  if (!pending.size) return undefined;
+
+  const sessionsDir = ccrPath(workspaceRoot, "sessions");
+  const prefix = `${path.basename(runsDirFor(sessionsDir, parent.sessionId))}-agent-`;
+  type Link = LegacySubagentRuns["links"][number];
+  const byInvocation = new Map<string, Link | null>();
+  const byAgent = new Map<string, string | null>();
+  try {
+    for (const dir of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
+      const suffix = dir.name.startsWith(prefix) ? dir.name.slice(prefix.length) : "";
+      if (!dir.isDirectory() || !/^\d{1,16}$/.test(suffix)) continue;
+      const sessionId = `${parent.sessionId}-agent-${suffix}`;
+      for (const file of fs.readdirSync(path.join(sessionsDir, dir.name), {
+        withFileTypes: true,
+      })) {
+        if (!file.isFile() || !/^[\w.-]+\.json$/.test(file.name)) continue;
+        const agentId = file.name.slice(0, -5);
+        const child = loadRun(workspaceRoot, sessionId, agentId);
+        if (!child) return undefined;
+        if (!Array.isArray(child.toolInvocationIds)) continue;
+        for (const invocationId of new Set(child.toolInvocationIds)) {
+          if (!pending.has(invocationId)) continue;
+          const link = { agentId, sessionId, invocationId };
+          byInvocation.set(invocationId, byInvocation.has(invocationId) ? null : link);
+          byAgent.set(
+            agentId,
+            !byAgent.has(agentId) || byAgent.get(agentId) === sessionId ? sessionId : null,
+          );
+        }
+      }
+    }
+  } catch {
+    // Incomplete directory visibility cannot establish uniqueness.
+    return undefined;
+  }
+  const links = [...byInvocation.values()].filter(
+    (link): link is Link =>
+      link !== null &&
+      !currentIds.has(link.agentId) &&
+      byAgent.get(link.agentId) === link.sessionId,
+  );
+  return links.length ? { workspaceRoot, links } : undefined;
+}
+
+function loadLegacySubagentRun(
+  workspaceRoot: string,
+  { sessionId, agentId, invocationId }: LegacySubagentRuns["links"][number],
+): SubagentRunRecord | undefined {
+  const run = loadRun(workspaceRoot, sessionId, agentId);
+  return run &&
+    ["running", "interrupted", "completed", "error"].includes(run.status) &&
+    Array.isArray(run.toolInvocationIds) &&
+    run.toolInvocationIds.includes(invocationId)
+    ? run
+    : undefined;
+}
+
+export function loadSubagentRunForResume(
+  {
+    workspaceRoot,
+    sessionId,
+    legacySubagentRuns,
+  }: Pick<ToolContext, "workspaceRoot" | "sessionId" | "legacySubagentRuns">,
+  agentId: string,
+): SubagentRunRecord | undefined {
+  const current = loadRun(workspaceRoot, sessionId, agentId);
+  if (current || workspaceRoot !== legacySubagentRuns?.workspaceRoot) return current;
+  const link = legacySubagentRuns.links.find((entry) => entry.agentId === agentId);
+  return link && loadLegacySubagentRun(workspaceRoot, link);
+}
+
+export function getSubagentForkMessages(parentMessages: readonly Message[]): Message[] {
+  const fork = parentMessages.slice();
+  // Preserve the model-facing history and give the child its own Stop lifecycle.
+  closePendingStopReview(fork);
+  return fork;
 }
 
 /** Every stored run, oldest first. A saved running status without a live owner is interrupted. */
@@ -236,15 +396,24 @@ export function annotateSubagentRecovery(
   workspaceRoot: string,
   sessionId: string,
   messages: Message[],
+  legacy?: LegacySubagentRuns,
 ): Message[] {
   const unresolved = new Map<string, ToolResultMessage>();
   for (const message of messages) {
-    if (message.role === "tool" && message.toolInvocationId && isUnknownToolOutcome(message))
+    if (message.role === "tool" && message.toolInvocationId && isPendingToolResult(message))
       unresolved.set(message.toolInvocationId, message);
   }
   if (unresolved.size === 0) return messages;
 
   const enriched = new Map<Message, Message>();
+  function annotate(message: ToolResultMessage, run: SubagentRunRecord, status: SubagentRunStatus) {
+    const tool = message.name?.trim().toLowerCase() === "task" ? "Task" : "Agent";
+    const detail =
+      status === "running"
+        ? `This ${tool} run is still active (agent id: ${run.agentId}). Wait for it before trying to continue it.`
+        : `Saved ${tool} run ${run.agentId} (${status}). To continue this run, call ${tool} with resume: "${run.agentId}" and a continuation prompt.`;
+    enriched.set(message, { ...message, content: `${message.content}\n${detail}` });
+  }
   for (const run of listRuns(workspaceRoot, sessionId)) {
     if (
       run.sessionId !== sessionId ||
@@ -256,12 +425,21 @@ export function annotateSubagentRecovery(
     for (const invocationId of run.toolInvocationIds) {
       const message = unresolved.get(invocationId);
       if (!message) continue;
-      const tool = message.name?.trim().toLowerCase() === "task" ? "Task" : "Agent";
-      const detail =
-        run.status === "running"
-          ? `This ${tool} run is still active (agent id: ${run.agentId}). Wait for it before trying to continue it.`
-          : `Saved ${tool} run ${run.agentId} (${run.status}). To continue this run, call ${tool} with resume: "${run.agentId}" and a continuation prompt.`;
-      enriched.set(message, { ...message, content: `${message.content}\n${detail}` });
+      annotate(message, run, run.status);
+    }
+  }
+  if (legacy?.workspaceRoot === workspaceRoot) {
+    for (const link of legacy.links) {
+      const message = unresolved.get(link.invocationId);
+      if (!message || enriched.has(message)) continue;
+      const run = loadLegacySubagentRun(workspaceRoot, link);
+      if (!run) continue;
+      const active = isRunActive(workspaceRoot, run.sessionId, run.agentId);
+      annotate(
+        message,
+        run,
+        active ? "running" : run.status === "running" ? "interrupted" : run.status,
+      );
     }
   }
   return enriched.size ? messages.map((message) => enriched.get(message) ?? message) : messages;

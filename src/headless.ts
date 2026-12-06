@@ -5,6 +5,13 @@ import Ajv from "ajv";
 import { agentLoop } from "./agent-loop.js";
 import { beginUserTurn } from "./checkpoint.js";
 import type { parseCliArgs } from "./cli-args.js";
+import { applyManualCompaction, prepareManualCompaction } from "./commands/compact.js";
+import { buildReviewPrompt } from "./commands/review.js";
+import {
+  armQueryDeadline,
+  delegationBudgetFromEnv,
+  QUERY_DEADLINE_REACHED,
+} from "./delegation-budget.js";
 import { sessionGoal } from "./goal-runtime.js";
 import { HeadlessControlChannel } from "./headless-control.js";
 import {
@@ -18,6 +25,7 @@ import { describeModelError } from "./model-error-diagnostics.js";
 import { type ModelPricing, modelPricing } from "./model-metadata.js";
 import { checkPermission } from "./permissions.js";
 import { generatePromptSuggestion } from "./prompt-suggestions.js";
+import type { SDKWorkflowRecovery } from "./sdk.js";
 import { SessionHistoryChangedError, type TaskState } from "./session-memory.js";
 import { MAX_IMAGE_BYTES } from "./tools/utils/file.js";
 import type {
@@ -30,8 +38,17 @@ import type {
   Tool,
   ToolContext,
 } from "./types.js";
+import { workflowRecoveryForCall } from "./workflow.js";
+import { activeWorkspace } from "./worktrees.js";
 
 type HeadlessPrompt = string | ContentBlock[];
+
+function manualCompactInstructions(prompt: HeadlessPrompt): string | undefined {
+  if (typeof prompt !== "string") return undefined;
+  // Keep multiline input (including piped file contents) on the normal prompt path.
+  const command = /^\/compact(?:[ \t]+(\S(?:[^\r\n]*\S)?))?$/.exec(prompt);
+  return command ? (command[1] ?? "") : undefined;
+}
 
 function parseStreamPrompt(content: unknown): HeadlessPrompt {
   if (typeof content === "string") return content;
@@ -132,7 +149,8 @@ export async function* headlessInputs(
   // that EOF would hang the run. 2s (not shorter — self-review fix: a cold
   // `git diff` on a large repo can legitimately take >300ms to emit its first
   // byte, and the timeout ABANDONS the pipe, degrading to a prompt-only run).
-  const stdinText = await readTextStdin(input, args.prompt ? 2000 : undefined);
+  const rawStdinText = await readTextStdin(input, args.prompt ? 2000 : undefined);
+  const stdinText = rawStdinText.trim();
   if (args.prompt && stdinText) {
     yield `${args.prompt}\n\n${stdinText}`;
     return;
@@ -141,10 +159,17 @@ export async function* headlessInputs(
     yield args.prompt;
     return;
   }
-  if (stdinText) yield stdinText;
+  if (stdinText) {
+    // A terminal newline is framing for a piped command. Other surrounding
+    // whitespace remains literal when trimming would turn text into a command.
+    yield (manualCompactInstructions(stdinText) !== undefined || stdinText === "/review") &&
+    ![stdinText, `${stdinText}\n`, `${stdinText}\r\n`].includes(rawStdinText)
+      ? rawStdinText
+      : stdinText;
+  }
 }
 
-/** Drain a NON-TTY stdin fully (bounded), trimmed; empty when TTY/blank.
+/** Drain a NON-TTY stdin fully (bounded); empty when TTY or no data arrives.
  *  `firstChunkTimeoutMs` gives up (returning "") when no data arrives in
  *  time — used when a -p prompt already exists and stdin may be an idle,
  *  never-closed pipe. */
@@ -208,7 +233,7 @@ async function readTextStdin(
     }
     text += decoder.end();
   }
-  return text.trim();
+  return text;
 }
 /**
  * Continuous stream-json input pump. Unlike a plain generator pulled by the
@@ -322,22 +347,27 @@ export async function runHeadless(deps: {
   config: ModelConfig;
   context: ToolContext;
   hooks?: HookRunner;
-  systemPrompt: string;
+  systemPrompt: string | (() => string);
+  refreshWorkspaceExtensions?(): Promise<void>;
   assertCurrentHistory?(): Promise<void>;
-  save(messages: Message[], taskState: TaskState): Promise<void>;
+  save(messages: Message[], taskState: TaskState, signal?: AbortSignal): Promise<void>;
+  saveCompaction?(messages: Message[], signal?: AbortSignal): Promise<Message[]>;
 }): Promise<void> {
   const { args, context } = deps;
   const streamJson = args.outputFormat === "stream-json";
+  const emitProgress = streamJson && args.includePartialMessages;
   const json = (value: unknown) => deps.emit(`${JSON.stringify(value)}\n`);
   const jsonResults: unknown[] = [];
-  const saveSession = async (taskState: TaskState, messages = deps.messages) => {
-    if (args.noSessionPersistence) return;
+  const saveSession = async (taskState: TaskState, messages = deps.messages, required?: true) => {
+    if (args.noSessionPersistence) return false;
     try {
       await deps.save(messages, taskState);
+      return true;
     } catch (error) {
-      if (error instanceof SessionHistoryChangedError) throw error;
+      if (required || error instanceof SessionHistoryChangedError) throw error;
       // A storage failure should still leave a machine-readable turn result.
       console.error(`headless: session save failed (continuing): ${String(error)}`);
+      return false;
     }
   };
   // Pre-flight failures (bad --max-budget-usd, unknown pricing, a malformed
@@ -402,7 +432,23 @@ export async function runHeadless(deps: {
   // SessionEnd hook that runs after this function returns is still reported.
   const ownsHookSink = streamJson && !hookLifecycleSinkActive();
   if (ownsHookSink) installHookEventStream(deps.emit, context.sessionId, args.includeHookEvents);
-  if (streamJson)
+  if (streamJson) {
+    const workspace = activeWorkspace(context.sessionId, context.workspaceRoot);
+    const workflowRecovery: SDKWorkflowRecovery[] = [];
+    for (const message of deps.messages) {
+      if (message.role !== "tool") continue;
+      const saved = workflowRecoveryForCall(workspace, context.sessionId, message);
+      if (saved)
+        workflowRecovery.push({
+          tool_use_id: message.tool_call_id,
+          checkpoint_id: saved.checkpointId,
+          status: saved.status,
+          unconfirmed_workers: saved.workers.map(({ invocationId, location }) => ({
+            invocation_id: invocationId,
+            location,
+          })),
+        });
+    }
     json({
       type: "system",
       subtype: "init",
@@ -410,16 +456,23 @@ export async function runHeadless(deps: {
       cwd: context.workspaceRoot,
       model: deps.config.model,
       tools: deps.tools.map((tool) => tool.name),
-      ...(args.inputFormat === "stream-json" && { capabilities: { result_input_id: true } }),
+      ...(args.inputFormat === "stream-json" && {
+        capabilities: { result_input_id: true, manual_compaction: true },
+      }),
+      ...(workflowRecovery.length && { workflow_recovery: workflowRecovery }),
       uuid: randomUUID(),
     });
+  }
   const budgetCaller = withModelBudget(deps.callModel);
   let modelAttemptSequence = 0;
+  let toolBatchSequence = 0;
   const observedCaller: ModelCaller = async function* (messages, tools, prompt, config, signal) {
     const enabled = streamJson && args.includePartialMessages;
     const attempt = ++modelAttemptSequence;
     let eventCount = 0;
     let lastActivity = 0;
+    let lastEventAt: number | undefined;
+    let lastEventType: string | undefined;
     let outcome = "stream_closed";
     let modelError: ReturnType<typeof describeModelError> | undefined;
     if (enabled)
@@ -434,25 +487,29 @@ export async function runHeadless(deps: {
       });
     try {
       for await (const event of budgetCaller(messages, tools, prompt, config, signal)) {
-        eventCount++;
         if (event.type === "error") {
           outcome = "error";
           modelError = describeModelError(event.error);
+        } else if (enabled) {
+          eventCount++;
+          const now = Date.now();
+          lastEventAt = now;
+          lastEventType = event.type;
+          if (event.type === "done" || eventCount === 1 || now - lastActivity >= 1000) {
+            json({
+              type: "system",
+              subtype: "model_attempt_activity",
+              session_id: context.sessionId,
+              attempt,
+              event_type: event.type,
+              event_count: eventCount,
+              last_event_at: new Date(now).toISOString(),
+              uuid: randomUUID(),
+            });
+            lastActivity = now;
+          }
         }
         if (event.type === "done") outcome = `done:${event.finish_reason ?? "unknown"}`;
-        const now = Date.now();
-        if (enabled && (event.type === "done" || eventCount === 1 || now - lastActivity >= 1000)) {
-          json({
-            type: "system",
-            subtype: "model_attempt_activity",
-            session_id: context.sessionId,
-            attempt,
-            event_type: event.type,
-            event_count: eventCount,
-            uuid: randomUUID(),
-          });
-          lastActivity = now;
-        }
         yield event;
       }
     } catch (error) {
@@ -467,7 +524,10 @@ export async function runHeadless(deps: {
           session_id: context.sessionId,
           attempt,
           event_count: eventCount,
-          outcome,
+          event_type: lastEventType,
+          last_event_at:
+            lastEventAt === undefined ? undefined : new Date(lastEventAt).toISOString(),
+          outcome: signal?.aborted && !outcome.startsWith("done:") ? "aborted" : outcome,
           error: modelError,
           uuid: randomUUID(),
         });
@@ -505,14 +565,16 @@ export async function runHeadless(deps: {
   // only flow when the peer opted in via --permission-prompt-tool stdio —
   // without it, asks stay auto-denied exactly as before.
   let turnAbort: AbortController | undefined;
+  let clearTurnDeadline: (() => void) | undefined;
   const shutdown = new AbortController();
+  const shutdownReason = "SDK session shutting down";
   const control =
     args.inputFormat === "stream-json" && streamJson
       ? new HeadlessControlChannel(json, {
           interrupt: () => turnAbort?.abort("interrupted via control request"),
           shutdown: () => {
-            turnAbort?.abort("SDK session shutting down");
-            shutdown.abort();
+            turnAbort?.abort(shutdownReason);
+            shutdown.abort(shutdownReason);
           },
           setModel: (model) => {
             // The channel guarantees a non-empty model name (resets and
@@ -592,34 +654,52 @@ export async function runHeadless(deps: {
   // per-prompt results and flush them as ONE document at the end (a single
   // result stays a bare object; multiple become an array).
   try {
+    const { queryDeadlineAt } = delegationBudgetFromEnv();
     const prompts = control
       ? streamJsonPrompts(args, deps.input, control, shutdown.signal)
       : headlessInputs(args, deps.input);
     for await (const input of prompts) {
-      await deps.assertCurrentHistory?.();
       const { prompt, inputId } =
         typeof input === "string" || Array.isArray(input) ? { prompt: input } : input;
+      const compactInstructions = manualCompactInstructions(prompt);
+      const manualCompact = compactInstructions !== undefined;
       const started = Date.now();
       turnAbort = new AbortController();
+      if (shutdown.signal.aborted) turnAbort.abort(shutdown.signal.reason);
+      clearTurnDeadline = armQueryDeadline(turnAbort, queryDeadlineAt);
       context.abortSignal = turnAbort.signal;
-      const message: Message = {
-        role: "user",
-        content: typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt,
-      };
-      beginUserTurn(context.sessionId, message);
-      deps.messages.push(message);
-      await saveSession("waiting_for_model");
+      if (!turnAbort.signal.aborted) await deps.assertCurrentHistory?.();
+      if (!turnAbort.signal.aborted) await deps.refreshWorkspaceExtensions?.();
+      const admitted = !turnAbort.signal.aborted;
+      if (admitted && !manualCompact) {
+        const effectivePrompt =
+          prompt === "/review"
+            ? buildReviewPrompt(activeWorkspace(context.sessionId, context.workspaceRoot))
+            : prompt;
+        const message: Message = {
+          role: "user",
+          content:
+            typeof effectivePrompt === "string"
+              ? [{ type: "text", text: effectivePrompt }]
+              : effectivePrompt,
+        };
+        beginUserTurn(context.sessionId, message);
+        deps.messages.push(message);
+        await saveSession("waiting_for_model");
+        if (streamJson && args.replayUserMessages)
+          json({
+            type: "user",
+            message: { role: "user", content: message.content },
+            session_id: context.sessionId,
+            uuid: randomUUID(),
+          });
+      }
       const inheritedMessages = new Set(deps.messages);
-      if (args.outputFormat === "stream-json" && args.replayUserMessages)
-        json({
-          type: "user",
-          message: { role: "user", content: message.content },
-          session_id: context.sessionId,
-          uuid: randomUUID(),
-        });
       let text = "";
+      let continuedResponse: string | undefined;
       let committedTextLength = 0;
       let error: string | undefined;
+      let errorSubtype = "error_during_execution";
       // A cancelled turn (control interrupt / abort) is a clean stop, not a
       // process failure: it still reports an is_error result frame, but must
       // not poison process.exitCode — otherwise the SDK sees a non-zero exit
@@ -627,44 +707,222 @@ export async function runHeadless(deps: {
       // sticky code 1 misreports every later successful turn too.
       let interrupted = false;
       let turns = 0;
-      let usageIncomplete = false;
-      const usage = { input_tokens: 0, output_tokens: 0 };
-      const systemPrompt = `${args.systemPrompt ?? deps.systemPrompt}${args.appendSystemPrompt ? `\n\n${args.appendSystemPrompt}` : ""}${args.jsonSchema ? `\n\nReturn the final answer as JSON satisfying this schema: ${args.jsonSchema}` : ""}`;
-      try {
-        const loop = agentLoop(deps.messages, deps.tools, observedCaller, deps.config, {
-          systemPrompt,
-          maxTurns: args.maxTurns,
-          abortSignal: turnAbort.signal,
-          askUser,
-          hooks: deps.hooks,
-          toolContext: context,
-          saveToolBatchProgress: args.noSessionPersistence
-            ? undefined
-            : (messages) => saveSession("waiting_for_tool", messages),
-          onModelRetry: (info) => {
-            if (streamJson && args.includePartialMessages)
-              json({
-                type: "system",
-                subtype: "model_retry",
-                session_id: context.sessionId,
-                kind: info.kind,
-                retry_attempt: info.attempt,
-                max_retries: info.max,
-                delay_ms: info.delayMs,
-                error: info.error,
-                uuid: randomUUID(),
-              });
+      const usage = { tokens: { input_tokens: 0, output_tokens: 0 }, incomplete: false };
+      const recordUsage = (
+        tokens: typeof usage.tokens,
+        incomplete?: boolean,
+        modelPrice = price,
+      ) => {
+        usage.incomplete ||= incomplete === true;
+        if (modelPrice)
+          estimatedCost +=
+            (tokens.input_tokens * modelPrice.input + tokens.output_tokens * modelPrice.output) /
+            1e6;
+        usage.tokens.input_tokens += tokens.input_tokens;
+        usage.tokens.output_tokens += tokens.output_tokens;
+      };
+      let sessionSaveFailed = false;
+      let requiredCheckpointFailed = false;
+      const baseSystemPrompt = manualCompact
+        ? ""
+        : (args.systemPrompt ??
+          (typeof deps.systemPrompt === "function" ? deps.systemPrompt() : deps.systemPrompt));
+      const systemPrompt = `${baseSystemPrompt}${args.appendSystemPrompt ? `\n\n${args.appendSystemPrompt}` : ""}${args.jsonSchema ? `\n\nReturn the final answer as JSON satisfying this schema: ${args.jsonSchema}` : ""}`;
+      let toolBatch:
+        | {
+            batch: number;
+            toolCount: number;
+            started: number;
+            checkpointCount: number;
+            checkpointMs: number;
+            checkpointFailures: number;
+          }
+        | undefined;
+      const reportToolBatch = (
+        phase: "started" | "save_started" | "save_finished" | "finished",
+        state?: TaskState,
+      ) => {
+        if (!toolBatch) return;
+        json({
+          type: "system",
+          subtype: "tool_batch_progress",
+          session_id: context.sessionId,
+          uuid: randomUUID(),
+          tool_batch: {
+            batch: toolBatch.batch,
+            phase,
+            tool_count: toolBatch.toolCount,
+            elapsed_ms: performance.now() - toolBatch.started,
+            checkpoint_count: toolBatch.checkpointCount,
+            checkpoint_ms: toolBatch.checkpointMs,
+            checkpoint_failures: toolBatch.checkpointFailures,
+            checkpoint_state: state,
+            ...(phase === "finished" && {
+              outcome:
+                requiredCheckpointFailed || turnAbort?.signal.aborted ? "aborted" : "completed",
+            }),
           },
         });
-        while (true) {
+      };
+      const saveBatch = async (state: TaskState, messages = deps.messages, required?: true) => {
+        if (toolBatch && !args.noSessionPersistence) {
+          toolBatch.checkpointCount++;
+          reportToolBatch("save_started", state);
+        }
+        const started = performance.now();
+        let saved = false;
+        try {
+          saved = await saveSession(state, messages, required);
+        } catch (cause) {
+          if (!required) throw cause;
+          sessionSaveFailed = requiredCheckpointFailed = true;
+          throw new Error(
+            `Failed to save the tool batch checkpoint. Resume the session and verify existing effects before retrying. ${String(cause)}`,
+            { cause },
+          );
+        } finally {
+          if (toolBatch && !args.noSessionPersistence) {
+            toolBatch.checkpointMs += performance.now() - started;
+            if (!saved) toolBatch.checkpointFailures++;
+            reportToolBatch("save_finished", state);
+          }
+        }
+      };
+      try {
+        // The input may have been cancelled before the agent loop's prompt hook.
+        turnAbort.signal.throwIfAborted();
+        if (manualCompact) {
+          const summarize: ModelCaller = async function* (messages, tools, prompt, config, signal) {
+            const summaryPrice = modelPricing(config.model);
+            let reportedUsage = false;
+            try {
+              for await (const event of observedCaller(messages, tools, prompt, config, signal)) {
+                if (event.type === "done") {
+                  reportedUsage = true;
+                  recordUsage(event.usage, event.usageIncomplete, summaryPrice);
+                }
+                yield event;
+              }
+            } finally {
+              usage.incomplete ||= !reportedUsage;
+            }
+          };
+          const before = deps.messages.length;
+          const persisted = !args.noSessionPersistence;
+          let compacted = await prepareManualCompaction(
+            {
+              messages: deps.messages,
+              callModel: summarize,
+              modelConfig: deps.config,
+              abortSignal: turnAbort.signal,
+              workspaceRoot: context.workspaceRoot,
+              sessionId: context.sessionId,
+            },
+            { archiveResults: persisted, instructions: compactInstructions },
+          );
+          if (!compacted) text = "Nothing to compact.";
+          else {
+            turnAbort.signal.throwIfAborted();
+            if (persisted) {
+              try {
+                if (deps.saveCompaction)
+                  compacted = await deps.saveCompaction(compacted, turnAbort.signal);
+                else await deps.save(compacted, "paused", turnAbort.signal);
+              } catch (failure) {
+                sessionSaveFailed = !turnAbort.signal.aborted;
+                throw failure;
+              }
+            }
+            // Publication is the commit point. An interrupt arriving after it
+            // cannot discard a history that a resumed process will already see.
+            applyManualCompaction(deps.messages, compacted);
+            text = `Compacted ${before} → ${compacted.length} messages${persisted ? "." : " in memory."}`;
+            if (streamJson)
+              json({
+                type: "system",
+                subtype: "compact_boundary",
+                ...(inputId !== undefined && { input_id: inputId }),
+                session_id: context.sessionId,
+                compact_metadata: {
+                  trigger: "manual",
+                  pre_messages: before,
+                  post_messages: compacted.length,
+                  persisted,
+                },
+                uuid: randomUUID(),
+              });
+          }
+        }
+        const loop = manualCompact
+          ? undefined
+          : agentLoop(deps.messages, deps.tools, observedCaller, deps.config, {
+              systemPrompt,
+              maxTurns: args.maxTurns,
+              abortSignal: turnAbort.signal,
+              queryDeadlineAt,
+              askUser,
+              hooks: deps.hooks,
+              toolContext: context,
+              archiveCompactedResults: !args.noSessionPersistence,
+              requireToolBatchCheckpoint: args.noSessionPersistence ? undefined : "mutating",
+              onToolBatchStart: emitProgress
+                ? (toolCount) => {
+                    toolBatch = {
+                      batch: ++toolBatchSequence,
+                      toolCount,
+                      started: performance.now(),
+                      checkpointCount: 0,
+                      checkpointMs: 0,
+                      checkpointFailures: 0,
+                    };
+                    reportToolBatch("started");
+                  }
+                : undefined,
+              saveToolBatchProgress: args.noSessionPersistence
+                ? undefined
+                : (messages, required) => saveBatch("waiting_for_tool", messages, required),
+              saveModelContinuation: args.noSessionPersistence
+                ? undefined
+                : async (messages) => {
+                    try {
+                      await deps.save(messages, "waiting_for_model", turnAbort?.signal);
+                    } catch (failure) {
+                      sessionSaveFailed = !turnAbort?.signal.aborted;
+                      throw failure;
+                    }
+                  },
+              onModelRetry: (info) => {
+                if (streamJson && args.includePartialMessages)
+                  json({
+                    type: "system",
+                    subtype: "model_retry",
+                    session_id: context.sessionId,
+                    kind: info.kind,
+                    retry_attempt: info.attempt,
+                    max_retries: info.max,
+                    delay_ms: info.delayMs,
+                    error: info.error,
+                    uuid: randomUUID(),
+                  });
+              },
+            });
+        while (loop) {
           const step = await loop.next();
           if (step.done) {
             turns = step.value.turns;
-            interrupted = step.value.reason.startsWith("aborted");
+            continuedResponse = step.value.continuedResponse;
+            // The loop also returns max_turns for internal continuation guards,
+            // which stop before the configured query ceiling.
+            if (step.value.reason === "max_turns" && turns === args.maxTurns)
+              errorSubtype = "error_max_turns";
+            interrupted = !requiredCheckpointFailed && step.value.reason.startsWith("aborted");
+            const deadlineReached =
+              interrupted && turnAbort.signal.reason === QUERY_DEADLINE_REACHED;
+            const reason = deadlineReached ? QUERY_DEADLINE_REACHED : step.value.error;
             error =
               step.value.reason === "completed" || step.value.reason === "stop_hook_prevented"
                 ? undefined
-                : `${step.value.reason}${step.value.error ? `: ${String(step.value.error)}` : ""}`;
+                : `${step.value.reason}${reason ? `: ${String(reason)}` : ""}`;
             break;
           }
           const event = step.value;
@@ -699,8 +957,11 @@ export async function runHeadless(deps: {
           if (event.type === "error") error = String(event.error);
           // The assistant/tool-result batch is complete at this boundary.
           // Persist it before a new model request can leave the turn in flight.
-          if (event.type === "tool_results")
-            await saveSession(turnAbort.signal.aborted ? "paused" : "waiting_for_model");
+          if (event.type === "tool_results") {
+            await saveBatch(turnAbort.signal.aborted ? "paused" : "waiting_for_model");
+            reportToolBatch("finished");
+            toolBatch = undefined;
+          }
           if (event.type === "aborted") error = event.reason;
           if (event.type === "done") {
             turns = event.turns;
@@ -708,14 +969,7 @@ export async function runHeadless(deps: {
           }
           if (event.type === "usage") {
             committedTextLength = text.length;
-            usageIncomplete ||= event.usageIncomplete === true;
-            if (price)
-              estimatedCost +=
-                (event.usage.input_tokens * price.input +
-                  event.usage.output_tokens * price.output) /
-                1e6;
-            usage.input_tokens += event.usage.input_tokens;
-            usage.output_tokens += event.usage.output_tokens;
+            recordUsage(event.usage, event.usageIncomplete);
           }
           if (args.outputFormat === "stream-json" && event.type === "tool_use")
             json({
@@ -738,6 +992,7 @@ export async function runHeadless(deps: {
                     tool_use_id: event.id,
                     content: event.result.formatted,
                     is_error: event.result.isError,
+                    ...(event.result.outcomeUnknown && { outcome_unknown: true }),
                   },
                 ],
               },
@@ -746,15 +1001,20 @@ export async function runHeadless(deps: {
             });
         }
       } catch (failure) {
-        error = String(failure);
+        interrupted =
+          turnAbort.signal.aborted && (manualCompact || failure === turnAbort.signal.reason);
+        error = interrupted ? `aborted: ${String(turnAbort.signal.reason)}` : String(failure);
       }
+      if (requiredCheckpointFailed) reportToolBatch("finished");
       const final = deps.messages
         .filter((entry) => !inheritedMessages.has(entry))
         .reverse()
         .find((entry) => entry.role === "assistant" && typeof entry.content === "string");
-      if (final?.role === "assistant" && typeof final.content === "string") text = final.content;
+      if (continuedResponse !== undefined) text = continuedResponse;
+      else if (final?.role === "assistant" && typeof final.content === "string")
+        text = final.content;
       let structured: unknown;
-      if (validator && !error) {
+      if (validator && !error && !manualCompact) {
         try {
           structured = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ""));
           if (!validator(structured))
@@ -763,11 +1023,13 @@ export async function runHeadless(deps: {
           error = `Structured output invalid: ${String(failure)}`;
         }
       }
-      await saveSession("paused");
+      if (!manualCompact && admitted && !args.noSessionPersistence && !requiredCheckpointFailed) {
+        if (!(await saveSession("paused"))) sessionSaveFailed = true;
+      }
       const result = {
         type: "result",
         ...(inputId !== undefined && { input_id: inputId }),
-        subtype: error ? "error_during_execution" : "success",
+        subtype: error ? errorSubtype : "success",
         is_error: !!error,
         result: text,
         ...(error && { errors: [error] }),
@@ -775,10 +1037,11 @@ export async function runHeadless(deps: {
         session_id: context.sessionId,
         duration_ms: Date.now() - started,
         num_turns: turns,
-        usage,
-        ...(usageIncomplete && { usage_incomplete: true }),
+        usage: usage.tokens,
+        ...(usage.incomplete && { usage_incomplete: true }),
+        ...(sessionSaveFailed && { session_save_failed: true }),
         ...(sessionGoal(context.sessionId) && { goal_state: sessionGoal(context.sessionId) }),
-        total_cost_usd: usageIncomplete
+        total_cost_usd: usage.incomplete
           ? null
           : args.maxBudgetUsd
             ? spent()
@@ -787,24 +1050,37 @@ export async function runHeadless(deps: {
               : null,
         uuid: randomUUID(),
       };
-      if (args.outputFormat === "stream-json")
+      if (streamJson && !manualCompact)
         json({
           type: "assistant",
           message: { role: "assistant", content: [{ type: "text", text }] },
           session_id: context.sessionId,
           uuid: randomUUID(),
         });
-      if (args.outputFormat === "text") deps.emit(`${text}${text ? "\n" : ""}`);
-      else if (streamJson) json(result);
+      if (args.outputFormat === "text") {
+        if (!manualCompact || !error) deps.emit(`${text}${text ? "\n" : ""}`);
+        // A text-mode caller only receives stdout and the process status. An
+        // elapsed deadline may leave pre-tool commentary as the last output.
+        const timedOut = interrupted && turnAbort.signal.reason === QUERY_DEADLINE_REACHED;
+        if (error && (manualCompact || timedOut || requiredCheckpointFailed)) console.error(error);
+        if (error && timedOut) process.exitCode = 1;
+      } else if (streamJson) json(result);
       else jsonResults.push(result);
       // Official emits the prediction AFTER the `result` frame, so a consumer
       // reading frames in order still sees the turn complete first.
-      if (streamJson && args.promptSuggestions && !error) {
+      if (
+        streamJson &&
+        args.promptSuggestions &&
+        !manualCompact &&
+        !error &&
+        !turnAbort.signal.aborted
+      ) {
         const suggestion = await generatePromptSuggestion({
           callModel: observedCaller,
           config: deps.config,
           messages: deps.messages,
           finalText: text,
+          abortSignal: turnAbort.signal,
         });
         if (suggestion)
           json({
@@ -814,7 +1090,13 @@ export async function runHeadless(deps: {
             uuid: randomUUID(),
           });
       }
+      clearTurnDeadline?.();
+      clearTurnDeadline = undefined;
+      turnAbort = undefined;
       if (error && !interrupted) process.exitCode = 1;
+      // The live transcript may contain effects that the save could not confirm.
+      // Require a fresh resume before accepting another turn.
+      if (requiredCheckpointFailed) break;
     }
   } catch (failure) {
     // Review fix ("畸形行崩溃丢 result 帧"): a malformed stream-json input
@@ -838,6 +1120,7 @@ export async function runHeadless(deps: {
     else if (args.outputFormat === "json") jsonResults.push(errorResult);
     else console.error(`headless: ${message}`);
   } finally {
+    clearTurnDeadline?.();
     // Flush buffered json-mode results as ONE document (see jsonResults).
     if (args.outputFormat === "json" && jsonResults.length > 0) {
       deps.emit(`${JSON.stringify(jsonResults.length === 1 ? jsonResults[0] : jsonResults)}\n`);

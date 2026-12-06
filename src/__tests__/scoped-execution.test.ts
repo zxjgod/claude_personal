@@ -6,13 +6,56 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { HookRegistry } from "../hooks.js";
 import {
   activateSkill,
   activeSkillModel,
   clearSkillActivation,
   prepareAgentHooks,
+  scopedHooks,
 } from "../scoped-execution.js";
 import type { SkillDefinition } from "../skills.js";
+
+describe("scoped Stop hook capability", () => {
+  const workspace = process.cwd();
+  const childToolHooks = {
+    PreToolUse: [{ hooks: [{ type: "command", command: "echo check" }] }],
+  };
+  const childStopHooks = {
+    Stop: [{ hooks: [{ type: "command", command: "echo review" }] }],
+  };
+
+  it("combines child capability with the current parent's registered Stop hooks", () => {
+    const parent = new HookRegistry();
+    const child = scopedHooks(parent, childToolHooks, "scope", workspace);
+    const parentPlugin = new HookRegistry();
+    parentPlugin.register({ matcher: "*", stop: () => ({ blockingError: "review" }) });
+
+    expect(child?.hasBlockingStopHook?.()).toBe(false);
+    expect(scopedHooks(parent, childStopHooks, "scope", workspace)?.hasBlockingStopHook?.()).toBe(
+      true,
+    );
+    parent.replacePluginHooks(parentPlugin);
+    expect(child?.hasBlockingStopHook?.()).toBe(true);
+    parent.replacePluginHooks(new HookRegistry());
+    expect(child?.hasBlockingStopHook?.()).toBe(false);
+    expect(parent.hasBlockingStopHook()).toBe(false);
+  });
+
+  it("runs legacy parent Stop callbacks even when they cannot advertise capability", async () => {
+    const parent = {
+      runPre: async () => ({}),
+      runPost: async () => ({}),
+      runStop: async () => ({ blockingError: "legacy review" }),
+    };
+    const child = scopedHooks(parent, childToolHooks, "scope", workspace);
+
+    expect(child?.hasBlockingStopHook?.()).toBe(false);
+    await expect(child?.runStop?.({ messages: [], stopHookActive: false })).resolves.toEqual({
+      blockingError: "legacy review",
+    });
+  });
+});
 
 describe("prepareAgentHooks (agent-hooks trust gate)", () => {
   const oldStore = process.env.CCR_TRUST_STORE;

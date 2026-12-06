@@ -58,6 +58,7 @@ describe("GitHub Actions CI gate", () => {
     expect(ci).toContain("npm run typecheck");
     expect(ci).toContain("npm run check");
     expect(ci).toContain("npm test");
+    expect(ci).toContain("npm run test:evaluation");
     expect(ci).toContain("npm run smoke");
     expect(ci).toContain("npm run smoke:package");
   });

@@ -19,10 +19,9 @@
 // that synthetic agent-loop injections, /clear, auto-compaction or /resume
 // could desynchronize.
 //
-// Sub-agents fork their tool sessionId (`<parent>-agent-<ts>`,
-// tools/extended/agent.ts) to isolate read-tracking; their file writes must
-// still rewind with the parent conversation, so bucket keys normalize that
-// suffix away.
+// Same-checkout sub-agents opt in to the parent's rewind scope while keeping
+// their own tool session for read tracking. Bucket keys also recognize the
+// legacy timestamp suffix when reading existing checkpoints.
 //
 // Only tool-mediated writes are tracked. Files mutated by Bash (shell
 // commands) are outside this net — same caveat as the session /diff view.
@@ -41,26 +40,32 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { forgetChanges } from "./change-tracker.js";
-import { refreshRead } from "./read-tracker.js";
+import { markWrittenFile } from "./read-tracker.js";
+import type { ToolContext } from "./types.js";
 import { renameSyncWithRetry } from "./utils/atomic-rename.js";
 import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
+import { discardWorkspaceStage, withWorkspaceStage } from "./utils/workspace-staging.js";
+
+/** Snapshots share captured bytes across turns. Treat the buffers as immutable. */
+type SnapshotContent = Buffer | null;
+type BoundarySnapshot = Map<string, SnapshotContent | undefined>;
 
 interface SessionCheckpoints {
   /** Turn owned by this process (0 = none started). */
   currentTurn: number;
   allocatedThrough: number;
   /** path → content before the FIRST session write (null = file didn't exist). */
-  originals: Map<string, string | null>;
+  originals: Map<string, SnapshotContent>;
   /** path → the 1-based turn in which the path was first modified. */
   firstWriteTurn: Map<string, number>;
   /** turn → { path → on-disk content at that turn's START boundary }. A path
    *  mapped to `undefined` had a FAILED read at boundary time — rewind treats
    *  it as "content unknown", not "file absent". */
-  turnSnapshots: Map<number, Map<string, string | null | undefined>>;
+  turnSnapshots: Map<number, BoundarySnapshot>;
   /** turn → epoch ms when the boundary was taken (menu display). */
   turnTimestamps: Map<number, number>;
   /** path → file metadata and content read at the last boundary. */
-  contentCache: Map<string, { signature: string; content: string | null }>;
+  contentCache: Map<string, { signature: string; content: SnapshotContent }>;
 }
 
 const sessions = new Map<string, SessionCheckpoints>();
@@ -88,7 +93,7 @@ interface PersistedBucket {
   /** Highest assigned id, including discarded turns. Older indexes omit it. */
   allocatedThrough?: number;
   transcriptRewind?: StagedCheckpointRewind;
-  originals: Record<string, { blob: string | null; firstWriteTurn: number }>;
+  originals: Record<string, { blob: string | null; firstWriteTurn: number; fileIdentity?: string }>;
   turns: Record<string, { ts: number; files: Record<string, string | null> }>;
 }
 
@@ -133,7 +138,7 @@ export function bindCheckpointSession(sessionId: string, workspaceRoot: string):
   storageRoots.set(key, root);
 }
 
-function writeBlob(key: string, content: string | null): string | null {
+function writeBlob(key: string, content: SnapshotContent): string | null {
   if (content === null) return null;
   try {
     const hash = createHash("sha256").update(content).digest("hex");
@@ -142,7 +147,7 @@ function writeBlob(key: string, content: string | null): string | null {
     if (!fs.existsSync(file)) {
       fs.mkdirSync(dir, { recursive: true });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, content, "utf-8");
+      fs.writeFileSync(tmp, content);
       renameSyncWithRetry(tmp, file);
     }
     return hash;
@@ -153,17 +158,17 @@ function writeBlob(key: string, content: string | null): string | null {
 
 /**
  * Read a content blob. THREE states (review follow-up #7③):
- *  - `string` — the blob's content;
+ *  - `Buffer` — the blob's exact bytes;
  *  - `null` — the shadow legitimately recorded "file did not exist" (hash is
  *    null); a restore DELETES the file for this;
  *  - `undefined` — the blob is missing/unreadable on disk. Must NEVER be
  *    conflated with null: a lost blob would otherwise tell restoreToTurn the
  *    file never existed and get it DELETED. Callers skip undefined paths.
  */
-function readBlob(key: string, hash: string | null): string | null | undefined {
+function readBlob(key: string, hash: string | null): SnapshotContent | undefined {
   if (hash === null) return null;
   try {
-    return fs.readFileSync(nodePath.join(bucketDir(key), "blobs", hash), "utf-8");
+    return fs.readFileSync(nodePath.join(bucketDir(key), "blobs", hash));
   } catch {
     return undefined;
   }
@@ -217,6 +222,26 @@ const diskMirrors = new Map<string, PersistedBucket>();
 
 function checkpointFile(key: string): string {
   return nodePath.join(bucketDir(key), "state.json");
+}
+
+function checkpointWriteJournal(key: string): string {
+  return nodePath.join(bucketDir(key), "workspace-write.json");
+}
+
+function fileIdentity(stat: fs.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+export function recoverCheckpointWrite(sessionId: string, workspaceRoot: string): void {
+  bindCheckpointSession(sessionId, workspaceRoot);
+  const key = bucketKey(sessionId);
+  const journal = checkpointWriteJournal(key);
+  if (!fs.existsSync(journal)) return;
+  try {
+    withFileLock(checkpointFile(key), () => discardWorkspaceStage(journal));
+  } catch {
+    // A failed cleanup is retried by the next staged write in this session.
+  }
 }
 
 function readPersisted(key: string): PersistedBucket | undefined {
@@ -323,7 +348,7 @@ function boundaryFor(
   key: string,
   s: SessionCheckpoints,
   turn: number,
-): Map<string, string | null | undefined> | undefined {
+): BoundarySnapshot | undefined {
   const inMemory = s.turnSnapshots.get(turn);
   const entry = (diskMirrors.get(key) ?? loadPersisted(key))?.turns[String(turn)];
   if (!entry) return inMemory;
@@ -382,9 +407,9 @@ function bucket(sessionId: string): SessionCheckpoints {
  * (EACCES/EBUSY/…) — the content is UNKNOWN, and a rewind must report a
  * failure for the path, never treat it as "did not exist".
  */
-function readSnapshotContent(path: string): string | null | undefined {
+function readSnapshotContent(path: string): SnapshotContent | undefined {
   try {
-    return fs.readFileSync(path, "utf-8");
+    return fs.readFileSync(path);
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
   }
@@ -403,7 +428,7 @@ function readSnapshotContent(path: string): string | null | undefined {
  * within one mtime tick are exactly what CI tmpdirs produce). Writes from
  * outside this process can also change the inode, size, or ctime.
  */
-function snapshotAt(s: SessionCheckpoints, filePath: string): string | null | undefined {
+function snapshotAt(s: SessionCheckpoints, filePath: string): SnapshotContent | undefined {
   let signature: string;
   try {
     const stat = fs.statSync(filePath);
@@ -461,7 +486,7 @@ export function beginUserTurn(sessionId: string, msg?: object): number {
   let pendingRewind = false;
   const captureBoundary = () => {
     s.currentTurn = ++s.allocatedThrough;
-    const snapshot = new Map<string, string | null | undefined>();
+    const snapshot: BoundarySnapshot = new Map();
     for (const file of s.originals.keys()) snapshot.set(file, snapshotAt(s, file));
     s.turnSnapshots.set(s.currentTurn, snapshot);
     s.turnTimestamps.set(s.currentTurn, Date.now());
@@ -536,7 +561,7 @@ export function latestCheckpointTurn(messages: readonly object[], sessionId: str
 function withFileCheckpoint<T>(
   sessionId: string,
   filePath: string,
-  operation: (saveOriginal: () => void) => T,
+  operation: (saveOriginal: (initial?: fs.BigIntStats) => void) => T,
 ): T {
   const key = bucketKey(sessionId);
   const s = bucket(sessionId);
@@ -562,7 +587,7 @@ function withFileCheckpoint<T>(
       );
     }
 
-    return operation(() => {
+    return operation((initial) => {
       invalidateCache(s, filePath);
       if (state && Object.hasOwn(state.originals, filePath)) return;
       if (!s.firstWriteTurn.has(filePath)) {
@@ -575,6 +600,11 @@ function withFileCheckpoint<T>(
       const blob = writeBlob(key, content);
       if (content !== null && blob === null) return;
       const shadowTurn = s.firstWriteTurn.get(filePath)!;
+      const original = {
+        blob,
+        firstWriteTurn: shadowTurn,
+        ...(initial?.isFile() && { fileIdentity: fileIdentity(initial) }),
+      };
 
       // Later turns can start while this process is still working. This path
       // was never tracked before its first write, so these boundaries need
@@ -587,7 +617,7 @@ function withFileCheckpoint<T>(
       try {
         publishCheckpointState(key, {
           ...state,
-          originals: { ...state.originals, [filePath]: { blob, firstWriteTurn: shadowTurn } },
+          originals: { ...state.originals, [filePath]: original },
           turns,
         });
       } catch {
@@ -604,16 +634,69 @@ export function shadowBeforeWrite(sessionId: string, filePath: string): void {
 
 /** Keep a file tool's checks, shadow, and synchronous write within one lock. */
 export function withCheckpointedFileEdit<T>(
-  sessionId: string,
+  {
+    sessionId,
+    checkpointSessionId = sessionId,
+  }: Pick<ToolContext, "sessionId" | "checkpointSessionId">,
   filePath: string,
   edit: (write: (content: string) => void) => T,
 ): T {
-  return withFileCheckpoint(sessionId, filePath, (saveOriginal) =>
-    edit((content) => {
-      saveOriginal();
-      fs.writeFileSync(filePath, content, "utf8");
-    }),
-  );
+  return withFileCheckpoint(checkpointSessionId, filePath, (saveOriginal) => {
+    const initial = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    return edit((content) => {
+      if (initial?.isFile()) fs.accessSync(filePath, fs.constants.W_OK);
+      const bytes = Buffer.from(content, "utf8");
+      writeWorkspaceFile(bucketKey(checkpointSessionId), filePath, bytes, initial, {
+        saveOriginal,
+      });
+      markWrittenFile(sessionId, filePath, bytes);
+    });
+  });
+}
+
+/** Stage ordinary files next to their destination, then publish with one rename. */
+function writeWorkspaceFile(
+  key: string,
+  filePath: string,
+  bytes: Buffer,
+  initial: fs.BigIntStats | undefined,
+  callbacks: { saveOriginal?: (initial?: fs.BigIntStats) => void; beforeInPlaceWrite?: () => void },
+): void {
+  if (initial && !initial.isFile()) throw new Error("Cannot write to a non-regular file.");
+  const assertUnchanged = () => {
+    const current = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (
+      current?.dev !== initial?.dev ||
+      current?.ino !== initial?.ino ||
+      current?.nlink !== initial?.nlink ||
+      current?.size !== initial?.size ||
+      current?.mtimeNs !== initial?.mtimeNs ||
+      current?.ctimeNs !== initial?.ctimeNs
+    ) {
+      throw new Error("File has changed on disk during this edit. Re-read it before editing.");
+    }
+  };
+  if (initial) {
+    // Renaming over these targets would break hard links or change ownership.
+    const otherOwner = process.geteuid && initial.uid !== BigInt(process.geteuid());
+    const otherGroup = process.getegid && initial.gid !== BigInt(process.getegid());
+    if (initial.nlink > 1n || otherOwner || otherGroup) {
+      assertUnchanged();
+      callbacks.saveOriginal?.(initial);
+      assertUnchanged();
+      callbacks.beforeInPlaceWrite?.();
+      fs.writeFileSync(filePath, bytes);
+      return;
+    }
+  }
+
+  withWorkspaceStage(checkpointWriteJournal(key), filePath, (temp) => {
+    fs.writeFileSync(temp, bytes, { flag: "wx", mode: initial ? 0o600 : 0o666 });
+    if (initial) fs.chmodSync(temp, Number(initial.mode & 0o777n));
+    assertUnchanged();
+    callbacks.saveOriginal?.(initial);
+    renameSyncWithRetry(temp, filePath, undefined, assertUnchanged);
+  });
 }
 
 export interface RestoreResult {
@@ -680,13 +763,17 @@ export function restoreToTurn(
         state = { ...state, transcriptRewind: { revision, turn: target, phase: "prepared" } };
         publishCheckpointState(key, state);
       }
-      result = restoreBoundary(sessionId, key, s, target);
+      let inPlaceWriteAttempted = false;
+      result = restoreBoundary(key, s, target, () => {
+        inPlaceWriteAttempted = true;
+      });
       if (result.failures?.length) {
         // A validation failure with no file changes can be retried normally.
         // Partial changes always keep the prepared record for recovery.
         if (
           state?.transcriptRewind &&
           !pending &&
+          !inPlaceWriteAttempted &&
           !result.restored.length &&
           !result.deleted.length
         ) {
@@ -745,11 +832,112 @@ export function restoreToTurn(
   return result;
 }
 
-function restoreBoundary(
-  sessionId: string,
+interface RestoreFile {
+  path: string;
+  content: Buffer;
+  initial: fs.BigIntStats | undefined;
+  firstTurn: number;
+  capturedIdentity?: string;
+  captureOrder: number;
+}
+
+/** A live shared inode can only hold one version. Use the boundary of an alias
+ *  already tracked then, or the first captured preimage for that inode. */
+function sharedRestoreBytes(files: RestoreFile[], target: number): Buffer | undefined {
+  const first = files[0];
+  if (files.every(({ content }) => content.equals(first.content))) return first.content;
+  const identity = first.initial && fileIdentity(first.initial);
+  if (!identity || files.some(({ capturedIdentity }) => capturedIdentity !== identity))
+    return undefined;
+
+  const tracked = files.filter(({ firstTurn }) => firstTurn < target);
+  if (tracked.length) {
+    const boundary = tracked[0].content;
+    return tracked.every(({ content }) => content.equals(boundary)) ? boundary : undefined;
+  }
+  return files.reduce((earliest, file) =>
+    file.captureOrder < earliest.captureOrder ? file : earliest,
+  ).content;
+}
+
+function planRestore(
   key: string,
   s: SessionCheckpoints,
   target: number,
+  boundary: BoundarySnapshot | undefined,
+) {
+  const failures: Array<{ path: string; error: string }> = [];
+  const removalPaths: string[] = [];
+  const groups: RestoreFile[][] = [];
+  const hardlinks = new Map<string, RestoreFile[]>();
+  const originals = diskMirrors.get(key)?.originals ?? {};
+  const captureOrder = new Map(Object.keys(originals).map((path, index) => [path, index]));
+
+  for (const path of s.firstWriteTurn.keys()) {
+    if (!s.originals.has(path)) {
+      failures.push({ path, error: "Checkpoint original content is missing or unreadable." });
+    }
+  }
+
+  for (const [path, original] of s.originals) {
+    const firstTurn = s.firstWriteTurn.get(path) ?? target;
+    const content = firstTurn >= target ? original : boundary?.get(path);
+    if (content === undefined) {
+      failures.push({ path, error: "Checkpoint boundary content is missing or unreadable." });
+      continue;
+    }
+    if (content === null) {
+      removalPaths.push(path);
+      continue;
+    }
+    try {
+      const initial = fs.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (initial && !initial.isFile()) throw new Error("Cannot restore a non-regular file.");
+      const file = {
+        path,
+        content,
+        initial,
+        firstTurn,
+        capturedIdentity: originals[path]?.fileIdentity,
+        captureOrder: captureOrder.get(path) ?? Infinity,
+      };
+      if (initial?.isFile() && initial.nlink > 1n) {
+        const identity = fileIdentity(initial);
+        const group = hardlinks.get(identity);
+        if (group) group.push(file);
+        else {
+          const newGroup = [file];
+          hardlinks.set(identity, newGroup);
+          groups.push(newGroup);
+        }
+      } else {
+        groups.push([file]);
+      }
+    } catch (error) {
+      failures.push({ path, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  const writes: Array<{ files: RestoreFile[]; content: Buffer }> = [];
+  for (const files of groups) {
+    const content = sharedRestoreBytes(files, target);
+    if (content) writes.push({ files, content });
+    else {
+      for (const { path } of files)
+        failures.push({
+          path,
+          error: "File shares a hard link with a different checkpoint version.",
+        });
+    }
+  }
+  return { writes, removalPaths, failures };
+}
+
+function restoreBoundary(
+  key: string,
+  s: SessionCheckpoints,
+  target: number,
+  beforeInPlaceWrite: () => void,
 ): RestoreResult {
   const boundary = boundaryFor(key, s, target);
   if (!boundary && s.allocatedThrough !== 0) {
@@ -763,62 +951,47 @@ function restoreBoundary(
   }
   const restored: string[] = [];
   const deleted: string[] = [];
-  const failures: Array<{ path: string; error: string }> = [];
-
-  for (const path of s.firstWriteTurn.keys()) {
-    if (!s.originals.has(path)) {
-      failures.push({ path, error: "Checkpoint original content is missing or unreadable." });
+  const { writes, removalPaths, failures } = planRestore(key, s, target, boundary);
+  for (const { files, content } of writes) {
+    const first = files[0];
+    try {
+      fs.mkdirSync(dirname(first.path), { recursive: true });
+      writeWorkspaceFile(key, first.path, content, first.initial, { beforeInPlaceWrite });
+    } catch (error) {
+      failures.push({
+        path: first.path,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    for (const file of files) {
+      const { path } = file;
+      try {
+        if (file !== first) {
+          const current = fs.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+          if (
+            !current?.isFile() ||
+            current.dev !== first.initial?.dev ||
+            current.ino !== first.initial?.ino
+          )
+            throw new Error("Hard link changed on disk during rewind.");
+        }
+        invalidateCache(s, path);
+        restored.push(path);
+        markWrittenFile(key, path, content);
+      } catch (error) {
+        failures.push({ path, error: error instanceof Error ? error.message : String(error) });
+      }
     }
   }
 
-  for (const [path, original] of s.originals) {
-    const firstTurn = s.firstWriteTurn.get(path) ?? target;
-    let content: string | null | undefined;
-    if (firstTurn >= target) {
-      content = original;
-    } else {
-      content = boundary?.get(path);
-    }
-    if (content === undefined) {
-      failures.push({ path, error: "Checkpoint boundary content is missing or unreadable." });
-      continue;
-    }
+  // Unlink newly created names after restoring their surviving hard links.
+  for (const path of removalPaths) {
     try {
-      if (content === null) {
-        // Original did not exist — remove the session-created file. Only
-        // report a deletion when a file was actually removed.
-        if (fs.existsSync(path)) {
-          fs.rmSync(path);
-          invalidateCache(s, path); // we just changed the disk state
-          deleted.push(path);
-        }
-      } else {
-        fs.mkdirSync(dirname(path), { recursive: true });
-        // Restore atomically so a crash cannot leave a half-written file. The
-        // temp file lives beside the destination, ensuring rename stays on the
-        // same filesystem and readers see either old or restored content.
-        const tmp = `${path}.${process.pid}.${Date.now()}.rewind.tmp`;
-        try {
-          fs.writeFileSync(tmp, content, "utf-8");
-          renameSyncWithRetry(tmp, path);
-        } finally {
-          try {
-            if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
-          } catch {
-            /* best effort cleanup */
-          }
-        }
-        invalidateCache(s, path); // we just changed the disk state
-        restored.push(path);
-        // The restored content differs on disk from what the session last
-        // read/wrote — refresh the read-tracker's mtime so a follow-up Edit
-        // isn't rejected as "changed on disk since it was last read".
-        try {
-          refreshRead(bucketKey(sessionId), path, fs.statSync(path).mtimeMs);
-        } catch {
-          /* stat failure right after write — skip tracker refresh */
-        }
-      }
+      if (!fs.existsSync(path)) continue;
+      fs.rmSync(path);
+      invalidateCache(s, path);
+      deleted.push(path);
     } catch (error) {
       failures.push({ path, error: error instanceof Error ? error.message : String(error) });
     }
@@ -846,7 +1019,7 @@ function restoreBoundary(
       const rel = nodePath.relative(workspace, file);
       return rel && !rel.startsWith("..") ? rel.split(nodePath.sep).join("/") : file;
     });
-    forgetChanges(bucketKey(sessionId), relative);
+    forgetChanges(key, relative);
   }
 
   return { restored, deleted };
@@ -861,19 +1034,20 @@ export function previewRestore(
   const s = bucket(sessionId);
   const boundary = boundaryFor(key, s, turn);
   if (!boundary) return { files: [], available: false };
+  const { writes, removalPaths, failures } = planRestore(key, s, turn, boundary);
+  if (failures.length) return { files: [], available: false };
   const files: string[] = [];
-  for (const [path, firstTurn] of s.firstWriteTurn) {
-    const before = firstTurn >= turn ? s.originals.get(path) : boundary.get(path);
-    if (before === undefined) return { files: [], available: false };
-    let current: string | null;
-    try {
-      current = fs.readFileSync(path, "utf-8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-        return { files: [], available: false };
-      current = null;
+  for (const { files: group, content } of writes) {
+    for (const { path } of group) {
+      const current = readSnapshotContent(path);
+      if (current === undefined) return { files: [], available: false };
+      if (!current?.equals(content)) files.push(path);
     }
-    if (current !== before) files.push(path);
+  }
+  for (const path of removalPaths) {
+    const current = readSnapshotContent(path);
+    if (current === undefined) return { files: [], available: false };
+    if (current !== null) files.push(path);
   }
   return { files, available: true };
 }

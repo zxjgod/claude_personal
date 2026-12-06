@@ -15,8 +15,12 @@ import { instructionAttachment } from "./project-instructions.js";
 import { markRead } from "./read-tracker.js";
 import type { SpeculationCache } from "./speculation.js";
 import type { StreamingToolExecutor } from "./streaming-tool-executor.js";
+import { BashTool } from "./tools/core/bash.js";
+import { PowerShellTool } from "./tools/core/powershell.js";
+import { WriteTool } from "./tools/core/write.js";
 import { InputValidationError } from "./tools/registry.js";
 import { resolveTool } from "./tools/utils/official-names.js";
+import { expandWriteBody, reusableWriteBody } from "./tools/write-content-retry.js";
 import type {
   AskUserFn,
   HookRunner,
@@ -63,6 +67,12 @@ export interface IndexedResult {
 
 export type IndexedCall = { call: ToolCall; index: number };
 export type Batch = { safe: boolean; calls: IndexedCall[] };
+
+interface ToolExecutionObserver {
+  onToolStart?: () => void;
+  onToolReturned?: (unavailable: ToolExecutionResult) => void;
+  savePendingOutput?: (unavailable: ToolExecutionResult) => Promise<void>;
+}
 
 // --- Concurrency Safety ---
 
@@ -130,11 +140,15 @@ export function interruptedResult(call: ToolCall): ToolExecutionResult {
       `${call.function.name} was interrupted while running — it may have PARTIALLY or FULLY ` +
       `completed its side effects. Verify the current state before retrying it.`,
     isError: true,
+    outcomeUnknown: true,
   };
 }
 
 const DEFAULT_TOOL_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_TOOL_TIMEOUT_MS = 30 * 60 * 1000;
+// The shell owns its command deadline. Let it stop its process tree (Windows
+// can spend 2.5s settling pipes) and deliver its captured result to the hooks.
+const SHELL_RESULT_GRACE_MS = 5_000;
 
 function toolTimeoutMs(defaultMs = DEFAULT_TOOL_TIMEOUT_MS): number {
   const raw = Number(process.env.CLAUDE_CODE_TOOL_TIMEOUT_MS);
@@ -192,8 +206,8 @@ async function withToolWatchdog<T>(
  *     follow-up M4: an early start can still be discarded by a stream-error
  *     retry, so its promotion must wait until the stream completed and
  *     STEP 5 collects the result into the committed batch).
- * The promoted mtime is the one captured at PREFETCH time — the version the
- * model is about to see; a later mutation fails the staleness check.
+ * Promote the original snapshot identity so the edit gate can reject a
+ * later mutation even when its mtime matches the prefetched version.
  */
 export function promoteSpeculativeRead(
   r: { toolName: string; result?: ToolResult },
@@ -202,7 +216,11 @@ export function promoteSpeculativeRead(
   if (r.toolName.toLowerCase() !== "read") return;
   const md = r.result?.metadata;
   if (typeof md?.readPath === "string" && typeof md.readMtimeMs === "number") {
-    markRead(sessionId, md.readPath, md.readMtimeMs);
+    markRead(sessionId, md.readPath, md.readMtimeMs, {
+      size: md.fileSize,
+      digest: md.readDigest,
+      version: md.readVersion,
+    });
   }
 }
 
@@ -246,18 +264,20 @@ export async function executeSingleTool(
   specCache?: SpeculationCache,
   readFiles?: Set<string>,
   abortSignal?: AbortSignal,
-  opts?: {
+  opts?: ToolExecutionObserver & {
     /**
-     * Skip the inline speculative-read promotion on a cache hit (the caller
-     * promotes when it COMMITS the result). Set by the streaming early-start
-     * runner — see promoteSpeculativeRead / review follow-up M4.
+     * Defer read tracking until the caller commits an early-started result.
      */
     deferSpecPromotion?: boolean;
   },
 ): Promise<ToolExecutionResult> {
+  const workspaceRoot = activeWorkspace(context.sessionId, context.workspaceRoot);
   context = {
     ...context,
-    workspaceRoot: activeWorkspace(context.sessionId, context.workspaceRoot),
+    workspaceRoot,
+    checkpointSessionId:
+      workspaceRoot === context.workspaceRoot ? context.checkpointSessionId : undefined,
+    abortSignal: abortSignal ?? context.abortSignal,
   };
   hooks = context.hooks ?? hooks;
   const tool = resolveTool(toolCall.function.name, tools);
@@ -277,6 +297,7 @@ export async function executeSingleTool(
   // invalidate speculative entries even when the tool THREW or timed out
   // (review follow-up: the invalidation below only ran on returned results).
   let executedMutating: { tool: Tool; input: Record<string, unknown> } | undefined;
+  const execution: { pending: boolean; unavailable?: ToolExecutionResult } = { pending: false };
   let hookContext = "";
   let hookPermission: "allow" | "ask" | "deny" | undefined;
 
@@ -319,13 +340,21 @@ export async function executeSingleTool(
 
     // === Input validation (M28) — semantic layer, before any side effect ===
     if (tool.validateInput) {
+      const modelInput = input;
       try {
+        if (tool === WriteTool) input = expandWriteBody(toolCall.id, input, context);
         input = tool.validateInput(input) as Record<string, unknown>;
       } catch (err) {
         const message =
           err instanceof InputValidationError
             ? err.message
             : `Invalid arguments: ${err instanceof Error ? err.message : String(err)}`;
+        // Original model arguments only. A denied or rewritten write is never
+        // turned into a reusable missing-path result.
+        if (tool === WriteTool && err instanceof InputValidationError) {
+          const retry = reusableWriteBody(toolCall.id, modelInput, context, message);
+          if (retry) return retry;
+        }
         return {
           toolName: tool.name,
           error: message,
@@ -514,7 +543,7 @@ export async function executeSingleTool(
     // 12.2: Serve from the speculation cache if we prefetched this exact call.
     let result: ToolResult;
     const cached = specCache
-      ? await withToolWatchdog(() => specCache.take(tool.name, input), abortSignal)
+      ? await withToolWatchdog(() => specCache.take(tool.name, input, context), abortSignal)
       : null;
     if (cached) {
       result = cached;
@@ -527,7 +556,12 @@ export async function executeSingleTool(
         promoteSpeculativeRead({ toolName: tool.name, result: cached }, context.sessionId);
       }
     } else {
-      const toolContext = { ...context, abortSignal };
+      const toolContext = {
+        ...context,
+        abortSignal,
+        ...(opts?.deferSpecPromotion &&
+          tool.name.toLowerCase() === "read" && { speculative: true }),
+      };
       executedMutating = { tool, input };
       // Top10 follow-up T6: an explicit per-call timeout (bash/powershell
       // take `timeout` in ms) overrides the 5-min default watchdog — the two
@@ -539,19 +573,34 @@ export async function executeSingleTool(
         typeof input.timeout === "number" && Number.isFinite(input.timeout) && input.timeout > 0
           ? input.timeout
           : undefined;
+      const ownsShellDeadline =
+        (tool === BashTool || tool === PowerShellTool) && !input.run_in_background;
+      const watchdogTimeout =
+        inputTimeout !== undefined && ownsShellDeadline
+          ? inputTimeout + SHELL_RESULT_GRACE_MS
+          : (inputTimeout ?? tool.timeoutMs);
       result = await withToolWatchdog(
-        (signal) => tool.call(input, { ...toolContext, abortSignal: signal }),
+        (signal) => {
+          opts?.onToolStart?.();
+          execution.pending = true;
+          return tool.call(input, { ...toolContext, abortSignal: signal });
+        },
         abortSignal,
-        inputTimeout ?? tool.timeoutMs,
+        watchdogTimeout,
       );
+      execution.pending = false;
     }
     const duration = Date.now() - startTime;
-    if (result.error)
-      await hooks?.runEvent?.("PostToolUseFailure", {
-        tool_name: tool.name,
-        tool_input: input,
-        error: result.error,
-      });
+    // Hold only the execution status until hooks have had a chance to redact the output.
+    const status = result.error == null ? "completed successfully" : "reported a failure";
+    execution.unavailable = {
+      toolName: tool.name,
+      isError: true,
+      outputPending: true,
+      error: "Tool output processing did not finish",
+      formatted: `${tool.name} ${status} before its output could be delivered. Inspect existing effects before retrying.`,
+    };
+    opts?.onToolReturned?.(execution.unavailable);
 
     // Top10 #6: a mutating tool that just COMPLETED (success OR failure — a
     // failed `sed -i` may still have half-written the file) invalidates any
@@ -566,6 +615,24 @@ export async function executeSingleTool(
       reason: typeof result.error === "string" ? result.error : undefined,
     });
 
+    if (
+      opts?.savePendingOutput &&
+      hooks &&
+      (hooks.hasPostToolHook?.(tool.name, result.error != null) ?? true)
+    )
+      await opts.savePendingOutput(execution.unavailable);
+
+    if (result.error && hooks?.runEvent)
+      await withToolWatchdog(
+        async (signal) =>
+          hooks.runEvent?.(
+            "PostToolUseFailure",
+            { tool_name: tool.name, tool_input: input, error: result.error },
+            signal,
+          ),
+        abortSignal,
+      );
+
     // M15.2: Record this path as read so predictReads won't re-prefetch it.
     if (readFiles && tool.name.toLowerCase() === "read" && typeof input.filePath === "string") {
       readFiles.add(input.filePath);
@@ -574,7 +641,7 @@ export async function executeSingleTool(
     // === PostToolUse hook (may rewrite the result) ===
     if (hooks) {
       const post = await withToolWatchdog(
-        () => hooks.runPost({ toolName: tool.name, input, result }),
+        (signal) => hooks.runPost({ toolName: tool.name, input, result, abortSignal: signal }),
         abortSignal,
       );
       if (post.result) result = post.result;
@@ -638,12 +705,17 @@ export async function executeSingleTool(
         context.workspaceRoot,
       );
     }
+    if (execution.unavailable) return execution.unavailable;
+    if (execution.pending && (abortSignal?.aborted || error instanceof AbortError))
+      return interruptedResult(toolCall);
     const message = error instanceof Error ? error.message : String(error);
     return {
       toolName: tool.name,
       error: message,
       formatted: `Error executing ${tool.name}: ${message}`,
       isError: true,
+      ...(execution.pending &&
+        error instanceof ToolWatchdogTimeoutError && { outcomeUnknown: true }),
     };
   }
 }
@@ -667,13 +739,21 @@ export async function* executeToolCalls(
   streamExecutor?: StreamingToolExecutor,
   concurrency?: number,
   delegationInvocations?: ReadonlyMap<ToolCall, string>,
+  progress?: {
+    savePendingOutput: (index: number, result: ToolExecutionResult) => Promise<void>;
+    onParallelResult: (index: number, result: ToolExecutionResult) => void;
+  },
 ): AsyncGenerator<IndexedResult> {
   const batches = partitionToolCalls(toolCalls, tools);
 
-  const runOne = async (call: ToolCall): Promise<ToolExecutionResult> => {
+  const runOne = async (
+    call: ToolCall,
+    index: number,
+    observer?: ToolExecutionObserver,
+  ): Promise<ToolExecutionResult> => {
     // M36: if this exact call was early-started during streaming, serve the
     // finished result instead of running it again.
-    const early = await streamExecutor?.take(call.id);
+    const early = await streamExecutor?.take(call.id, observer?.onToolStart);
     if (early) {
       // Review follow-up M4: the stream completed successfully (we are in
       // STEP 5), so this result WILL be committed to history — NOW promote
@@ -692,6 +772,9 @@ export async function* executeToolCalls(
       specCache,
       readFiles,
       abortSignal,
+      progress
+        ? { ...observer, savePendingOutput: (result) => progress.savePendingOutput(index, result) }
+        : observer,
     );
   };
 
@@ -711,17 +794,23 @@ export async function* executeToolCalls(
           yield { index, result: abortedResult(call) };
           continue;
         }
-        yield { index, result: await runOne(call) };
+        yield { index, result: await runOne(call, index) };
       }
       continue;
     }
 
     // Parallel batch: merge per-call one-shot generators with bounded concurrency.
     const started = new Set<number>();
+    const available = new Map<number, ToolExecutionResult>();
     const gens = batch.calls.map(({ call, index }) =>
       (async function* (): AsyncGenerator<IndexedResult> {
-        started.add(index);
-        yield { index, result: await runOne(call) };
+        const result = await runOne(call, index, {
+          onToolStart: () => started.add(index),
+          onToolReturned: (unavailable) => available.set(index, unavailable),
+        });
+        available.set(index, result);
+        progress?.onParallelResult(index, result);
+        yield { index, result };
       })(),
     );
     const merged = all(
@@ -772,12 +861,14 @@ export async function* executeToolCalls(
       if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
     }
     if (wasAborted) {
-      // Surface results for any call in this batch that never emitted. Calls
-      // that had STARTED get the honest "interrupted, side effects unknown"
-      // wording; only never-started calls are "aborted before executing".
+      // Prefer settled results or known execution status while processing output.
+      // Synthesize outcomes for calls still running or waiting.
       for (const { call, index } of batch.calls) {
         if (emitted.has(index)) continue;
-        yield { index, result: started.has(index) ? interruptedResult(call) : abortedResult(call) };
+        const result =
+          available.get(index) ??
+          (started.has(index) ? interruptedResult(call) : abortedResult(call));
+        yield { index, result };
       }
     }
   }
@@ -802,6 +893,7 @@ export function backfillMissingToolResults(messages: Message[], toolCalls: ToolC
         tool_call_id: call.id,
         name: call.function.name,
         content: `Error: ${call.function.name} did not complete (interrupted before producing a result).`,
+        isError: true,
       });
     }
   }

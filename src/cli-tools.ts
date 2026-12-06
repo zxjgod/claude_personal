@@ -4,9 +4,11 @@
 // gating), MCP resource tools, and ToolSearch.
 // ============================================================
 
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import chalk from "chalk";
 
-import { loadAgentsDir } from "./agents/loadAgentsDir.js";
+import { agentDirRoots, loadAgentsDir } from "./agents/loadAgentsDir.js";
 // cli-prompts.js pulls the TUI render chain (markdown -> highlight.js,
 // ~200 files); the only use here is a TTY-guarded trust prompt, so it is
 // dynamic-imported inside the callback to keep headless startups light.
@@ -17,11 +19,15 @@ import {
   type ToolsSelection,
   toolAllowed,
 } from "./cli-session-flags.js";
-import { loadCommandsDir, resetCustomCommands } from "./commands/loadCommandsDir.js";
+import {
+  commandDirRoots,
+  loadCommandsDir,
+  resetCustomCommands,
+} from "./commands/loadCommandsDir.js";
 import { readSettings } from "./hooks-config.js";
 import { discoverMCPConfigs, MCPManager } from "./mcp/index.js";
 import { pluginComponentRoots, pluginDirs, readManifest } from "./plugins.js";
-import { loadSkillsDir } from "./skills/loadSkillsDir.js";
+import { loadSkillsDir, skillDirRoots } from "./skills/loadSkillsDir.js";
 import { resetSkills } from "./skills.js";
 import {
   AGENT_DESCRIPTION_TOKEN_LIMIT,
@@ -41,6 +47,7 @@ import { ToolRegistry } from "./tools/registry.js";
 import { canonicalToolKey } from "./tools/utils/official-names.js";
 import { sanitizeTerminalText } from "./tui/terminal-width.js";
 import type { Tool } from "./types.js";
+import { diskExtensionFiles, markdownDiskLayout, skillDiskLayout } from "./utils/disk-loader.js";
 
 export interface ToolSetup {
   toolRegistry: ToolRegistry;
@@ -82,6 +89,38 @@ export interface WorkspaceExtensionLoadOptions {
   announce?: boolean;
 }
 
+/** Fingerprint the disk catalog without reading or expanding Markdown templates. */
+export function workspaceExtensionRevision(workspaceRoot: string): string {
+  if (process.argv.includes("--safe-mode") || process.argv.includes("--bare")) return "";
+  const skillsDisabled = parseDisableSlashCommands(process.argv);
+  const revision = createHash("sha256");
+  const track = (kind: "skills" | "commands" | "agents", roots: string[], namespace?: string) => {
+    const layout = kind === "skills" ? skillDiskLayout : markdownDiskLayout;
+    for (const { file } of diskExtensionFiles(roots, layout)) {
+      try {
+        const stat = fs.statSync(file, { bigint: true });
+        if (!stat.isFile()) continue;
+        revision.update(JSON.stringify([kind, namespace, file]));
+        revision.update(`:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}\n`);
+      } catch {
+        // Like the loader, skip unavailable files (including concurrent removal).
+      }
+    }
+  };
+
+  if (!skillsDisabled) track("skills", skillDirRoots(workspaceRoot));
+  for (const dir of pluginDirs(workspaceRoot)) {
+    const manifest = readManifest(dir);
+    for (const kind of ["skills", "commands", "agents"] as const) {
+      if (kind === "skills" && skillsDisabled) continue;
+      track(kind, pluginComponentRoots(dir, kind, manifest), manifest?.name);
+    }
+  }
+  track("commands", commandDirRoots(workspaceRoot));
+  track("agents", agentDirRoots(workspaceRoot));
+  return revision.digest("hex");
+}
+
 /** Load user, workspace, and explicitly selected plugin extensions. */
 export function loadWorkspaceExtensions(
   workspaceRoot: string,
@@ -111,25 +150,32 @@ export function loadWorkspaceExtensions(
   }
 
   for (const dir of customizations ? pluginDirs(workspaceRoot) : []) {
-    const namespace = readManifest(dir)?.name;
+    const manifest = readManifest(dir);
+    const namespace = manifest?.name;
     try {
       if (!skillsDisabled)
         loadedSkills.push(
-          ...loadSkillsDir(dir, { roots: pluginComponentRoots(dir, "skills"), namespace }),
+          ...loadSkillsDir(dir, {
+            roots: pluginComponentRoots(dir, "skills", manifest),
+            namespace,
+          }),
         );
     } catch {
       /* malformed plugin is isolated */
     }
     try {
       loadedCommands.push(
-        ...loadCommandsDir(dir, { roots: pluginComponentRoots(dir, "commands"), namespace }),
+        ...loadCommandsDir(dir, {
+          roots: pluginComponentRoots(dir, "commands", manifest),
+          namespace,
+        }),
       );
     } catch {
       /* optional */
     }
     try {
       loadedAgents.push(
-        ...loadAgentsDir(dir, { roots: pluginComponentRoots(dir, "agents"), namespace }),
+        ...loadAgentsDir(dir, { roots: pluginComponentRoots(dir, "agents", manifest), namespace }),
       );
     } catch {
       /* optional */
@@ -198,7 +244,7 @@ export function loadWorkspaceExtensions(
   return { skills: loadedSkills, commands: loadedCommands, agents: loadedAgents };
 }
 
-/** Rebuild all disk-backed registries when the active workspace changes. */
+/** Rebuild disk-backed registries after a catalog change or explicit reload. */
 export function reloadWorkspaceExtensions(
   workspaceRoot: string,
   options: WorkspaceExtensionLoadOptions = {},
@@ -248,6 +294,7 @@ async function loadWorkspaceMcp(
     await mcpManager.loadConfig(cfg.path, {
       namespace,
       pluginOwner: cfg.scope === "plugin" ? (namespace?.toLowerCase() ?? "") : undefined,
+      cwd: workspaceRoot,
       requireTrust: gated,
       disabledServers: disabledMcpServers,
       confirm:
@@ -273,6 +320,7 @@ async function loadWorkspaceMcp(
       await mcpManager.loadConfig(JSON.stringify({ mcpServers: manifest.mcpServers }), {
         namespace: manifest.name,
         pluginOwner: manifest.name.toLowerCase(),
+        cwd: workspaceRoot,
         disabledServers: disabledMcpServers,
       });
     }

@@ -9,7 +9,6 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import chalk from "chalk";
 import { z } from "zod";
 import { runWindowsSandbox } from "../../native-sandbox.js";
 import {
@@ -25,7 +24,11 @@ import { absoluteWindowsBinary } from "../../utils/windows-bin.js";
 import { buildTool } from "../registry.js";
 import { getCwd, rememberCd } from "../session-cwd.js";
 import { powershellCommandIsReadOnly } from "../utils/command.js";
-import { startOwnedShell } from "../utils/shell-supervisor.js";
+import {
+  foregroundShellResult,
+  startOwnedShell,
+  waitForShellExit,
+} from "../utils/shell-supervisor.js";
 
 const PowerShellSchema = z.strictObject({
   command: z.string().describe("The PowerShell command to execute"),
@@ -62,7 +65,7 @@ export const PowerShellTool: Tool = buildTool({
 
   async call(input, context): Promise<ToolResult> {
     if (context.abortSignal?.aborted)
-      return { content: "Command aborted.", metadata: { exitCode: -1, aborted: true } };
+      return { content: "Command aborted.", metadata: { exitCode: null, aborted: true } };
     const commandValidation = InputValidator.validateCommand(input.command);
     if (!commandValidation.valid) {
       return { content: "", error: commandValidation.error };
@@ -115,8 +118,15 @@ export const PowerShellTool: Tool = buildTool({
           signal: abortSignal,
         });
         // Abort wins over every other branch (see bash.ts, same reasoning).
-        if (abortSignal?.aborted)
-          return { content: "Command aborted.", metadata: { exitCode: -1, aborted: true } };
+        if (abortSignal?.aborted) {
+          invalidateToolWritableScopes(context);
+          return foregroundShellResult({ exitCode: result.code }, result.stdout, result.stderr, {
+            aborted: true,
+            timedOut: result.timedOut,
+            timeout,
+            truncated: result.truncated,
+          });
+        }
         // A timeout arrives with code null — exclude it from the refusal check
         // so the partial output and the honest timeout error survive.
         if (!result.timedOut && (result.code === null || result.code < 0))
@@ -138,7 +148,9 @@ export const PowerShellTool: Tool = buildTool({
             : result.code !== 0
               ? `Command failed (exit code: ${result.code})`
               : undefined,
-          metadata: result.timedOut ? { exitCode: -1, timedOut: true } : { exitCode: result.code },
+          metadata: result.timedOut
+            ? { exitCode: result.code, timedOut: true }
+            : { exitCode: result.code },
         };
       } finally {
         fs.rmSync(scriptDir, { recursive: true, force: true });
@@ -152,7 +164,12 @@ export const PowerShellTool: Tool = buildTool({
     // read-only classification and validation above saw the original command.
     const psCommand = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${input.command}`;
 
-    const running = startOwnedShell({ command: shellFor(), args: shellArgs(psCommand), cwd });
+    const running = startOwnedShell({
+      command: shellFor(),
+      args: shellArgs(psCommand),
+      cwd,
+      reportExit: true,
+    });
     if (!running)
       return { content: "", error: "Shell supervisor missing; rebuild or reinstall CCR." };
     const { child, killTree } = running;
@@ -202,15 +219,7 @@ export const PowerShellTool: Tool = buildTool({
       }
     }
 
-    let spawnError = "";
-    const exitCode: number | null = await new Promise<number | null>((resolve) => {
-      child.on("error", (err) => {
-        // Surface the real reason (ENOENT etc.) instead of a bare "-1".
-        spawnError = err.message;
-        resolve(-1);
-      });
-      child.on("close", (code) => resolve(code));
-    });
+    const exit = await waitForShellExit(child);
     // Review follow-up #10: flush an incomplete final UTF-8 sequence rather
     // than silently dropping it — bash.ts does this; here a multibyte char
     // split at a kill/overflow boundary vanished with no decoder.end().
@@ -225,45 +234,14 @@ export const PowerShellTool: Tool = buildTool({
     // wrote files still invalidates (parity with the native path and bash).
     invalidateToolWritableScopes(context);
 
-    if (aborted) {
-      return { content: "Command aborted.", metadata: { exitCode: -1, aborted: true } };
-    }
-
-    // M39: a bare successful `cd <dir>` sticks for the next call (Bash parity).
-    if (exitCode === 0) rememberCd(context.sessionId, cwd, input.command);
-
-    const output = [stdout, stderr].filter(Boolean).join(stderr && stdout ? "\n" : "");
-
-    if (timedOut) {
-      const secs = Math.round(timeout / 1000);
-      return {
-        content: output || `Command timed out after ${secs}s`,
-        truncated: overflowed,
-        error:
-          `Command timed out (${secs}s)\n` +
-          chalk.gray(`   Hint: if this is expected, increase the timeout parameter`),
-        metadata: { exitCode: -1, timedOut: true },
-      };
-    }
-
-    if (exitCode !== null && exitCode !== 0) {
-      // `spawnError` is set when the child never spawned (ENOENT etc.) —
-      // surface the real reason rather than a bare "exit code: -1".
-      const spawnNote = spawnError ? `\n${chalk.gray("   Spawn failed:")} ${spawnError}` : "";
-      return {
-        content: output || spawnError || "(no output)",
-        truncated: overflowed,
-        error:
-          `Command failed (exit code: ${exitCode})${spawnNote}\n` +
-          chalk.gray("   Hint: check the command syntax and arguments"),
-        metadata: { exitCode },
-      };
-    }
-
-    return {
-      content: output || "(no output)",
+    const result = foregroundShellResult(exit, stdout, stderr, {
+      aborted,
+      timedOut,
+      timeout,
       truncated: overflowed,
-      metadata: { exitCode },
-    };
+    });
+    if (!result.error && !aborted && exit.exitCode === 0)
+      rememberCd(context.sessionId, cwd, input.command);
+    return result;
   },
 });

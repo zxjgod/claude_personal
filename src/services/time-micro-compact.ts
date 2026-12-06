@@ -17,7 +17,17 @@
 // CCR_MICROCOMPACT_GAP_MINUTES, CCR_MICROCOMPACT_KEEP_RECENT).
 // ============================================================
 
-import type { Message } from "../types.js";
+import {
+  collectToolResultArchives,
+  evictionStub,
+  hasFullToolResult,
+  MAX_TOOL_RESULT_ARCHIVES,
+  repeatedToolResultIds,
+  TOOL_RESULT_ARCHIVE_MARKER,
+} from "../context-pipeline.js";
+import { spillToolResultPreview } from "../tools/truncation.js";
+import { canonicalToolKey } from "../tools/utils/official-names.js";
+import { isPendingToolResult, type Message, type ToolResultArchive } from "../types.js";
 import { getMicroCompactConfig, type MicroCompactConfig } from "./micro-compact-config.js";
 
 /** Marker replacing cleared tool result content. */
@@ -29,6 +39,11 @@ export interface MicroCompactResult {
   cleared: number;
   /** Estimated tokens saved (rough: content.length / 4). */
   tokensSaved: number;
+}
+
+interface ArchiveOptions {
+  workspaceRoot: string;
+  sessionId: string;
 }
 
 /**
@@ -77,22 +92,23 @@ function shouldTrigger(
   return gapMinutes >= config.gapThresholdMinutes;
 }
 
-/**
- * Collect tool_call_ids for all compactable tools, in encounter order.
- * Used to determine which tool results are eligible for clearing.
- */
-function collectCompactableToolIds(messages: Message[], compactableTools: Set<string>): string[] {
-  const ids: string[] = [];
+/** Collect compactable calls in encounter order, excluding ambiguous legacy IDs. */
+function collectCompactableToolCalls(messages: Message[], compactableTools: Set<string>) {
+  const calls = new Map<string, string>();
+  const seen = new Set<string>();
+  const repeated = repeatedToolResultIds(messages);
   for (const msg of messages) {
     if (msg.role === "assistant" && msg.tool_calls) {
       for (const call of msg.tool_calls) {
-        if (compactableTools.has(call.function.name)) {
-          ids.push(call.id);
-        }
+        if (seen.has(call.id)) repeated.add(call.id);
+        seen.add(call.id);
+        const name = canonicalToolKey(call.function.name);
+        if (compactableTools.has(name)) calls.set(call.id, name);
       }
     }
   }
-  return ids;
+  for (const id of repeated) calls.delete(id);
+  return calls;
 }
 
 /**
@@ -104,7 +120,8 @@ function estimateTokens(content: string): number {
 
 /**
  * Time-based micro-compact: clear old tool-result content when the
- * conversation has been idle beyond the configured threshold.
+ * conversation has been idle beyond the configured threshold. With archive
+ * storage, remove only exact results that are safely recoverable from disk.
  *
  * Returns the original messages array (same reference) when no clearing
  * happens, so callers can cheaply detect "no change".
@@ -112,6 +129,7 @@ function estimateTokens(content: string): number {
 export function microCompactByTime(
   messages: Message[],
   lastActivityMs?: number,
+  archiveOptions?: ArchiveOptions,
 ): MicroCompactResult {
   const config = getMicroCompactConfig();
 
@@ -119,39 +137,48 @@ export function microCompactByTime(
     return { messages, cleared: 0, tokensSaved: 0 };
   }
 
-  const compactableIds = collectCompactableToolIds(messages, config.compactableTools);
-
+  const calls = collectCompactableToolCalls(messages, config.compactableTools);
   // Keep the most recent N results (floor at 1 to never clear everything)
   const keepRecent = Math.max(1, config.keepRecent);
-  const keepSet = new Set(compactableIds.slice(-keepRecent));
-  const clearSet = new Set(compactableIds.filter((id) => !keepSet.has(id)));
-
-  if (clearSet.size === 0) {
+  if (calls.size <= keepRecent) {
     return { messages, cleared: 0, tokensSaved: 0 };
   }
+  for (const id of [...calls.keys()].slice(-keepRecent)) calls.delete(id);
 
+  const archives: ToolResultArchive[] = [];
+  const availableArchiveSlots = archiveOptions
+    ? MAX_TOOL_RESULT_ARCHIVES - collectToolResultArchives(messages).length
+    : 0;
+  let cleared = 0;
   let tokensSaved = 0;
   const result: Message[] = messages.map((msg) => {
-    if (msg.role !== "tool" || !clearSet.has(msg.tool_call_id)) {
-      return msg;
+    if (msg.role !== "tool" || isPendingToolResult(msg)) return msg;
+    const toolName = calls.get(msg.tool_call_id);
+    if (!toolName || msg.content === CLEARED_MESSAGE) return msg;
+
+    let content = CLEARED_MESSAGE;
+    if (archiveOptions) {
+      if (archives.length >= availableArchiveSlots || !hasFullToolResult(msg.content)) return msg;
+      const archive = spillToolResultPreview(msg.content, {
+        ...archiveOptions,
+        toolName,
+        maxChars: 512,
+      });
+      if (!archive) return msg;
+      archives.push({ toolCallId: msg.tool_call_id, toolName, path: archive.path });
+      content = evictionStub(toolName, msg.content.length, msg.tool_call_id);
     }
 
-    // Already cleared (idempotent) — skip
-    if (msg.content === CLEARED_MESSAGE) {
-      return msg;
-    }
-
-    // Clear content
-    tokensSaved += estimateTokens(msg.content);
-    return {
-      ...msg,
-      content: CLEARED_MESSAGE,
-    };
+    cleared++;
+    tokensSaved += estimateTokens(msg.content) - estimateTokens(content);
+    return { ...msg, content };
   });
-
-  return {
-    messages: result,
-    cleared: clearSet.size,
-    tokensSaved,
-  };
+  if (archives.length) {
+    result.push({
+      role: "system",
+      content: TOOL_RESULT_ARCHIVE_MARKER,
+      toolResultArchives: archives,
+    });
+  }
+  return { messages: cleared ? result : messages, cleared, tokensSaved: Math.max(0, tokensSaved) };
 }

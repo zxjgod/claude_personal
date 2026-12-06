@@ -20,7 +20,7 @@ import {
   formatDiagnostics as lspFormatDiagnostics,
 } from "../../lsp.js";
 import { filterByFile, formatDiagnostics, parseTscOutput } from "../../lsp-legacy.js";
-import { checkReadBeforeEdit, refreshRead } from "../../read-tracker.js";
+import { checkReadBeforeEdit } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
 import { buildTool } from "../registry.js";
 import {
@@ -150,7 +150,7 @@ export const NotebookEditTool: Tool = buildTool({
 
     const mode = input.mode ?? "replace";
     try {
-      return withCheckpointedFileEdit(context.sessionId, filePath, (write): ToolResult => {
+      return withCheckpointedFileEdit(context, filePath, (write): ToolResult => {
         const statBefore = statMtimeMs(filePath);
         const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
         if (!gate.ok) return { content: "", error: gate.reason! };
@@ -243,8 +243,6 @@ export const NotebookEditTool: Tool = buildTool({
 
         const out = JSON.stringify(nb, null, 1) + "\n";
         write(out);
-        const after = statMtimeMs(filePath);
-        if (after !== undefined) refreshRead(context.sessionId, filePath, after);
 
         const rel = relForDisplay(filePath, context.workspaceRoot);
         recordChange(context.sessionId, rel, "modified", `notebook ${mode}`);

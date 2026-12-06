@@ -1,4 +1,9 @@
-import type { Message, ModelCaller, ModelConfig } from "../../types.js";
+import {
+  isCompleteTextFinishReason,
+  type Message,
+  type ModelCaller,
+  type ModelConfig,
+} from "../../types.js";
 import { combineAbortSignals } from "../../utils/cancellation.js";
 
 /** One bounded, tool-free handoff after the exploration budget is exhausted.
@@ -41,7 +46,7 @@ export async function collectPartialReport(
           if (event.type === "text_delta") text += event.delta;
           if (event.type === "tool_use" || event.type === "error") return "";
           if (event.type === "done") {
-            complete = ["stop", "end_turn", "completed", "end"].includes(event.finish_reason);
+            complete = isCompleteTextFinishReason(event.finish_reason);
           }
         }
         return complete ? text.trim() : "";

@@ -16,7 +16,13 @@
 // ============================================================
 
 import { displayLoopInput } from "../loop-runtime.js";
-import { isSyntheticUserMessage, type Message, type ToolExecutionResult } from "./../types.js";
+import {
+  isSyntheticUserMessage,
+  isToolResultError,
+  type Message,
+  type ToolExecutionResult,
+  type ToolResultMessage,
+} from "./../types.js";
 import type { TranscriptItem } from "./store.js";
 import { truncateVisual } from "./terminal-width.js";
 
@@ -49,9 +55,9 @@ function argDetail(argsJson: string): string {
 export function messagesToTranscript(messages: Message[]): ReplayItem[] {
   // Index tool results by their call id so each assistant tool_call can inline
   // the output it produced.
-  const toolResultById = new Map<string, string>();
+  const toolResultById = new Map<string, ToolResultMessage>();
   for (const m of messages) {
-    if (m.role === "tool") toolResultById.set(m.tool_call_id, m.content ?? "");
+    if (m.role === "tool") toolResultById.set(m.tool_call_id, m);
   }
 
   const items: ReplayItem[] = [];
@@ -82,15 +88,12 @@ export function messagesToTranscript(messages: Message[]): ReplayItem[] {
         for (const tc of m.tool_calls ?? []) {
           const name = tc.function.name;
           const detail = argDetail(tc.function.arguments);
-          const hasResult = toolResultById.has(tc.id);
-          // Review fix ("回放把失败工具调用渲染为成功"): error results are
-          // persisted wrapped in <tool_use_error>…</tool_use_error> (see
-          // agent-loop). Unwrap and mark isError so the replay shows the
-          // FAILED styling instead of a fake green "ok" tool call.
-          const raw = hasResult ? toolResultById.get(tc.id)! : "(no result recorded)";
-          const errorMatch =
-            raw.startsWith("<tool_use_error>") && raw.endsWith("</tool_use_error>");
-          const formatted = errorMatch
+          const saved = toolResultById.get(tc.id);
+          const raw = saved ? (saved.content ?? "") : "(no result recorded)";
+          const isError = saved && isToolResultError(saved);
+          const wrapped =
+            isError && raw.startsWith("<tool_use_error>") && raw.endsWith("</tool_use_error>");
+          const formatted = wrapped
             ? raw.slice("<tool_use_error>".length, -"</tool_use_error>".length)
             : raw;
           const result: ToolExecutionResult = {
@@ -100,7 +103,7 @@ export function messagesToTranscript(messages: Message[]): ReplayItem[] {
           };
           // Only flag errors — successful results keep their previous shape
           // (no isError key) so consumers snapshotting them see no diff.
-          if (errorMatch) result.isError = true;
+          if (isError) result.isError = true;
           items.push({ kind: "tool", name, detail, result } as ReplayItem);
         }
         break;

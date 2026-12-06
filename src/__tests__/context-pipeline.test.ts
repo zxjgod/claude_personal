@@ -215,6 +215,24 @@ describe("prepareCheapLayers orchestrator (M31)", () => {
 });
 
 describe("CollapseStore (M31 layer 4)", () => {
+  it("does not treat an old trimmed result as exact during eviction", () => {
+    const trimmed = applyToolResultBudget(pair("prior", 4000), {
+      maxTotalChars: 100,
+      keepRecent: 0,
+    });
+    expect(trimmed.changed).toBe(1);
+    const store = new CollapseStore();
+    const observed: Message[] = [];
+    const evicted = microcompact(trimmed.messages, {
+      keepRecentToolResults: 0,
+      store,
+      onCollapse: (message) => observed.push(message),
+    });
+    expect(evicted.changed).toBe(1);
+    expect(store.restore("prior")).toBeUndefined();
+    expect(observed).toEqual([]);
+  });
+
   it("stashes first write and restores it; ignores overwrites", () => {
     const store = new CollapseStore();
     store.collapse("a", "original");

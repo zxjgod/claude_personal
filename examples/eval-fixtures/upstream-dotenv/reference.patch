@@ -1,0 +1,179 @@
+diff --git a/README.md b/README.md
+index 251aada..2626319 100644
+--- a/README.md
++++ b/README.md
+@@ -163,6 +163,11 @@ $ DOTENV_CONFIG_<OPTION>=value node -r dotenv/config your_script.js
+ $ DOTENV_CONFIG_ENCODING=latin1 DOTENV_CONFIG_DEBUG=true node -r dotenv/config your_script.js dotenv_config_path=/custom/path/to/.env
+ ```
+ 
++To load only keys beginning with `APP_`, set `DOTENV_CONFIG_PREFIX=APP_` or pass `dotenv_config_prefix=APP_` after the script name. The command-line argument takes precedence, and `dotenv_config_prefix=` selects all keys.
++
++```bash
++node -r dotenv/config app.js dotenv_config_prefix=APP_
++```
+ ### Variable Expansion
+ 
+ You need to add the value of another variable in one of your variables? Use [dotenv-expand](https://github.com/motdotla/dotenv-expand).
+@@ -356,6 +361,14 @@ console.log(myObject) // values from .env
+ console.log(process.env) // this was not changed or written to
+ ```
+ 
++##### prefix
++
++By default dotenv loads all keys. Set `prefix` to select keys with a literal, case-sensitive prefix and retain their original names. An empty prefix also loads all keys. This option applies to `config`, `configDotenv`, and to the decrypted values when reading a vault.
++
++```js
++require('dotenv').config({ prefix: 'APP_' })
++```
++
+ ### Parse
+ 
+ The engine which parses the contents of your file containing environment
+@@ -369,6 +382,8 @@ const config = dotenv.parse(buf) // will return an object
+ console.log(typeof config, config) // object { BASIC : 'basic' }
+ ```
+ 
++Pass `parse(src, { prefix: 'APP_' })` to apply the same key selection while parsing a string or Buffer.
++
+ #### Options
+ 
+ ##### debug
+diff --git a/lib/cli-options.js b/lib/cli-options.js
+index b6e40db..9d726f5 100644
+--- a/lib/cli-options.js
++++ b/lib/cli-options.js
+@@ -1,9 +1,9 @@
+-const re = /^dotenv_config_(encoding|path|quiet|debug|override|DOTENV_KEY)=(.+)$/
++const re = /^dotenv_config_(encoding|path|quiet|debug|override|DOTENV_KEY|prefix)=(.*)$/
+ 
+ module.exports = function optionMatcher (args) {
+   const options = args.reduce(function (acc, cur) {
+     const matches = cur.match(re)
+-    if (matches) {
++    if (matches && (matches[2] || matches[1] === 'prefix')) {
+       acc[matches[1]] = matches[2]
+     }
+     return acc
+diff --git a/lib/env-options.js b/lib/env-options.js
+index 5dcee8a..2976298 100644
+--- a/lib/env-options.js
++++ b/lib/env-options.js
+@@ -25,4 +25,8 @@ if (process.env.DOTENV_CONFIG_DOTENV_KEY != null) {
+   options.DOTENV_KEY = process.env.DOTENV_CONFIG_DOTENV_KEY
+ }
+ 
++if (process.env.DOTENV_CONFIG_PREFIX != null) {
++  options.prefix = process.env.DOTENV_CONFIG_PREFIX
++}
++
+ module.exports = options
+diff --git a/lib/main.d.ts b/lib/main.d.ts
+index 82604e8..c822df5 100644
+--- a/lib/main.d.ts
++++ b/lib/main.d.ts
+@@ -2,6 +2,11 @@
+ /// <reference types="node" />
+ import type { URL } from 'url';
+ 
++export interface DotenvParseOptions {
++  /** Include keys that start with this literal, case-sensitive prefix. */
++  prefix?: string;
++}
++
+ export interface DotenvParseOutput {
+   [name: string]: string;
+ }
+@@ -12,13 +17,15 @@ export interface DotenvParseOutput {
+  * See https://dotenvx.com/docs
+  *
+  * @param src - contents to be parsed. example: `'DB_HOST=localhost'`
++ * @param options - optional key filtering
+  * @returns an object with keys and values based on `src`. example: `{ DB_HOST : 'localhost' }`
+  */
+ export function parse<T extends DotenvParseOutput = DotenvParseOutput>(
+-  src: string | Buffer
++  src: string | Buffer,
++  options?: DotenvParseOptions
+ ): T;
+ 
+-export interface DotenvConfigOptions {
++export interface DotenvConfigOptions extends DotenvParseOptions {
+   /**
+    * Default: `path.resolve(process.cwd(), '.env')`
+    *
+diff --git a/lib/main.js b/lib/main.js
+index 91cabe4..9424f0a 100644
+--- a/lib/main.js
++++ b/lib/main.js
+@@ -9,8 +9,9 @@ const version = packageJson.version
+ const LINE = /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/mg
+ 
+ // Parse src into an Object
+-function parse (src) {
++function parse (src, options) {
+   const obj = {}
++  const prefix = options && typeof options.prefix === 'string' ? options.prefix : ''
+ 
+   // Convert buffer to string
+   let lines = src.toString()
+@@ -21,6 +22,7 @@ function parse (src) {
+   let match
+   while ((match = LINE.exec(lines)) != null) {
+     const key = match[1]
++    if (!key.startsWith(prefix)) continue
+ 
+     // Default undefined or null to empty string
+     let value = (match[2] || '')
+@@ -52,7 +54,10 @@ function _parseVault (options) {
+ 
+   const vaultPath = _vaultPath(options)
+   options.path = vaultPath // parse .env.vault
+-  const result = DotenvModule.configDotenv(options)
++  const vaultOptions = typeof options.prefix === 'string' && options.prefix
++    ? { ...options, prefix: undefined, processEnv: {} }
++    : options
++  const result = DotenvModule.configDotenv(vaultOptions)
+   if (!result.parsed) {
+     const err = new Error(`MISSING_DATA: Cannot parse ${vaultPath} for an unknown reason`)
+     err.code = 'MISSING_DATA'
+@@ -87,7 +92,7 @@ function _parseVault (options) {
+   }
+ 
+   // Parse decrypted .env string
+-  return DotenvModule.parse(decrypted)
++  return DotenvModule.parse(decrypted, options)
+ }
+ 
+ function _warn (message) {
+@@ -241,7 +246,7 @@ function configDotenv (options) {
+   for (const path of optionPaths) {
+     try {
+       // Specifying an encoding returns a string instead of a buffer
+-      const parsed = DotenvModule.parse(fs.readFileSync(path, { encoding }))
++      const parsed = DotenvModule.parse(fs.readFileSync(path, { encoding }), options)
+ 
+       DotenvModule.populate(parsedAll, parsed, options)
+     } catch (e) {
+diff --git a/tests/test-prefix.js b/tests/test-prefix.js
+new file mode 100644
+index 0000000..7be61c0
+--- /dev/null
++++ b/tests/test-prefix.js
+@@ -0,0 +1,17 @@
++const assert = require('node:assert/strict')
++const path = require('node:path')
++const { test } = require('node:test')
++const dotenv = require('..')
++
++test('parse selects literal prefixes without changing key names', () => {
++  const src = Buffer.from('APP.KEY=available\nAPPXKEY=excluded\napp.KEY=other case')
++  assert.deepEqual(dotenv.parse(src, { prefix: 'APP.' }), { 'APP.KEY': 'available' })
++  assert.deepEqual(dotenv.parse(src, { prefix: '' }), dotenv.parse(src))
++})
++
++test('configDotenv filters before populating the target', () => {
++  const processEnv = {}
++  const result = dotenv.configDotenv({ path: path.join(__dirname, '.env'), prefix: 'BASI', processEnv })
++  assert.deepEqual(result.parsed, { BASIC: 'basic' })
++  assert.deepEqual(processEnv, { BASIC: 'basic' })
++})

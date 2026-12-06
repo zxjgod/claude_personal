@@ -3,7 +3,6 @@
 // ============================================================
 
 import { StringDecoder } from "node:string_decoder";
-import chalk from "chalk";
 import { z } from "zod";
 import { runWindowsSandbox } from "../../native-sandbox.js";
 import {
@@ -20,7 +19,11 @@ import { createContextJob, settleJob } from "../job-store.js";
 import { buildTool } from "../registry.js";
 import { getCwd, rememberCd } from "../session-cwd.js";
 import { bashCommandIsReadOnly } from "../utils/command.js";
-import { startOwnedShell } from "../utils/shell-supervisor.js";
+import {
+  foregroundShellResult,
+  startOwnedShell,
+  waitForShellExit,
+} from "../utils/shell-supervisor.js";
 
 const BashSchema = z.strictObject({
   command: z.string().describe("The CLI command to execute"),
@@ -73,7 +76,7 @@ export const BashTool: Tool = buildTool({
             error: "Session aborted; background command not started.",
             metadata: { aborted: true },
           }
-        : { content: "Command aborted.", metadata: { exitCode: -1, aborted: true } };
+        : { content: "Command aborted.", metadata: { exitCode: null, aborted: true } };
     }
     // P1: Validate command input
     const commandValidation = InputValidator.validateCommand(input.command);
@@ -129,8 +132,15 @@ export const BashTool: Tool = buildTool({
       // Abort wins over every other branch: the runner killed the host on the
       // signal, so code arrives null — without this check it would report
       // "sandbox could not be started" for a plain user interrupt.
-      if (context.abortSignal?.aborted)
-        return { content: "Command aborted.", metadata: { exitCode: -1, aborted: true } };
+      if (context.abortSignal?.aborted) {
+        invalidateToolWritableScopes(context);
+        return foregroundShellResult({ exitCode: result.code }, result.stdout, result.stderr, {
+          aborted: true,
+          timedOut: result.timedOut,
+          timeout,
+          truncated: result.truncated,
+        });
+      }
       // Timeout ALSO arrives with code null (the host was killed) — it must be
       // excluded from the refusal check, or the misleading "could not be
       // started" error shadows the timeout and the partial output is dropped.
@@ -153,14 +163,22 @@ export const BashTool: Tool = buildTool({
           : result.code !== 0
             ? `Command failed (exit code: ${result.code})`
             : undefined,
-        metadata: result.timedOut ? { exitCode: -1, timedOut: true } : { exitCode: result.code },
+        metadata: result.timedOut
+          ? { exitCode: result.code, timedOut: true }
+          : { exitCode: result.code },
       };
     }
 
     const abortSignal = context.abortSignal;
 
     // The supervisor owns both the shell and descendant output pipes even if the CLI dies.
-    const running = startOwnedShell({ command: input.command, args: [], cwd, shell: shellName() });
+    const running = startOwnedShell({
+      command: input.command,
+      args: [],
+      cwd,
+      shell: shellName(),
+      reportExit: true,
+    });
     if (!running)
       return { content: "", error: "Shell supervisor missing; rebuild or reinstall CCR." };
     const { child, killTree } = running;
@@ -211,16 +229,7 @@ export const BashTool: Tool = buildTool({
       }
     }
 
-    let spawnError = "";
-    const exitCode: number | null = await new Promise<number | null>((resolve) => {
-      child.on("error", (err) => {
-        spawnError = err.message;
-        resolve(-1);
-      });
-      // 'close' fires after stdio streams are closed (process tree killed),
-      // which is what we need so the captured stdout/stderr are complete.
-      child.on("close", (code) => resolve(code));
-    });
+    const exit = await waitForShellExit(child);
     // Flush an incomplete final UTF-8 sequence rather than silently dropping it.
     appendOutput(stdoutDecoder.end(), "stdout");
     appendOutput(stderrDecoder.end(), "stderr");
@@ -234,72 +243,15 @@ export const BashTool: Tool = buildTool({
     // parity with bash" while bash itself skipped it on the abort path).
     invalidateToolWritableScopes(context);
 
-    // Aborted (Ctrl+C) takes precedence over timeout.
-    if (aborted) {
-      return {
-        content: "Command aborted.",
-        metadata: { exitCode: -1, aborted: true },
-      };
-    }
-
-    let output = "";
-    if (stdout) output += stdout;
-    if (stderr) output += (output ? "\n" : "") + stderr;
-
-    // M30: no longer hard-slice at 30k here. Oversized output spills to disk at
-    // the agent-loop boundary (the model gets a preview + path; the UI keeps the
-    // full text). `outTruncated` now reflects only the 10MB in-memory guard
-    // above, which is genuine data loss the formatter should flag.
-    const outTruncated = truncated;
-
-    // timedOut is set by our killTree timer. We cannot rely on exitCode === null
-    // here: on Windows `taskkill /T /F` makes the shell exit with code 1 (a real
-    // number), so the kill is indistinguishable from a genuine non-zero exit by
-    // code alone. The explicit flag is the only reliable signal that WE killed it
-    // for running too long.
-    if (timedOut) {
-      const timeoutSecs = Math.round(timeout / 1000);
-      // No hand-embedded output slice here anymore: defaultFormatResult now
-      // keeps content alongside error (Top10 #4), so the FULL captured output
-      // reaches the model via `content` instead of a 500-char preview.
-      return {
-        content: output || `Command timed out after ${timeoutSecs}s`,
-        truncated: outTruncated,
-        error:
-          `Command timed out (${timeoutSecs}s)\n` +
-          chalk.gray(`   Hint: if this is expected, increase the timeout parameter`),
-        metadata: { exitCode: -1, timedOut: true },
-      };
-    }
-
-    // Non-zero exit code indicates command failure
-    if (exitCode !== null && exitCode !== 0) {
-      const truncatedNote = outTruncated
-        ? `\n${chalk.yellow("   ⚠️ output truncated (over 10MB limit)")}`
-        : "";
-      // `spawnError` is set when the child never spawned (ENOENT etc.) — surface
-      // the real reason rather than a bare "exit code: -1".
-      const spawnNote = spawnError ? `\n${chalk.gray("   Spawn failed:")} ${spawnError}` : "";
-      return {
-        content: output || spawnError || "(no output)",
-        truncated: outTruncated,
-        error:
-          `Command failed (exit code: ${exitCode})${truncatedNote}${spawnNote}\n` +
-          chalk.gray("   Hint: check the command syntax and arguments"),
-        metadata: { exitCode },
-      };
-    }
-
-    // M39: a successful `cd <dir>` sticks for the next bash call.
-    if (exitCode === 0) {
+    const result = foregroundShellResult(exit, stdout, stderr, {
+      aborted,
+      timedOut,
+      timeout,
+      truncated,
+    });
+    if (!result.error && !aborted && exit.exitCode === 0)
       rememberCd(context.sessionId, cwd, input.command);
-    }
-
-    return {
-      content: output || "(no output)",
-      truncated: outTruncated,
-      metadata: { exitCode },
-    };
+    return result;
   },
 });
 

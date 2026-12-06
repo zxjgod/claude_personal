@@ -7,9 +7,12 @@
 // ("tool message must follow tool_calls").
 // ============================================================
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { agentLoop } from "../agent-loop.js";
-import { autoCompact } from "../auto-compact.js";
+import { autoCompact, summarizeConversationRange } from "../auto-compact.js";
 import {
   applyToolResultBudget,
   collectToolResultArchives,
@@ -19,10 +22,12 @@ import {
   TOOL_RESULT_ARCHIVE_MARKER,
 } from "../context-pipeline.js";
 import { handleModelError, isFallbackableModelError } from "../error-recovery.js";
+import { RestoreContextTool } from "../tools/extended/restore-context.js";
 import {
   type Message,
   type ModelCaller,
   type ModelConfig,
+  STOP_REVIEW_INSTRUCTION,
   type StreamEvent,
   UNKNOWN_TOOL_OUTCOME,
 } from "../types.js";
@@ -32,6 +37,81 @@ const testConfig: ModelConfig = {
   model: "gpt-4o",
   apiKey: "test-key",
 };
+
+it("keeps a pending Stop directive and bounded exact evidence from its own task through compaction", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ccr-review-compact-"));
+  const user = (text: string): Message => ({ role: "user", content: [{ type: "text", text }] });
+  const batch = (id: string, content: string): Message[] => [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id, type: "function", function: { name: "read", arguments: "{}" } }],
+    },
+    { role: "tool", name: "read", tool_call_id: id, content },
+  ];
+  const reason = "Check original-proof and cite the full long-report before releasing.";
+  const legacy: Message = {
+    role: "user",
+    synthetic: true,
+    content: [
+      { type: "text", text: reason },
+      { type: "text", text: STOP_REVIEW_INSTRUCTION },
+    ],
+  };
+  const padding = Array.from({ length: 24 }, (_, i) => batch(`pad-${i}`, `noise ${i}`)).flat();
+  const original = `Begin\n${"a".repeat(67_000)}\nVerified ending`;
+  const history = (review: Message): Message[] => [
+    user("Old unrelated task"),
+    ...batch("old-secret", "Earlier task material"),
+    user("Current handoff"),
+    ...batch("original-proof", "verified text"),
+    ...batch("long-report", original),
+    { role: "assistant", content: "Rejected draft" },
+    review,
+    ...padding,
+  ];
+  const compact = (messages: Message[]) =>
+    autoCompact(messages, makeRecordingCaller([]), testConfig, undefined, undefined, {
+      workspaceRoot: root,
+      sessionId: "review",
+    });
+  try {
+    for (const review of [legacy, { ...legacy, stopReviewPending: true }]) {
+      const result = await compact(history(review));
+      expect(result).toContainEqual(review);
+      expect(result.find((m) => m.role === "tool" && m.tool_call_id === "original-proof")).toEqual(
+        batch("original-proof", "verified text")[1],
+      );
+      expect(result.some((m) => m.role === "tool" && m.tool_call_id === "old-secret")).toBe(false);
+      expect(collectToolResultArchives(result).map((a) => a.toolCallId)).toContain("long-report");
+      const page = await RestoreContextTool.call(
+        { tool_call_id: "long-report", offset: 67_005 },
+        {
+          workspaceRoot: root,
+          sessionId: "review",
+          permissionMode: "default",
+          getParentMessages: () => JSON.parse(JSON.stringify(result)),
+        },
+      );
+      expect(page.content).toContain("Verified ending");
+      expect(JSON.stringify(result)).not.toContain("a".repeat(15_000));
+      // Ten batches are already in the twenty-message tail.
+      expect(result.filter((m) => m.role === "tool").length).toBeLessThanOrEqual(10 + 8);
+    }
+    const accepted = await compact(history({ ...legacy, stopReviewPending: false }));
+    expect(JSON.stringify(accepted)).not.toContain(reason);
+    expect(collectToolResultArchives(accepted)).toEqual([]);
+    expect(accepted.some((m) => m.role === "tool" && m.tool_call_id === "original-proof")).toBe(
+      false,
+    );
+    const forgery = await compact(history({ ...legacy, synthetic: false }));
+    expect(forgery.some((m) => m.role === "tool" && m.tool_call_id === "original-proof")).toBe(
+      false,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 /**
  * A caller that records the messages it is asked to summarize/respond to,
@@ -480,6 +560,69 @@ describe("autoCompact failure safety", () => {
     );
   });
 
+  it("requires a completed text response before replacing or rewinding history", async () => {
+    const history = longHistory();
+    const original = structuredClone(history);
+    for (const reason of [
+      undefined,
+      "length",
+      "pause_turn",
+      "refusal",
+      "content_filter",
+      "tool_calls",
+    ]) {
+      const caller: ModelCaller = async function* () {
+        yield { type: "text_delta", delta: "The patch is ready." };
+        if (reason)
+          yield {
+            type: "done",
+            usage: { input_tokens: 3, output_tokens: 3 },
+            finish_reason: reason,
+          };
+      };
+      for (const summarize of [autoCompact, summarizeConversationRange]) {
+        await expect(summarize(history, caller, testConfig)).rejects.toThrow(/incomplete summary/i);
+      }
+    }
+    expect(history).toEqual(original);
+  });
+
+  it("accepts the text completion aliases used by third-party gateways", async () => {
+    const history = longHistory();
+    for (const reason of ["stop", "end_turn", "stop_sequence", "end", "completed"]) {
+      const caller: ModelCaller = async function* () {
+        yield { type: "text_delta", delta: "Verified handoff." };
+        yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: reason };
+      };
+      await expect(summarizeConversationRange(history, caller, testConfig)).resolves.toBe(
+        "Verified handoff.",
+      );
+    }
+  });
+
+  it("uses the original history on the main model when the fast summary hits the output limit", async () => {
+    const history = longHistory();
+    const captured: Message[][] = [];
+    const fastCaller: ModelCaller = async function* () {
+      yield { type: "text_delta", delta: "Discard this unfinished fast summary" };
+      yield { type: "done", usage: { input_tokens: 3, output_tokens: 3 }, finish_reason: "length" };
+    };
+    const compacted = await autoCompact(
+      history,
+      makeRecordingCaller(captured),
+      testConfig,
+      undefined,
+      {
+        callModel: fastCaller,
+        modelConfig: testConfig,
+      },
+    );
+    expect(captured).toHaveLength(1);
+    expect(captured[0][0]).toEqual(history[0]);
+    expect(JSON.stringify(captured)).not.toContain("unfinished fast summary");
+    expect(compacted[0]).toMatchObject({ role: "system", content: expect.stringContaining("ok") });
+  });
+
   it("keeps the original history when a later summary section fails", async () => {
     const requests: Message[][] = [];
     const caller: ModelCaller = async function* (messages) {
@@ -699,7 +842,7 @@ describe("context overflow — provider dialect coverage (Top10 #3)", () => {
     // Each failed section shrinks before retry and stays within the compaction attempt budget.
     expect(calls.length).toBeLessThanOrEqual(10);
     expect(calls.every(({ model }) => model === config.model)).toBe(true);
-    expect(calls.slice(1).every(({ length }, index) => length < calls[index]!.length)).toBe(true);
+    expect(calls.slice(1).every(({ length }, index) => length < calls[index]?.length)).toBe(true);
     expect(types).toContain("error");
     expect(types).not.toContain("done");
   });

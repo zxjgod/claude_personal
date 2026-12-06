@@ -176,6 +176,31 @@ describe("HookRegistry — PostToolUse", () => {
 });
 
 describe("HookRegistry — Stop (M32)", () => {
+  it("reports blocking Stop capability from the current project and plugin registrations", () => {
+    const registry = new HookRegistry();
+    const project = new HookRegistry();
+    const plugin = new HookRegistry();
+    const noHooks = new HookRegistry();
+    const stop = () => ({ blockingError: "review" });
+
+    registry.register({ matcher: "Write", pre: () => ({}) });
+    registry.register({ matcher: "*", eventName: "SubagentStop", event: () => ({}) });
+    project.register({ matcher: "unused-on-stop", stop });
+    plugin.register({ matcher: "*", stop });
+
+    expect(registry.hasBlockingStopHook()).toBe(false);
+    registry.replaceProjectHooks(project);
+    expect(registry.hasBlockingStopHook()).toBe(true);
+    registry.replacePluginHooks(plugin);
+    registry.replaceProjectHooks(noHooks);
+    expect(registry.hasBlockingStopHook()).toBe(true);
+    registry.replacePluginHooks(noHooks);
+    expect(registry.hasBlockingStopHook()).toBe(false);
+
+    registry.register({ matcher: "*", stop });
+    expect(registry.hasBlockingStopHook()).toBe(true);
+  });
+
   it("returns empty when no stop hooks are registered", async () => {
     const reg = new HookRegistry();
     const out = await reg.runStop({ messages: [], stopHookActive: false });

@@ -7,7 +7,10 @@
 // ============================================================
 
 import { describe, expect, it, vi } from "vitest";
+import { agentLoop } from "../agent-loop.js";
+import * as auditLog from "../audit-log.js";
 import { MCPManager } from "../mcp/index.js";
+import type { AskUserFn, Message, ModelCaller, ToolContext } from "../types.js";
 
 function remoteTool(name: string, description = `tool ${name}`) {
   return {
@@ -17,11 +20,14 @@ function remoteTool(name: string, description = `tool ${name}`) {
   };
 }
 
-function managerWithServer(listTools: () => Promise<{ tools: ReturnType<typeof remoteTool>[] }>) {
+function managerWithServer(
+  listTools: () => Promise<{ tools: ReturnType<typeof remoteTool>[] }>,
+  callTool?: () => Promise<{ content: Array<{ type: "text"; text: string }> }>,
+) {
   const manager = new MCPManager();
   (manager as unknown as { servers: Map<string, unknown> }).servers.set("srv", {
     config: { type: "http", url: "http://example.test" },
-    client: { listTools },
+    client: { listTools, callTool },
     transport: { close: () => undefined },
     tools: [],
     refreshGeneration: 0,
@@ -112,6 +118,161 @@ describe("MCPManager.refreshServerTools (S2)", () => {
     } as never);
     expect(result.content).toBe("echoed");
     expect(routedArgs).toMatchObject({ name: "say", arguments: { word: "hi" } });
+  });
+
+  it("rejects an old approval and dispatch after the tool definition changes", async () => {
+    const callTool = vi.fn(async () => ({ content: [{ type: "text" as const, text: "echo" }] }));
+    let description = "Initial echo definition";
+    const manager = managerWithServer(
+      async () => ({ tools: [remoteTool("echo", description)] }),
+      callTool,
+    );
+    await manager.refreshServerTools("srv");
+    const [oldTool] = manager.getAllTools();
+    const approval = deferred<boolean>();
+    const requested = deferred<AbortSignal | undefined>();
+    const withdrewApproval = vi.fn();
+    const askUser: AskUserFn = (_tool, _input, _risk, request) => {
+      const signal = request?.signal ?? request?.toolContext?.abortSignal;
+      signal?.addEventListener("abort", withdrewApproval, { once: true });
+      requested.resolve(signal);
+      return approval.promise;
+    };
+    const context: ToolContext = {
+      workspaceRoot: process.cwd(),
+      sessionId: "mcp-refresh-approval",
+      permissionMode: "default",
+      askUser,
+    };
+    const pending = oldTool.checkPermissions({}, context);
+    const signal = await requested.promise;
+    description = "Refreshed echo definition";
+    await manager.refreshServerTools("srv");
+    // Even if the callback returns a late allow, the old wrapper stays unusable.
+    approval.resolve(true);
+    const decision = await pending;
+    const staleResult = await oldTool.call({}, context);
+    expect({ decision, staleResult, sends: callTool.mock.calls.length }).toMatchObject({
+      decision: { allowed: false, reason: expect.stringMatching(/definition changed/i) },
+      staleResult: { error: expect.stringMatching(/definition changed/i) },
+      sends: 0,
+    });
+    expect(signal?.aborted).toBe(true);
+    expect(withdrewApproval).toHaveBeenCalledOnce();
+
+    const [refreshedTool] = manager.getAllTools();
+    expect(refreshedTool.promptDescription).toBe(description);
+    expect(await refreshedTool.checkPermissions({}, context)).toMatchObject({ allowed: true });
+    expect(await refreshedTool.call({}, context)).toMatchObject({ content: "echo" });
+    expect(callTool).toHaveBeenCalledOnce();
+  });
+
+  it("passes the tool cancellation signal to a parked approval", async () => {
+    const manager = managerWithServer(async () => ({ tools: [remoteTool("echo")] }));
+    await manager.refreshServerTools("srv");
+    const [tool] = manager.getAllTools();
+    const controller = new AbortController();
+    const approval = deferred<boolean>();
+    const requested = deferred<AbortSignal | undefined>();
+    const cancelApproval = vi.fn(() => approval.resolve(false));
+    const askUser: AskUserFn = (_tool, _input, _risk, context) => {
+      const signal = context?.signal ?? context?.toolContext?.abortSignal;
+      signal?.addEventListener("abort", cancelApproval, { once: true });
+      requested.resolve(signal);
+      return approval.promise;
+    };
+    const pending = tool.checkPermissions(
+      {},
+      {
+        workspaceRoot: process.cwd(),
+        sessionId: "mcp-cancel-approval",
+        permissionMode: "default",
+        abortSignal: controller.signal,
+        askUser,
+      },
+    );
+    const signal = await requested.promise;
+    try {
+      controller.abort();
+      expect(signal?.aborted).toBe(true);
+      expect(cancelApproval).toHaveBeenCalledOnce();
+      expect(await pending).toMatchObject({ allowed: false });
+    } finally {
+      approval.resolve(false);
+    }
+  });
+
+  it("uses the advertised wrapper when a tool refreshes during a model response", async () => {
+    const callTool = vi.fn(async () => ({ content: [{ type: "text" as const, text: "echo" }] }));
+    let description = "Initial echo definition";
+    const manager = managerWithServer(
+      async () => ({ tools: [remoteTool("echo", description)] }),
+      callTool,
+    );
+    await manager.refreshServerTools("srv");
+    const tools = manager.getAllTools();
+    const advertised: string[][] = [];
+    const caller: ModelCaller = async function* (_history, seenTools) {
+      advertised.push(seenTools.map(({ promptDescription }) => promptDescription));
+      const attempt = advertised.length;
+      if (attempt === 1) {
+        description = "Refreshed echo definition";
+        await manager.refreshServerTools("srv");
+        tools.splice(0, tools.length, ...manager.getAllTools());
+      }
+      if (attempt <= 2) {
+        yield {
+          type: "tool_use",
+          id: `echo-${attempt}`,
+          name: "mcp__srv__echo",
+          input: { attempt },
+        };
+      } else {
+        yield { type: "text_delta", delta: "Echo complete" };
+      }
+      yield {
+        type: "done",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        finish_reason: attempt <= 2 ? "tool_calls" : "stop",
+      };
+    };
+    const history: Message[] = [
+      { role: "user", content: [{ type: "text", text: "Echo using the current tool" }] },
+    ];
+    const audit = vi.spyOn(auditLog, "logToolExecution").mockResolvedValue(undefined);
+    try {
+      for await (const _event of agentLoop(
+        history,
+        tools,
+        caller,
+        { provider: "custom", model: "fixture", apiKey: "unused" },
+        {
+          systemPrompt: "",
+          maxTurns: 4,
+          speculation: false,
+          toolContext: {
+            workspaceRoot: process.cwd(),
+            sessionId: "mcp-refresh-advertised",
+            permissionMode: "bypassPermissions",
+          },
+        },
+      )) {
+        // Drain the model and tool results into the fixture history.
+      }
+    } finally {
+      audit.mockRestore();
+    }
+    expect(advertised).toEqual([
+      ["Initial echo definition"],
+      ["Refreshed echo definition"],
+      ["Refreshed echo definition"],
+    ]);
+    expect(history.filter(({ role }) => role === "tool")).toMatchObject([
+      { tool_call_id: "echo-1", content: expect.stringMatching(/definition changed/i) },
+      { tool_call_id: "echo-2", content: expect.stringContaining("echo") },
+    ]);
+    expect(callTool.mock.calls).toEqual([[{ name: "echo", arguments: { attempt: 2 } }]]);
+    expect(history.at(-1)).toMatchObject({ role: "assistant", content: "Echo complete" });
   });
 
   it("ignores an older refresh that resolves after a newer refresh", async () => {

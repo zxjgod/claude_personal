@@ -116,6 +116,17 @@ describe("permission policy", () => {
       expect(loadPersistentAlwaysAllow()).toEqual(new Set());
     });
 
+    it("keeps connection-bound MCP approvals out of persisted grants", () => {
+      const file = path.join(home, "permissions.json");
+      process.env.CCR_PERMISSION_STORE = file;
+      const local = "bash::git status";
+      const mcp = "mcp__test__probe::::previous-connection";
+      fs.writeFileSync(file, JSON.stringify([local, mcp]));
+      expect(loadPersistentAlwaysAllow()).toEqual(new Set([local]));
+      savePersistentAlwaysAllow(new Set([local, mcp]));
+      expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual([local]);
+    });
+
     it("saves into the user config dir, scoped per workspace", () => {
       savePersistentAlwaysAllow(new Set(["bash::git status"]));
       // User-level store exists, the workspace copy does not.

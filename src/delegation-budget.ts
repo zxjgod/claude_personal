@@ -9,6 +9,26 @@ export interface DelegationBudget {
   progressIntervalMs: number;
 }
 
+export const QUERY_DEADLINE_REACHED = "The query deadline has elapsed";
+
+/** Abort the active turn at the configured absolute cutoff. */
+export function armQueryDeadline(
+  controller: AbortController,
+  deadline: number | undefined,
+): (() => void) | undefined {
+  if (deadline === undefined) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const schedule = () => {
+    if (controller.signal.aborted) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) controller.abort(QUERY_DEADLINE_REACHED);
+    // Longer delays overflow Node's signed 32-bit timer interval.
+    else timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+  };
+  schedule();
+  return () => clearTimeout(timer);
+}
+
 function positive(value: string | undefined): number | undefined {
   if (value === undefined || value.trim() === "") return undefined;
   const parsed = Number(value);

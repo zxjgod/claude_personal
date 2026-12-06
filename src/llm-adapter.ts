@@ -28,8 +28,7 @@ import {
   modelMaxOutput,
 } from "./model-metadata.js";
 import { prepareMultimodalMessages } from "./multimodal.js";
-import { DEFAULT_MAX_RESULT_CHARS, truncateToolResult } from "./tools/truncation.js";
-import { resolveTool } from "./tools/utils/official-names.js";
+import { modelToolResultText } from "./tools/truncation.js";
 import type { Message, ModelCaller, ModelConfig, StreamEvent, Tool } from "./types.js";
 import { createStallController } from "./utils/cancellation.js";
 
@@ -74,19 +73,6 @@ const PROVIDER_CONFIGS: Record<string, { baseURL: string; defaultModel: string }
 export const PROVIDER_DEFAULTS = PROVIDER_CONFIGS;
 
 // --- Message Conversion (Internal → OpenAI) ---
-
-/**
- * Per-tool model-facing result cap. Looked up from the live tool set on every
- * call so Read's `maxResultSizeChars = Infinity` (never truncate a Read) is
- * honored — previously this resolved through a global registry handle that was
- * never assigned, so every tool silently fell back to the default cap.
- * Falls back to DEFAULT_MAX_RESULT_CHARS for unknown tools.
- */
-function getToolMaxChars(toolName: string, tools: Tool[]): number {
-  const tool = resolveTool(toolName, tools);
-  if (tool?.maxResultSizeChars) return tool.maxResultSizeChars;
-  return DEFAULT_MAX_RESULT_CHARS;
-}
 
 function convertToOpenAIMessage(
   msg: Message,
@@ -135,9 +121,7 @@ function convertToOpenAIMessage(
     case "tool": {
       // P0-1 Fix: truncate tool result at API-call time, not in message history.
       // The full result is preserved in messages[] for session snapshot / resume.
-      const maxChars = getToolMaxChars(msg.name ?? "", tools);
-      const truncated = truncateToolResult(msg.content, maxChars);
-      const apiContent = truncated.truncated ? truncated.preview : msg.content;
+      const apiContent = modelToolResultText(msg, tools);
       return {
         role: "tool",
         tool_call_id: msg.tool_call_id,
@@ -209,6 +193,7 @@ async function* openAICompatibleCaller(
   // generations at 5:00). The chunk loop rearms the timer per event. The
   // OpenAI SDK forwards `signal` to fetch, aborting the in-flight request.
   const STREAM_STALL_TIMEOUT_MS = 5 * 60 * 1000;
+  const USAGE_TRAILER_TIMEOUT_MS = 2_000;
   const combined = createStallController(abortSignal, STREAM_STALL_TIMEOUT_MS);
   const combinedSignal = combined.signal;
   let finishReason: string | undefined;
@@ -243,13 +228,18 @@ async function* openAICompatibleCaller(
     const emitToolCalls = function* (): Generator<StreamEvent> {
       if (toolCallsEmitted) return;
       toolCallsEmitted = true;
-      for (const [, buf] of toolCallBuffers) {
+      for (const [, buf] of [...toolCallBuffers].sort(([a], [b]) => a - b)) {
         try {
-          // Review fix: providers omit/zero-stream the arguments field for
-          // zero-parameter tools — "" is a legitimate empty input, not
-          // malformed JSON.
+          // Some gateways omit arguments for a completed zero-parameter call.
+          // At the output limit the name alone can be the start of a call.
           const raw = buf.arguments.trim();
+          if (!raw && finishReason === "length") continue;
           const input = raw === "" ? {} : JSON.parse(raw);
+          if (
+            finishReason === "length" &&
+            (!input || typeof input !== "object" || Array.isArray(input))
+          )
+            continue;
           yield { type: "tool_use", id: buf.id, name: buf.name, input };
         } catch {
           // A truncated stream (finish_reason === "length") leaves tool-call
@@ -272,8 +262,8 @@ async function* openAICompatibleCaller(
     };
 
     for await (const chunk of stream) {
-      combined.touch(); // stall watchdog: any stream activity rearms the timer
       if (abortSignal?.aborted) break;
+      if (!finishReason) combined.touch();
       // Usage may arrive with the terminal chunk or in its own trailer.
       // OpenAI's prompt_tokens includes cached tokens; the breakdown is additional.
       if (
@@ -331,6 +321,9 @@ async function* openAICompatibleCaller(
       // Confirm tool calls at the finish boundary and allow a usage trailer.
       if (chunk.choices[0]?.finish_reason) {
         finishReason = chunk.choices[0].finish_reason;
+        // Keep a fixed window for usage once output is confirmed. Empty chunks
+        // from an open connection must not extend this wait.
+        if (!usage) combined.touch(USAGE_TRAILER_TIMEOUT_MS);
         yield* emitToolCalls();
         if (usage) break;
       }

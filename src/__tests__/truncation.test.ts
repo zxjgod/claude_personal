@@ -6,8 +6,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { BashTool } from "../tools/core/bash.js";
+import { RestoreContextTool } from "../tools/extended/restore-context.js";
 import {
   DEFAULT_MAX_RESULT_CHARS,
+  modelToolResultText,
   SPILL_DIR,
   spillIfLarge,
   spillToolResultPreview,
@@ -29,6 +32,31 @@ describe("spillIfLarge (M30)", () => {
     workspaceRoot,
     sessionId: "sess1",
     ...extra,
+  });
+
+  it("preserves the raw failure alongside the original and only offers enabled recovery", () => {
+    const evidence = "not ok 22 - account is preserved\n  expected: 初期値\n  actual: 0";
+    const content = `<tool_use_error>${"p".repeat(15_000)}\nnot ok 21 - optional # TODO\n${".".repeat(10_000)}\n${evidence}\n${".".repeat(12_000)}</tool_use_error>`;
+    const result = {
+      role: "tool",
+      tool_call_id: "call_1",
+      name: "Bash",
+      content,
+      isError: true,
+    } as const;
+    const diagnostic = modelToolResultText(result, [BashTool]);
+    expect(diagnostic).toContain(evidence);
+    expect(diagnostic).not.toContain("RestoreContext");
+    expect(diagnostic.length).toBeLessThan(17_000);
+    expect(modelToolResultText(result, [BashTool, RestoreContextTool])).toContain("RestoreContext");
+    expect(
+      modelToolResultText({ ...result, outputPending: true }, [BashTool, RestoreContextTool]),
+    ).not.toContain("RestoreContext");
+    expect(modelToolResultText({ ...result, isError: false }, [BashTool])).not.toContain(evidence);
+    expect(modelToolResultText({ ...result, name: "Other" }, [BashTool])).not.toContain(evidence);
+    const archive = spillToolResultPreview(content, opts({ maxChars: 2048, isError: true }));
+    expect(archive?.preview).toContain(evidence);
+    expect(fs.readFileSync(archive!.path, "utf8")).toBe(content);
   });
 
   it("returns content unchanged when under the budget", () => {

@@ -1,9 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render } from "ink-testing-library";
+import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createInteractiveToolCheckpoint } from "../cli-session.js";
 import { registerCustomCommand, resetCustomCommands } from "../commands.js";
+import { PersistenceManager } from "../persistence.js";
+import { WriteTool } from "../tools/core/write.js";
 import { clearJobs, createJob, settleJob } from "../tools/job-store.js";
 import { resetNotifications } from "../tools/notifications.js";
 import { Root, type TuiDeps } from "../tui/run.js";
@@ -98,6 +102,122 @@ async function submit(view: ReturnType<typeof render>, value: string): Promise<v
 }
 
 describe("Root submission ownership", () => {
+  it.each([
+    "before",
+    "after",
+    "exit during save",
+  ] as const)("exits with the last durable checkpoint (%s)", async (phase) => {
+    const persistence = new PersistenceManager(workspaceRoot);
+    const first = join(workspaceRoot, "draft.txt");
+    const second = join(workspaceRoot, "followup.txt");
+    let emitTools!: () => void;
+    const modelGate = new Promise<void>((resolve) => (emitTools = resolve));
+    let releaseCheckpoint!: () => void;
+    const exitGate = new Promise<void>((resolve) => (releaseCheckpoint = resolve));
+    let checkpointInFlight = false;
+    let calls = 0;
+    const { deps, messages } = makeDeps(async function* () {
+      if (++calls === 1) {
+        await modelGate;
+        for (const file of [first, second]) {
+          yield {
+            type: "tool_use",
+            id: file === first ? "first-write" : "second-write",
+            name: "Write",
+            input: { file_path: file, content: "saved draft" },
+          };
+        }
+      }
+      yield {
+        type: "done",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        finish_reason: calls === 1 ? "tool_calls" : "stop",
+      };
+    });
+    const id = deps.sessionId;
+    deps.tools = [WriteTool];
+    deps.permissionMode = "bypassPermissions";
+    deps.onSave = (taskState) => persistence.save(id, messages, { taskState });
+    deps.toolCheckpoint = createInteractiveToolCheckpoint({ persistence, session: { id } });
+    const save = persistence.save.bind(persistence);
+    const saveSpy = vi
+      .spyOn(persistence, "save")
+      .mockImplementation(async (sid, snapshot, opts) => {
+        const outcome = snapshot.find(
+          (message) => message.role === "tool" && message.tool_call_id === "first-write",
+        );
+        if (
+          opts?.requireLock &&
+          outcome?.role === "tool" &&
+          (outcome.outcomeUnknown === true) === (phase === "before")
+        ) {
+          if (phase === "exit during save") {
+            checkpointInFlight = true;
+            await exitGate;
+          }
+          throw new Error("ENOSPC: fixture checkpoint write failed");
+        }
+        await save(sid, snapshot, opts);
+      });
+    let exited = false;
+    const store = new TuiStore("openai/test-model", { permissionMode: "bypassPermissions" });
+    function ExitProbe() {
+      useEffect(
+        () => () => {
+          exited = true;
+        },
+        [],
+      );
+      return <Root store={store} deps={deps} />;
+    }
+    const view = render(<ExitProbe />);
+    const processExit =
+      phase === "exit during save"
+        ? vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+        : undefined;
+    try {
+      await submit(view, "Write the draft and a follow-up");
+      await waitFor(() => expect(calls).toBe(1));
+      await submit(view, "!echo queued input");
+      await waitFor(() => expect(store.getSnapshot().queuedInputs).toBe(1));
+      emitTools();
+      if (processExit) {
+        await waitFor(() => expect(checkpointInFlight).toBe(true));
+        await submit(view, "/exit");
+        await waitFor(() => expect(processExit).toHaveBeenCalledWith(0));
+        expect(saveSpy.mock.calls.at(-1)?.[2]).toMatchObject({ requireLock: true });
+        releaseCheckpoint();
+      }
+      await waitFor(() => expect(exited).toBe(true));
+      expect(deps.toolCheckpoint.failure?.message).toContain("ENOSPC");
+      expect(saveSpy.mock.calls.at(-1)?.[2]).toMatchObject({ requireLock: true });
+      expect(calls).toBe(1);
+      expect(store.getSnapshot().queuedInputs).toBe(1);
+      if (phase === "before") expect(existsSync(first)).toBe(false);
+      else expect(readFileSync(first, "utf8")).toBe("saved draft");
+      expect(existsSync(second)).toBe(false);
+      const saved = await new PersistenceManager(workspaceRoot).load(id);
+      expect(
+        saved?.messages
+          .filter((message) => message.role === "tool")
+          .map((message) => [message.tool_call_id, message.outcomeUnknown]),
+      ).toEqual(
+        phase === "before"
+          ? []
+          : [
+              ["first-write", true],
+              ["second-write", true],
+            ],
+      );
+    } finally {
+      emitTools();
+      releaseCheckpoint();
+      view.unmount();
+      store.cancelOverlays();
+      processExit?.mockRestore();
+    }
+  });
+
   it("waits for background cleanup before saving and exiting the TUI", async () => {
     const events: string[] = [];
     let release!: () => void;

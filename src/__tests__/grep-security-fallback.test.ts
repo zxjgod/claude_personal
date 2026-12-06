@@ -19,7 +19,26 @@ const context = {
 };
 afterEach(() => fs.rmSync(fixture, { recursive: true, force: true }));
 
+it("fallback reports every match in UTF-16 coordinates with correct paging", async () => {
+  fs.mkdirSync(workspace, { recursive: true });
+  const file = path.join(workspace, "located.txt");
+  fs.writeFileSync(file, "😀中 first 😀 then 😀\n");
+  const located = await GrepTool.call(
+    { pattern: "😀", output_mode: "positions", offset: 1, head_limit: 1, path: file },
+    context,
+  );
+  expect(located.error).toBeUndefined();
+  expect(JSON.parse(located.content)).toEqual({
+    file_path: fs.realpathSync.native(file),
+    line: 1,
+    column: "😀中 first ".length + 1,
+    match: "😀",
+  });
+  expect(located.truncated).toBe(true);
+});
+
 it("fallback rejects secrets and glob traversal while preserving valid searches", async () => {
+  fs.mkdirSync(workspace, { recursive: true });
   fs.writeFileSync(path.join(workspace, "public.txt"), "PROBE=PUBLIC");
   fs.writeFileSync(path.join(workspace, "credentials.json"), "PROBE=SECRET");
   fs.writeFileSync(path.join(fixture, "outside.txt"), "PROBE=OUTSIDE");

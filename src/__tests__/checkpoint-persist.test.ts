@@ -15,6 +15,7 @@ import {
   __clearCheckpointMemoryForTests,
   beginUserTurn,
   listTurns,
+  previewRestore,
   resetCheckpoints,
   restoreToTurn,
   setCheckpointWorkspaceRootResolver,
@@ -93,6 +94,68 @@ describe("checkpoint persistence (C8)", () => {
     restoreToTurn("sess-p", t1);
     expect(fs.readFileSync(file, "utf-8")).toBe("original");
   });
+
+  it("compares and restores original bytes after hydrating a saved turn boundary", () => {
+    const file = path.join(root, "binary.dat");
+    const session = "sess-binary-boundary";
+    const original = Buffer.from([0x80, 0x00, 0xff, 0x0d, 0x0a]);
+    const boundary = Buffer.from([0x81, 0x00, 0xfe, 0x0d, 0x0a]);
+    const current = Buffer.from([0x82, 0x00, 0xfd, 0x0d, 0x0a]);
+    expect(current.toString("utf8")).toBe(boundary.toString("utf8"));
+
+    fs.writeFileSync(file, original);
+    const firstTurn = beginUserTurn(session);
+    shadowBeforeWrite(session, file);
+    fs.writeFileSync(file, boundary);
+    const nextTurn = beginUserTurn(session);
+
+    __clearCheckpointMemoryForTests();
+    expect(previewRestore(session, nextTurn)).toEqual({ available: true, files: [] });
+    fs.writeFileSync(file, current);
+    expect(previewRestore(session, nextTurn)).toEqual({ available: true, files: [file] });
+    expect(restoreToTurn(session, nextTurn).restored).toEqual([file]);
+    expect(fs.readFileSync(file)).toEqual(boundary);
+
+    __clearCheckpointMemoryForTests();
+    expect(restoreToTurn(session, firstTurn).restored).toEqual([file]);
+    expect(fs.readFileSync(file)).toEqual(original);
+  });
+
+  it("reports a conflict for different legacy hard link snapshots", () => {
+    const first = path.join(root, "legacy-a.txt");
+    const alias = path.join(root, "legacy-b.txt");
+    const session = "sess-legacy-hardlink-conflict";
+    const current = Buffer.from("second edit");
+    fs.writeFileSync(first, "original");
+    fs.linkSync(first, alias);
+    const { dev, ino, nlink } = fs.statSync(first, { bigint: true });
+
+    const firstTurn = beginUserTurn(session);
+    shadowBeforeWrite(session, first);
+    fs.writeFileSync(first, "first edit");
+    const secondTurn = beginUserTurn(session);
+    shadowBeforeWrite(session, alias);
+    fs.writeFileSync(alias, current);
+
+    __clearCheckpointMemoryForTests();
+    expect(previewRestore(session, firstTurn)).toEqual({ available: false, files: [] });
+    expect(restoreToTurn(session, firstTurn)).toEqual({
+      restored: [],
+      deleted: [],
+      failures: expect.arrayContaining(
+        [first, alias].map((path) => ({
+          path,
+          error: "File shares a hard link with a different checkpoint version.",
+        })),
+      ),
+    });
+    for (const file of [first, alias]) {
+      expect(fs.readFileSync(file)).toEqual(current);
+      expect(fs.statSync(file, { bigint: true })).toMatchObject({ dev, ino, nlink });
+    }
+    expect(listTurns(session).map(({ turn }) => turn)).toEqual([firstTurn, secondTurn]);
+  });
+
   it("keeps old blobs reachable when the tool workspace changes and old turns leave memory", () => {
     const secondRoot = path.join(root, "second");
     fs.mkdirSync(secondRoot);

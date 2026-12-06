@@ -9,15 +9,20 @@ import * as path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { agentLoop } from "../agent-loop.js";
-import { anthropicCaller } from "../anthropic-adapter.js";
+import { anthropicCaller, formatSystemForAnthropic } from "../anthropic-adapter.js";
+import { withEffortInstruction } from "../effort.js";
+import { HookRegistry } from "../hooks.js";
 import { createModelCaller } from "../llm-adapter.js";
 import { describeModelError, type ModelErrorDiagnostic } from "../model-error-diagnostics.js";
+import { DYNAMIC_BOUNDARY } from "../system-prompt.js";
 import { WriteTool } from "../tools/core/write.js";
 import { createJob, settleJob } from "../tools/job-store.js";
 import { drainNotifications, resetNotifications } from "../tools/notifications.js";
 import { buildTool } from "../tools/registry.js";
 import { SPILL_DIR } from "../tools/truncation.js";
 import type { LoopEvent, Message, ModelCaller, ModelConfig, StreamEvent, Tool } from "../types.js";
+import { isUnknownToolOutcome, UNKNOWN_TOOL_OUTCOME } from "../types.js";
+import { cancelReason } from "../utils/cancellation.js";
 
 function makeMockCaller(responses: StreamEvent[][]): ModelCaller {
   let callIndex = 0;
@@ -52,6 +57,7 @@ describe("agentLoop", () => {
   it.each([
     "socket failure",
     "premature EOF",
+    "SSE overload",
     "open socket after message_stop",
   ])("settles a real Anthropic stream after %s", async (mode) => {
     let requests = 0;
@@ -63,7 +69,13 @@ describe("agentLoop", () => {
         if (mode === "socket failure") request.socket.destroy();
         else {
           response.writeHead(200, { "content-type": "text/event-stream" });
-          response.end(opening);
+          const overload = [
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Incomplete response"}}',
+            'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+            "",
+          ].join("\n\n");
+          response.end(opening + (mode === "SSE overload" ? overload : ""));
         }
         return;
       }
@@ -84,9 +96,10 @@ describe("agentLoop", () => {
     const retries: Array<{ attempt: number; error: { name: string; category: string } }> = [];
     try {
       const address = server.address() as { port: number };
+      const history = messages("recover the connection");
       const result = await drain(
         agentLoop(
-          messages("recover the connection"),
+          history,
           [],
           anthropicCaller,
           {
@@ -104,7 +117,10 @@ describe("agentLoop", () => {
           },
         ),
       );
-      expect(result.terminal.reason).toBe("completed");
+      expect(
+        result.terminal.reason,
+        JSON.stringify(describeModelError(result.terminal.error)),
+      ).toBe("completed");
       if (mode === "open socket after message_stop") {
         expect(requests).toBe(1);
         expect(retries).toEqual([]);
@@ -120,8 +136,17 @@ describe("agentLoop", () => {
                   category: "reset",
                   cause: { name: "TypeError", cause: { code: "UND_ERR_SOCKET" } },
                 }
-              : { code: "ERR_MODEL_STREAM_INCOMPLETE", category: "connection" },
+              : mode === "SSE overload"
+                ? { category: "server", message: expect.stringContaining("Overloaded") }
+                : { code: "ERR_MODEL_STREAM_INCOMPLETE", category: "connection" },
         });
+      }
+      if (mode === "SSE overload") {
+        expect(result.events).toContainEqual({ type: "text_delta", delta: "Incomplete response" });
+        expect(result.events).toContainEqual({ type: "model_retry" });
+        expect(history.filter(({ role }) => role === "assistant")).toEqual([
+          expect.objectContaining({ content: "recovered" }),
+        ]);
       }
       expect(
         result.events.some((event) => event.type === "text_delta" && event.delta === "recovered"),
@@ -135,11 +160,13 @@ describe("agentLoop", () => {
   it.each([
     "clean EOF",
     "socket reset",
-  ])("recovers a truncated OpenAI-compatible stream after %s", async (mode) => {
+    "open usage tail",
+  ])("settles confirmed OpenAI-compatible responses and recovers incomplete ones after %s", async (mode) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-incomplete-model-stream-"));
     const confirmed = path.join(root, "confirmed.txt");
     const unconfirmed = path.join(root, "unconfirmed.txt");
     const requests: string[] = [];
+    const closedTails: number[] = [];
     let socketToClose: http.ServerResponse | undefined;
     const server = http.createServer(async (request, response) => {
       let body = "";
@@ -174,8 +201,22 @@ describe("agentLoop", () => {
       if (mode === "socket reset" && attempt <= 2) {
         socketToClose = response;
         if (attempt === 1) response.write(frame({}, "tool_calls"));
+      } else if (mode === "open usage tail" && attempt !== 2) {
+        response.write(frame({}, attempt === 1 ? "tool_calls" : "stop"));
+        const heartbeat = setInterval(
+          () => response.write('data: {"choices":[],"usage":null}\n\n'),
+          50,
+        );
+        response.once("close", () => {
+          clearInterval(heartbeat);
+          closedTails.push(attempt);
+        });
       } else {
-        response.end(attempt === 2 ? "" : frame({}, attempt === 1 ? "tool_calls" : "stop"));
+        const usage =
+          mode === "clean EOF" && attempt === 3
+            ? 'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}\n\n'
+            : "";
+        response.end(attempt === 2 ? "" : frame({}, attempt === 1 ? "tool_calls" : "stop") + usage);
       }
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -190,8 +231,9 @@ describe("agentLoop", () => {
       const retries: ModelErrorDiagnostic[] = [];
       const result = await drain(
         agentLoop(history, [WriteTool], createModelCaller(config), config, {
-          systemPrompt: "",
-          maxTurns: 3,
+          systemPrompt: "Stable instructions.",
+          maxTurns: 2,
+          abortSignal: AbortSignal.timeout(10_000),
           onModelRetry: (info) => retries.push(info.error),
           toolContext: {
             workspaceRoot: root,
@@ -217,6 +259,17 @@ describe("agentLoop", () => {
         }),
       ).toBe("completed");
       expect(requests).toHaveLength(3);
+      const prompts: string[] = requests.map((body) => JSON.parse(body).messages[0].content);
+      expect(prompts[0]).toContain("2 model turns remain, including this turn.");
+      expect(prompts[0]).toContain("verification");
+      expect(prompts[1]).toContain("1 model turn remains, including this turn.");
+      expect(prompts[1]).toContain("no further model turn");
+      expect(prompts[2]).toBe(prompts[1]);
+      const stablePrefix = prompts[0].split(DYNAMIC_BOUNDARY)[0];
+      expect(stablePrefix).toContain("Stable instructions.");
+      expect(stablePrefix).not.toContain("[MODEL TURN BUDGET]");
+      expect(prompts[1].split(DYNAMIC_BOUNDARY)[0]).toBe(stablePrefix);
+      expect(JSON.stringify(history)).not.toContain("[MODEL TURN BUDGET]");
       expect(fs.readFileSync(confirmed, "utf8")).toBe("saved");
       expect(fs.existsSync(unconfirmed)).toBe(false);
       expect(retries).toHaveLength(1);
@@ -226,6 +279,15 @@ describe("agentLoop", () => {
           : { code: "ERR_MODEL_STREAM_INCOMPLETE" },
       );
       expect(result.events.find((event) => event.type === "usage")?.usageIncomplete).toBe(true);
+      const finalUsage = result.events.filter((event) => event.type === "usage").at(-1);
+      if (mode === "clean EOF") {
+        expect(finalUsage).toMatchObject({ usage: { input_tokens: 12, output_tokens: 4 } });
+        expect(finalUsage?.usageIncomplete).toBeUndefined();
+      }
+      if (mode === "open usage tail") {
+        expect(finalUsage?.usageIncomplete).toBe(true);
+        await expect.poll(() => closedTails).toEqual([1, 3]);
+      }
       expect(requests.at(-1)).toContain("confirmed-write");
       expect(requests.at(-1)).not.toContain("unconfirmed-write");
       expect(
@@ -258,7 +320,8 @@ describe("agentLoop", () => {
       formatResult: (result) => result.content,
       checkPermissions: async () => ({ allowed: true }),
     };
-    const caller: ModelCaller = async function* () {
+    const caller: ModelCaller = async function* (_messages, _tools, systemPrompt) {
+      expect(systemPrompt).not.toContain("[MODEL TURN BUDGET]");
       callCount++;
       if (callCount <= 51) {
         yield { type: "tool_use", id: `read-${callCount}`, name: "read", input: {} };
@@ -321,6 +384,7 @@ describe("agentLoop", () => {
         (message) =>
           message.role === "tool" &&
           typeof message.content === "string" &&
+          message.outcomeUnknown === true &&
           message.content.includes("Tool call timed out"),
       );
       if (!sawTimeoutResult) {
@@ -521,7 +585,7 @@ describe("agentLoop", () => {
     // Two parallel-safe tools. The first resolves slowly, the second fast,
     // so the fast one's tool_result must arrive first (completion order),
     // while the batch tool_results stays in call order.
-    const makeTool = (name: string, delay: number): Tool => ({
+    const makeTool = (name: string, ready: Promise<void>): Tool => ({
       name,
       description: name,
       promptDescription: name,
@@ -530,15 +594,21 @@ describe("agentLoop", () => {
       isReadOnly: () => true,
       isConcurrencySafe: () => true,
       call: async () => {
-        await new Promise((r) => setTimeout(r, delay));
+        await ready;
         return { content: `${name} done` };
       },
       formatResult: (r) => r.content,
       checkPermissions: async () => ({ allowed: true }),
     });
 
-    const slow = makeTool("slow", 30);
-    const fast = makeTool("fast", 1);
+    let releaseSlow!: () => void;
+    const slow = makeTool(
+      "slow",
+      new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      }),
+    );
+    const fast = makeTool("fast", Promise.resolve());
 
     const caller = makeMockCaller([
       [
@@ -563,11 +633,25 @@ describe("agentLoop", () => {
     const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "go" }] }];
 
     const events: any[] = [];
+    let saved: Message[] = [];
     for await (const event of agentLoop(messages, [slow, fast], caller, testConfig, {
       systemPrompt: "x",
       maxTurns: 5,
+      speculation: false,
+      saveToolBatchProgress: async (snapshot) => {
+        saved = snapshot;
+      },
     })) {
       events.push(event);
+      if (event.type === "tool_result" && event.id === "call_fast") {
+        releaseSlow();
+        expect(
+          saved.find((message) => message.role === "tool" && message.tool_call_id === "call_fast"),
+        ).toMatchObject({ content: "fast done", isError: false });
+        expect(
+          saved.find((message) => message.role === "tool" && message.tool_call_id === "call_slow"),
+        ).toMatchObject({ outcomeUnknown: true, isError: true });
+      }
     }
 
     const streamed = events.filter((e) => e.type === "tool_result");
@@ -579,6 +663,229 @@ describe("agentLoop", () => {
     // The batch event still arrives once, in original call order.
     const batch = events.find((e) => e.type === "tool_results");
     expect(batch.results.map((r: any) => r.toolName)).toEqual(["slow", "fast"]);
+  });
+
+  it("coalesces a settled parallel read batch before streaming durable results", async () => {
+    const inputs = ["schema", "resolver", "cli", "readme", "tests"];
+    let started = 0;
+    let releaseReads!: () => void;
+    const allReadsStarted = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+    const read = buildTool({
+      name: "inspect",
+      description: "Read a project file",
+      promptDescription: "Read one of the project files",
+      schema: z.object({ file: z.string() }),
+      isReadOnly: true,
+      isConcurrencySafe: true,
+      async call({ file }) {
+        if (++started === inputs.length) releaseReads();
+        await allReadsStarted;
+        return { content: `content of ${file}` };
+      },
+    });
+    const caller = makeMockCaller([
+      [
+        ...inputs.map(
+          (file): StreamEvent => ({
+            type: "tool_use",
+            id: file,
+            name: read.name,
+            input: { file },
+          }),
+        ),
+        { type: "done", finish_reason: "tool_calls", usage: { input_tokens: 1, output_tokens: 1 } },
+      ],
+      [{ type: "done", finish_reason: "stop", usage: { input_tokens: 1, output_tokens: 1 } }],
+    ]);
+    const history: Message[] = [
+      { role: "user", content: [{ type: "text", text: "Inspect the project files" }] },
+    ];
+    const snapshots: string[][] = [];
+    const emitted: string[] = [];
+    for await (const event of agentLoop(history, [read], caller, testConfig, {
+      systemPrompt: "x",
+      speculation: false,
+      saveToolBatchProgress: async (snapshot) => {
+        snapshots.push(
+          snapshot.flatMap((message) =>
+            message.role === "tool" && !message.outcomeUnknown ? [message.tool_call_id] : [],
+          ),
+        );
+      },
+    })) {
+      if (event.type !== "tool_result") continue;
+      expect(snapshots.at(-1)).toContain(event.id);
+      emitted.push(event.id);
+    }
+    expect(emitted.sort()).toEqual([...inputs].sort());
+    expect(snapshots).toEqual([[], inputs]);
+    expect(
+      history.flatMap((message) => (message.role === "tool" ? [message.tool_call_id] : [])),
+    ).toEqual(inputs);
+  });
+
+  it.each([
+    { boundary: "before execution", failure: 1, required: true as const },
+    { boundary: "after execution", failure: 2, required: true as const },
+    { boundary: "during ordinary cancellation", failure: 2, required: undefined },
+  ])("stops tool work when a checkpoint fails $boundary", async ({ failure, required }) => {
+    const worker = new AbortController();
+    const list = vi.fn(async () => ({ content: "src/feature.ts" }));
+    const read = vi.fn(async () => ({ content: "source" }));
+    const mutate = vi.fn(async () => ({ content: "wrote revision" }));
+    const preRead = vi.fn();
+    const hooks = new HookRegistry();
+    hooks.register({ matcher: "Read", pre: preRead });
+    const define = (name: string, call: typeof list, readOnly: boolean) =>
+      buildTool({
+        name,
+        description: name,
+        promptDescription: name,
+        schema: z.object({}),
+        isReadOnly: readOnly,
+        isConcurrencySafe: readOnly,
+        requiresApproval: false,
+        call,
+      });
+    const caller: ModelCaller = vi.fn(async function* () {
+      yield { type: "tool_use", id: "list", name: "glob", input: {} } as const;
+      yield { type: "tool_use", id: "mutation", name: "revise", input: {} } as const;
+      // A provider can keep streaming after issuing a complete tool block.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      yield {
+        type: "done",
+        finish_reason: "tool_calls",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      } as const;
+    });
+    const saved: Message[][] = [];
+    const save = vi.fn(async (snapshot: Message[]) => {
+      if (save.mock.calls.length === failure) {
+        worker.abort("Tool batch checkpoint failed");
+        throw new Error("ENOSPC");
+      }
+      saved.push(snapshot);
+    });
+
+    const result = await drain(
+      agentLoop(
+        messages("Find then revise the feature"),
+        [define("glob", list, true), define("read", read, true), define("revise", mutate, false)],
+        caller,
+        testConfig,
+        {
+          systemPrompt: "s",
+          maxTurns: 2,
+          hooks,
+          abortSignal: worker.signal,
+          speculation: true,
+          requireToolBatchCheckpoint: required,
+          saveToolBatchProgress: save,
+        },
+      ),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(result.terminal.reason).toBe("aborted_tools");
+    expect(caller).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(failure);
+    expect(list).toHaveBeenCalledTimes(failure - 1);
+    expect(read).not.toHaveBeenCalled();
+    expect(preRead).not.toHaveBeenCalled();
+    expect(mutate).not.toHaveBeenCalled();
+    if (failure === 2)
+      expect(saved[0].filter(({ role }) => role === "tool")).toMatchObject([
+        { tool_call_id: "list", outcomeUnknown: true },
+        { tool_call_id: "mutation", outcomeUnknown: true },
+      ]);
+  });
+
+  it("cancels parallel siblings when a required pending-output checkpoint rejects", async () => {
+    let slowStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      slowStarted = resolve;
+    });
+    const cancelled = vi.fn();
+    const post = vi.fn();
+    const hooks = new HookRegistry();
+    hooks.register({ matcher: "fast", post });
+    const tool = (name: string, call: Tool["call"]) =>
+      buildTool({
+        name,
+        description: name,
+        promptDescription: name,
+        schema: z.object({}),
+        isReadOnly: true,
+        isConcurrencySafe: true,
+        call,
+      });
+    const fast = tool("fast", async () => {
+      await started;
+      return { content: "fast result" };
+    });
+    const slow = tool("slow", async (_input, context) => {
+      await new Promise<void>((resolve) => {
+        const stop = () => {
+          cancelled();
+          resolve();
+        };
+        context.abortSignal?.addEventListener("abort", stop, { once: true });
+        slowStarted();
+      });
+      return { content: "slow result" };
+    });
+    const deadline = AbortSignal.timeout(4000);
+    const checkpointError = new Error("ENOSPC after tool returned");
+    const saves: Message[][] = [];
+    const save = vi.fn(async (snapshot: Message[]) => {
+      if (snapshot.some((entry) => entry.role === "tool" && entry.outputPending))
+        throw checkpointError;
+      saves.push(snapshot);
+    });
+    const caller = vi.fn(
+      makeMockCaller([
+        [
+          { type: "tool_use", id: "fast", name: "fast", input: {} },
+          { type: "tool_use", id: "slow", name: "slow", input: {} },
+          {
+            type: "done",
+            finish_reason: "tool_calls",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        ],
+      ]),
+    );
+    const result = await drain(
+      agentLoop(messages("inspect both"), [fast, slow], caller, testConfig, {
+        systemPrompt: "",
+        maxTurns: 2,
+        hooks,
+        abortSignal: deadline,
+        requireToolBatchCheckpoint: true,
+        saveToolBatchProgress: save,
+      }),
+    );
+    expect(result.terminal).toMatchObject({ reason: "aborted_tools", error: checkpointError });
+    expect(deadline.aborted).toBe(false);
+    expect(cancelled).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
+    expect(caller).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(
+      save.mock.calls[1][0].find((entry) => entry.role === "tool" && entry.outputPending),
+    ).toMatchObject({
+      tool_call_id: "fast",
+      isError: true,
+      content: expect.stringContaining(
+        "completed successfully before its output could be delivered",
+      ),
+    });
+    expect(saves).toHaveLength(1);
+    expect(saves[0].filter(({ role }) => role === "tool")).toMatchObject([
+      { tool_call_id: "fast", outcomeUnknown: true },
+      { tool_call_id: "slow", outcomeUnknown: true },
+    ]);
   });
 
   it("should stop at maxTurns", async () => {
@@ -1273,7 +1580,32 @@ describe("agentLoop", () => {
     expect(res.value).toEqual({ reason: "completed", turns: 0, error: undefined });
   });
 
-  it("returns Terminal {reason:'max_turns'} when the turn ceiling is hit", async () => {
+  it("isolates a deadline-only countdown from the cached custom system prompt", async () => {
+    const systemPrompt = "Custom workspace instructions.";
+    const caller = vi.fn(makeMockCaller([]));
+    for (const queryDeadlineAt of [undefined, Date.now() + 60_000]) {
+      const { terminal } = await drain(
+        agentLoop(messages("hi"), [], caller, testConfig, { systemPrompt, queryDeadlineAt }),
+      );
+      expect(terminal.reason).toBe("completed");
+    }
+    expect(caller).toHaveBeenCalledTimes(2);
+    const [unlimited, deadlineOnly] = caller.mock.calls.map(([, , prompt]) => prompt);
+    expect(unlimited).toBe(withEffortInstruction(systemPrompt, testConfig.options));
+    expect(deadlineOnly).not.toContain("[MODEL TURN BUDGET]");
+    const cached = {
+      type: "text",
+      text: unlimited,
+      cache_control: expect.objectContaining({ type: "ephemeral" }),
+    };
+    expect(formatSystemForAnthropic(unlimited)).toEqual([cached]);
+    expect(formatSystemForAnthropic(deadlineOnly)).toEqual([
+      cached,
+      { type: "text", text: expect.stringContaining("[QUERY TIME BUDGET]") },
+    ]);
+  });
+
+  it("records a final-turn tool call and stops at the advertised turn ceiling", async () => {
     const tool: Tool = {
       name: "loop",
       description: "Loop",
@@ -1286,20 +1618,42 @@ describe("agentLoop", () => {
       formatResult: (r) => r.content,
       checkPermissions: async () => ({ allowed: true }),
     };
-    const caller = makeMockCaller(
-      Array.from({ length: 10 }, () => [
-        { type: "tool_use", id: "call_1", name: "loop", input: {} },
-        { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "tool_calls" },
-      ]),
-    );
-    const gen = agentLoop(messages("go"), [tool], caller, testConfig, {
-      systemPrompt: "x",
-      maxTurns: 2,
+    const prompts: string[] = [];
+    const caller: ModelCaller = async function* (_messages, _tools, systemPrompt) {
+      prompts.push(systemPrompt);
+      yield { type: "tool_use", id: `call_${prompts.length}`, name: "loop", input: {} };
+      yield {
+        type: "done",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        finish_reason: "tool_calls",
+      };
+    };
+    const history = messages("go");
+    const gen = agentLoop(history, [tool], caller, testConfig, {
+      systemPrompt: `Stable prefix.\n\n${DYNAMIC_BOUNDARY}\nWorkspace.`,
+      maxTurns: 4,
+      queryDeadlineAt: Date.now() + 60_000,
       speculation: false,
     });
     let res = await gen.next();
     while (!res.done) res = await gen.next();
     expect(res.value.reason).toBe("max_turns");
+    expect(prompts).toHaveLength(4);
+    expect(prompts[0]).toContain("4 model turns remain");
+    expect(prompts[0]).not.toContain("Plan verification now");
+    expect(prompts[1]).toContain("Plan verification now");
+    for (const prompt of prompts) {
+      expect(prompt.split(DYNAMIC_BOUNDARY)).toHaveLength(2);
+      expect(prompt).toContain("[QUERY TIME BUDGET]");
+    }
+    expect(prompts[3]).toContain("no further model turn");
+    expect(history.filter((message) => message.role === "tool")).toHaveLength(4);
+    expect(history.at(-1)).toMatchObject({
+      role: "tool",
+      tool_call_id: "call_4",
+      content: "looping",
+    });
+    expect(JSON.stringify(history)).not.toContain("[MODEL TURN BUDGET]");
   });
 
   it("returns Terminal {reason:'model_error'} on an unrecoverable model error", async () => {
@@ -1395,10 +1749,39 @@ describe("agentLoop", () => {
     }
     const toolMsg = msgs.find((m) => m.role === "tool") as any;
     expect(toolMsg.content).toContain("<tool_use_error>");
+    expect(toolMsg.isError).toBe(true);
     // The UI-facing result is NOT wrapped.
     const tr = events.find((e) => e.type === "tool_results");
     expect(tr.results[0].formatted).not.toContain("<tool_use_error>");
     expect(tr.results[0].isError).toBe(true);
+  });
+
+  it("restores old unknown outcomes without interpreting explicit success text as unknown", async () => {
+    const content = `<tool_use_error>${UNKNOWN_TOOL_OUTCOME}</tool_use_error>`;
+    const history: Message[] = [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "old", type: "function", function: { name: "bash", arguments: "{}" } },
+          { id: "new", type: "function", function: { name: "read", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "old", name: "bash", content },
+      { role: "tool", tool_call_id: "new", name: "read", content, isError: false },
+      ...messages("continue"),
+    ];
+    await drain(
+      agentLoop(history, [], makeMockCaller([]), testConfig, {
+        systemPrompt: "",
+        speculation: false,
+      }),
+    );
+    const [legacy, literal] = history.filter((message) => message.role === "tool");
+    expect(legacy).toMatchObject({ isError: true, outcomeUnknown: true });
+    expect(isUnknownToolOutcome(legacy)).toBe(true);
+    expect(literal).toMatchObject({ isError: false, content });
+    expect(isUnknownToolOutcome(literal)).toBe(false);
   });
 
   it("failed tool message carries error AND captured content (Top10 #4)", async () => {
@@ -1825,6 +2208,62 @@ describe("agentLoop — stop hooks (M32)", () => {
       (m) => m.role === "user" && JSON.stringify(m.content).includes("keep going"),
     );
     expect(injected.length).toBe(1);
+    expect(injected[0]).toMatchObject({ stopReviewPending: false });
+  });
+
+  it.each([
+    false,
+    true,
+  ])("retains final reporting context across Stop feedback (long=%s)", async (long) => {
+    const reason = "Read the current source and verify the changes again.";
+    const start = "Review the parser behavior for existing callers.";
+    const deliverable = "Final format: initial evidence | final evidence | unresolved questions.";
+    const background = long ? `\n${"Historical details. ".repeat(300)}\n` : "\n";
+    const request = `${start}${background}${deliverable}`;
+    const msgs: Message[] = [
+      ...messages("Earlier user question."),
+      ...messages(request),
+      {
+        role: "user",
+        synthetic: true,
+        content: [{ type: "text", text: "Runtime-only continuation notice." }],
+      },
+    ];
+    const requests: Message[][] = [];
+    const caller: ModelCaller = async function* (history) {
+      requests.push([...history]);
+      yield { type: "text_delta", delta: "Reviewed." };
+      yield { type: "done", usage: { input_tokens: 10, output_tokens: 2 }, finish_reason: "stop" };
+    };
+    const { terminal } = await drain(
+      agentLoop(msgs, [], caller, testConfig, {
+        systemPrompt: "s",
+        maxTurns: 2,
+        speculation: false,
+        hooks: {
+          runPre: async ({ input }) => ({ input }),
+          runPost: async ({ result }) => ({ result }),
+          runStop: async ({ stopHookActive }) => (stopHookActive ? {} : { blockingError: reason }),
+        },
+      }),
+    );
+    expect(terminal.reason).toBe("completed");
+    expect(requests).toHaveLength(2);
+    const continuation = requests[1].at(-1);
+    expect(continuation).toMatchObject({
+      stopReviewPending: true,
+      role: "user",
+      synthetic: true,
+      content: expect.arrayContaining([{ type: "text", text: reason }]),
+    });
+    const text = JSON.stringify(continuation?.content);
+    expect(text).toContain("final reporting requirements");
+    expect(text).toContain(start);
+    expect(text).toContain(deliverable);
+    expect(text).not.toContain("Earlier user question.");
+    expect(text).not.toContain("Runtime-only continuation notice.");
+    expect(text.length).toBeLessThan(2500);
+    expect(requests[1]).toContainEqual(msgs[1]);
   });
 });
 
@@ -1872,6 +2311,61 @@ describe("agentLoop — background prefetch (M36)", () => {
 });
 
 describe("agentLoop — streaming tool execution (M36)", () => {
+  it("runs a streamed Read hook only after the provider confirms the tool call", async () => {
+    const hooked: string[] = [];
+    const hooks = new HookRegistry();
+    hooks.register({
+      matcher: "Read",
+      pre: ({ input }) => {
+        hooked.push(String(input.filePath));
+        return { input };
+      },
+    });
+    const read = vi.fn(async ({ filePath }: { filePath: string }) => ({ content: filePath }));
+    const readTool = buildTool({
+      name: "read",
+      description: "Read",
+      promptDescription: "Read a file",
+      schema: z.object({ filePath: z.string() }),
+      isReadOnly: true,
+      isConcurrencySafe: true,
+      call: read,
+    });
+    const beforeConfirmation: string[][] = [];
+    let attempts = 0;
+    const caller: ModelCaller = async function* () {
+      attempts++;
+      if (attempts <= 2) {
+        const id = attempts === 1 ? "unconfirmed" : "confirmed";
+        yield { type: "tool_use", id, name: "Read", input: { filePath: id } };
+        // Give the speculative executor a full turn to dispatch before SSE confirmation.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        beforeConfirmation.push([...hooked]);
+        if (attempts === 1) {
+          yield { type: "error", error: new Error("socket hang up") };
+          return;
+        }
+      }
+      yield {
+        type: "done",
+        usage: { input_tokens: 5, output_tokens: 2 },
+        finish_reason: attempts === 2 ? "tool_calls" : "stop",
+      };
+    };
+    const result = await drain(
+      agentLoop(messages("read it"), [readTool], caller, testConfig, {
+        systemPrompt: "s",
+        maxTurns: 3,
+        speculation: true,
+        hooks,
+      }),
+    );
+    expect(result.terminal.reason).toBe("completed");
+    expect(beforeConfirmation).toEqual([[], []]);
+    expect(hooked).toEqual(["confirmed"]);
+    expect(read).toHaveBeenCalledExactlyOnceWith({ filePath: "confirmed" }, expect.any(Object));
+  });
+
   it("still produces a correct read result with the streaming executor on", async () => {
     let reads = 0;
     const readTool: Tool = {
@@ -2018,6 +2512,50 @@ describe("agentLoop — queued input injection (M36)", () => {
 });
 
 describe("agentLoop — interrupt terminal (M36)", () => {
+  it.each([
+    "interrupt",
+    "hard",
+  ] as const)("ends a model turn when a pending Stop hook is cancelled with %s", async (kind) => {
+    const controller = new AbortController();
+    let entered = () => {};
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release = (_outcome: { blockingError: string }) => {};
+    const hook = new Promise<{ blockingError: string }>((resolve) => {
+      release = resolve;
+    });
+    const history = messages("finish review");
+    const runStop = vi.fn(async () => {
+      entered();
+      return await hook;
+    });
+    let settled = false;
+    const running = drain(
+      agentLoop(history, [], makeMockCaller([]), testConfig, {
+        systemPrompt: "",
+        abortSignal: controller.signal,
+        hooks: { runPre: async () => ({}), runPost: async () => ({}), runStop },
+      }),
+    ).finally(() => {
+      settled = true;
+    });
+    const late = { blockingError: "late Stop must not inject a prompt" };
+    try {
+      await started;
+      controller.abort(cancelReason(kind, "cancel review"));
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 500 });
+      const { terminal } = await running;
+      expect(terminal.reason).toBe(
+        kind === "interrupt" ? "aborted_interrupt" : "aborted_streaming",
+      );
+    } finally {
+      release(late);
+      await running;
+    }
+    expect(JSON.stringify(history)).not.toContain(late.blockingError);
+  });
+
   it("returns aborted_interrupt for a soft interrupt (not aborted_streaming)", async () => {
     const { cancelReason } = await import("../utils/cancellation.js");
     const controller = new AbortController();

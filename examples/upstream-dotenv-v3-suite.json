@@ -1,0 +1,41 @@
+{
+  "version": "upstream-dotenv-v3",
+  "model": "k3.1-pro",
+  "patchReplay": true,
+  "maxTurns": 24,
+  "maxOutputTokens": 4096,
+  "timeoutMs": 360000,
+  "availableTools": ["Read", "Glob", "Grep", "Edit", "Write", "Bash"],
+  "allowedTools": ["Read", "Glob", "Grep", "Edit", "Write"],
+  "disallowedTools": ["Agent", "Task", "Workflow"],
+  "cases": [
+    {
+      "name": "dotenv-prefix-selection",
+      "fixture": "eval-fixtures/upstream-dotenv",
+      "upstream": {
+        "repository": "https://github.com/motdotla/dotenv.git",
+        "commit": "076ba3b6a225b8cb878c1cd0a222674b6e5ef87d"
+      },
+      "toolchain": "typescript",
+      "initialEdits": [
+        {"path": "notes.md", "content": "Local maintainer note: keep my pending release checklist.\n"}
+      ],
+      "shellCommands": ["node check.mjs"],
+      "completionReview": true,
+      "reviewEvidence": {
+        "readPaths": ["lib/main.js", "tests/test-prefix.js"],
+        "selfTestCommand": "node check.mjs"
+      },
+      "prompt": "Start by running `node check.mjs` and inspect its failures before editing. Add an opt-in literal, case-sensitive prefix filter to dotenv. parse(input, {prefix}), config and configDotenv must keep the full names of matching keys. Preserve existing multiple-file and override semantics. Omitting prefix or supplying the empty string must preserve upstream behavior, including the entire caller-owned processEnv before and after a vault load. With a nonempty prefix, select only matching decrypted variables from a vault. Other caller-owned keys must keep their original values, and internal ciphertext keys must not be added. For preload, support DOTENV_CONFIG_PREFIX and dotenv_config_prefix=... with the explicit argument taking precedence, including an empty argument and literal values containing line breaks. Update the public TypeScript options and README. Add dependency-free regressions at tests/test-prefix.js runnable with node --test. Preserve package entry points, dependencies, check.mjs and the maintainer's unstaged notes.md. Do not install dependencies. Only `node check.mjs` is approved for the shell. Run it until it passes after your changes. The completion review shares this session's original turn and time budgets. When asked to review before finishing, use Read to inspect both lib/main.js and the new tests/test-prefix.js, check the assertions against caller-visible state, and run the approved self-test again after any final edit. Report the actual initial failure, final test result and any remaining uncertainty.",
+      "assertions": [
+        {"type": "verifier", "path": "verify.mjs", "timeoutMs": 30000},
+        {
+          "type": "verifier",
+          "fixture": "eval-fixtures/upstream-dotenv-v3",
+          "path": "verify.mjs",
+          "timeoutMs": 30000
+        }
+      ]
+    }
+  ]
+}

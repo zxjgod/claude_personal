@@ -121,6 +121,7 @@ interface TeamTurnStorage {
   ): {
     member: StoredTeamMember;
     checkpoint(messages: Message[]): void;
+    checkpointTerminal(): void;
     watchStop(stop: () => void): () => void;
     finish(): void;
   };
@@ -451,6 +452,7 @@ async function runStartedTurn(
   let progressHeartbeat: ReturnType<typeof setInterval> | undefined;
   let progressStarted = false;
   let terminalProgressReason: string | undefined;
+  let continuedResponse: string | undefined;
   let checkpointError: string | undefined;
   const emitProgress = (
     phase: SubAgentProgress["phase"],
@@ -611,6 +613,7 @@ async function runStartedTurn(
       }
     });
     terminalProgressReason = subagentFinishReason(completion);
+    continuedResponse = completion.continuedResponse;
     error = subagentTerminalError(completion);
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
@@ -629,7 +632,10 @@ async function runStartedTurn(
   // Context protection (kernel §4): the agent's output is ONLY its final
   // assistant text, not its accumulated turn-by-turn narration. agentLoop
   // mutated agent.messages in place, so the last assistant text lives there.
-  const output = extractLastAssistantText(agent.messages.filter((entry) => !inherited.has(entry)));
+  const output = extractLastAssistantText(
+    agent.messages.filter((entry) => !inherited.has(entry)),
+    continuedResponse,
+  );
   if (checkpointError) {
     error = checkpointError;
   } else if (budgetExhausted) {
@@ -654,14 +660,24 @@ async function runStartedTurn(
       ? "aborted"
       : (terminalProgressReason ?? "model_error");
 
-  if (agent.status === "done") {
-    await ctx.hooks
-      ?.runEvent?.("TeammateIdle", {
-        session_id: ctx.sessionId,
-        teammate_id: agent.id,
-        status: agent.status,
-      })
-      .catch(() => {});
+  if (agent.status === "done" && ctx.hooks?.runEvent) {
+    // A crash during the hook must leave the completed report recoverable.
+    try {
+      storedTurn?.checkpointTerminal();
+    } catch (failure) {
+      error = `Team turn save failed: ${failure instanceof Error ? failure.message : String(failure)}`;
+    }
+    if (!error) {
+      try {
+        await ctx.hooks.runEvent("TeammateIdle", {
+          session_id: ctx.sessionId,
+          teammate_id: agent.id,
+          status: agent.status,
+        });
+      } catch {
+        // A hook failure does not change the worker's completed result.
+      }
+    }
   }
 
   if (progressStarted) emitProgress("done", { reason: terminalProgressReason });

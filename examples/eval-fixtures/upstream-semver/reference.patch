@@ -1,0 +1,116 @@
+diff --git a/README.md b/README.md
+index 5e03abc..aac50d5 100644
+--- a/README.md
++++ b/README.md
+@@ -97,2 +97,4 @@ Prints valid versions sorted by SemVer precedence
+ Options:
++--sort-build
++        Break precedence ties by build metadata and include it in output.
+ -r --range <range>
+@@ -486,2 +488,3 @@ strings that they parse.
+   are equal.  Sorts in ascending order if passed to `Array.sort()`.
++* `rcompareBuild(v1, v2, options)`: Reverse the order used by `compareBuild`, including build metadata.
+ * `compareLoose(v1, v2)`: Short for `compare(v1, v2, { loose: true })`.
+diff --git a/bin/semver.js b/bin/semver.js
+index 9ae8aad..e332fae 100755
+--- a/bin/semver.js
++++ b/bin/semver.js
+@@ -33,2 +33,3 @@ const parseOptions = require('../internal/parse-options')
+ let reverse = false
++let sortBuild = false
+
+@@ -50,2 +51,5 @@ const main = () => {
+     switch (a) {
++      case '--sort-build':
++        sortBuild = true
++        break
+       case '-rv': case '-rev': case '--rev': case '--reverse':
+@@ -128,5 +132,14 @@ const main = () => {
+   }
++  const compare = sortBuild
++    ? (reverse ? semver.rcompareBuild : semver.compareBuild)
++    : (reverse ? semver.rcompare : semver.compare)
+   versions
+-    .sort((a, b) => semver[reverse ? 'rcompare' : 'compare'](a, b, options))
+-    .map(v => semver.clean(v, options))
++    .sort((a, b) => compare(a, b, options))
++    .map(v => {
++      if (!sortBuild || inc) {
++        return semver.clean(v, options)
++      }
++      const parsed = new semver.SemVer(v, options)
++      return parsed.build.length ? parsed.version + '+' + parsed.build.join('.') : parsed.version
++    })
+     .map(v => inc ? semver.inc(v, inc.value, options, identifier, identifierBase) : v)
+@@ -152,2 +165,4 @@ Prints valid versions sorted by SemVer precedence
+ Options:
++--sort-build
++        Break precedence ties by build metadata and include it in output.
+ -r --range <range>
+diff --git a/functions/rcompare-build.js b/functions/rcompare-build.js
+new file mode 100644
+index 0000000..cee7d97
+--- /dev/null
++++ b/functions/rcompare-build.js
+@@ -0,0 +1,5 @@
++'use strict'
++
++const compareBuild = require('./compare-build')
++const rcompareBuild = (a, b, options) => compareBuild(b, a, options)
++module.exports = rcompareBuild
+diff --git a/index.js b/index.js
+index bc1f608..12a32b6 100644
+--- a/index.js
++++ b/index.js
+@@ -20,2 +20,3 @@ const compareLoose = require('./functions/compare-loose')
+ const compareBuild = require('./functions/compare-build')
++const rcompareBuild = require('./functions/rcompare-build')
+ const sort = require('./functions/sort')
+@@ -59,2 +60,3 @@ module.exports = {
+   compareBuild,
++  rcompareBuild,
+   sort,
+diff --git a/tap-snapshots/test/bin/semver.js.test.cjs b/tap-snapshots/test/bin/semver.js.test.cjs
+index 5555362..9b7e527 100644
+--- a/tap-snapshots/test/bin/semver.js.test.cjs
++++ b/tap-snapshots/test/bin/semver.js.test.cjs
+@@ -66,2 +66,4 @@ Object {
+     Options:
++    --sort-build
++            Break precedence ties by build metadata and include it in output.
+     -r --range <range>
+@@ -127,2 +129,4 @@ Object {
+     Options:
++    --sort-build
++            Break precedence ties by build metadata and include it in output.
+     -r --range <range>
+@@ -188,2 +192,4 @@ Object {
+     Options:
++    --sort-build
++            Break precedence ties by build metadata and include it in output.
+     -r --range <range>
+@@ -249,2 +255,4 @@ Object {
+     Options:
++    --sort-build
++            Break precedence ties by build metadata and include it in output.
+     -r --range <range>
+diff --git a/test/build-order.test.cjs b/test/build-order.test.cjs
+new file mode 100644
+index 0000000..f4be29d
+--- /dev/null
++++ b/test/build-order.test.cjs
+@@ -0,0 +1,14 @@
++'use strict'
++
++const assert = require('assert')
++const { execFileSync } = require('child_process')
++const semver = require('..')
++const reverse = require('../functions/rcompare-build')
++const bin = require.resolve('../bin/semver')
++const versions = ['1.0.0+10', 'v1.0.0+2']
++assert(reverse(versions[0], versions[1]) < 0)
++assert(semver.rcompareBuild(versions[1], versions[0]) > 0)
++const run = (...args) => execFileSync(process.execPath, [bin, ...args], { encoding: 'utf8' }).trim().split(/\r?\n/)
++assert.deepStrictEqual(run('--sort-build', ...versions), ['1.0.0+2', '1.0.0+10'])
++assert.deepStrictEqual(run(...versions), ['1.0.0', '1.0.0'])
++console.log('TAP version 13\n1..1\nok 1 - public comparator and CLI build ordering')

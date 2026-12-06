@@ -17,6 +17,7 @@ import { agentLoop } from "./../agent-loop.js";
 import { isAxScreenReaderEnabled } from "../ax-screen-reader.js";
 import { beginUserTurn } from "./../checkpoint.js";
 import { formatCliError } from "./../cli-errors.js";
+import type { InteractiveToolCheckpoint } from "../cli-session.js";
 import type { CommandContext } from "./../commands.js";
 import { handleSlashCommand } from "./../commands.js";
 import { debugLogger } from "../debug-logger.js";
@@ -114,6 +115,8 @@ export interface TuiAgentDeps {
    *  CLI's implementation resolves once the write flushed) — the TUI /exit
    *  path awaits it instead of racing process.exit (review fix). */
   onSave: (taskState?: TaskState, lastTerminalReason?: string) => void | Promise<void>;
+  toolCheckpoint?: InteractiveToolCheckpoint;
+  saveModelContinuation?: (messages: Message[]) => Promise<void>;
   onScheduledTurnSave?: (scheduledInputKey: string) => Promise<void>;
   assertCurrentHistory?: () => Promise<void>;
   onJobShutdown?: () => void | Promise<void>;
@@ -157,11 +160,16 @@ export interface TuiSessionDeps {
  */
 export interface TuiUiDeps {
   commands: CommandInfo[];
+  refreshWorkspaceExtensions?: () => Promise<void>;
   permissionMode: PermissionMode;
   hooks?: HookRunner;
   makeCommandContext: () => CommandContext;
   alwaysAllow: Set<string>;
-  permissionKey: (toolName: string, input: Record<string, unknown>) => string;
+  permissionKey: (
+    toolName: string,
+    input: Record<string, unknown>,
+    approvalFingerprint?: string,
+  ) => string;
   /** M15.3: optional LLM permission classifier (opt-in via CLI flag). */
   permissionClassifier?: PermissionClassifier;
   permissionPolicy?: import("../permission-policy.js").PermissionPolicy;
@@ -245,7 +253,7 @@ export async function runTurn(
     store.setBusy(false);
     store.setSpinner("idle");
     store.setActivityLabel(null);
-    deps.onSave();
+    if (!deps.toolCheckpoint?.failure) deps.onSave();
   }
 }
 
@@ -292,6 +300,9 @@ async function runTurnBody(
     ? { ...deps.modelConfig, options: { ...deps.modelConfig.options, ccrLoopExecution: ticket } }
     : deps.modelConfig;
   const loop = agentLoop(deps.messages, deps.tools, withLoopBudget(deps.callModel), roundConfig, {
+    requireToolBatchCheckpoint: deps.toolCheckpoint ? "mutating" : undefined,
+    saveToolBatchProgress: deps.toolCheckpoint?.save,
+    saveModelContinuation: deps.saveModelContinuation,
     systemPrompt: turnSystemPrompt,
     toolContext: {
       workspaceRoot: deps.getWorkspaceRoot?.() ?? deps.workspaceRoot,
@@ -580,7 +591,8 @@ async function runTurnBody(
           break;
         case "error":
           outcome.error = event.error;
-          deps.onSave("failed");
+          if (deps.toolCheckpoint?.failure) outcome.aborted = true;
+          else deps.onSave("failed");
           streamBuffer.flush();
           settleThinking();
           store.commitStreaming();
@@ -822,7 +834,7 @@ async function drainFollowUpTurns(
 ): Promise<void> {
   const prepare = queuedLinePreparer(store, deps, sessionId, buildUserContent);
   let followUps = 0;
-  while (queue.hasPending && followUps < MAX_FOLLOWUP_TURNS) {
+  while (!deps.toolCheckpoint?.failure && queue.hasPending && followUps < MAX_FOLLOWUP_TURNS) {
     followUps++;
     for (const text of queue.drain()) {
       // Echo + prefix dispatch happen at INJECTION time (dispatchQueuedLine);
@@ -838,6 +850,7 @@ async function drainFollowUpTurns(
     store.setQueuedMessages(queue.snapshot());
     await runTurn(store, deps, controller, askUser, askUserQuestion, queue, prepare);
   }
+  if (deps.toolCheckpoint?.failure) return;
   if (queue.hasPending) {
     const dropped = queue.drain();
     store.setQueuedInputs(0);
@@ -940,6 +953,7 @@ async function runBashMode(
   const onSigint = () => controller.abort(t("ui.abort.user"));
   process.on("SIGINT", onSigint);
   try {
+    await deps.refreshWorkspaceExtensions?.();
     await deps.assertCurrentHistory?.();
     const output = await runShellForBashMode(store, deps, sessionId, command, controller.signal);
     if (controller.signal.aborted) {
@@ -1062,6 +1076,7 @@ function queuedLinePreparer(
  * current turn (9.6) without tearing down the session.
  */
 export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
+  const { exit } = useApp();
   // M36: one type-ahead queue per session. Stable across renders so a message
   // typed while the agent is busy survives until the loop drains it.
   const queueRef = useRef<InputQueue>(new InputQueue());
@@ -1216,7 +1231,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
     async (tool, input, riskHint, requestContext) => {
       const signal = requestContext?.signal ?? requestContext?.toolContext?.abortSignal;
       if (signal?.aborted) return false;
-      const key = deps.permissionKey(tool.name, input);
+      const key = deps.permissionKey(tool.name, input, requestContext?.approvalFingerprint);
       if (deps.alwaysAllow.has(key)) return true;
       input = { ...input };
       delete input.__approvalFingerprint;
@@ -1280,7 +1295,10 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
   const onSubmit = useCallback(
     async (raw: string, scheduled?: ScheduledInput): Promise<void> => {
       const value = raw.trim();
-      if (!value) return;
+      if (!value || deps.toolCheckpoint?.failure) {
+        scheduled?.claim?.release();
+        return;
+      }
       if (
         scheduled?.claim &&
         (!deps.onScheduledTurnSave ||
@@ -1310,10 +1328,13 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         // does NOT unmount Ink — the runTui-level "exit" hook restores raw
         // mode / bracketed paste / cursor so the shell isn't left broken.
         try {
-          await Promise.race([
-            Promise.resolve(deps.onSave()),
-            new Promise((resolve) => setTimeout(resolve, 3000)),
-          ]);
+          // An active tool batch may already have published a newer checkpoint.
+          if (!(deps.toolCheckpoint && submissionActiveRef.current)) {
+            await Promise.race([
+              Promise.resolve(deps.onSave()),
+              new Promise((resolve) => setTimeout(resolve, 3000)),
+            ]);
+          }
         } catch {
           /* best-effort: don't block exit on a save failure */
         }
@@ -1390,6 +1411,18 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         store.setBusy(true);
       }
 
+      const finishSubmission = () => {
+        submissionActiveRef.current = false;
+        store.setBusy(false);
+        if (deps.toolCheckpoint?.failure) {
+          exit();
+          return;
+        }
+        // Release this submission before passing the next one to the dispatcher.
+        const next = deferredSubmissionRef.current.shift();
+        if (next) void onSubmit(next);
+      };
+
       // B1: `!command` — bash mode. Runs the shell directly (no permission
       // gate: the USER invoked it), echoes the input/output into the
       // transcript, injects the output into context, and lets Claude respond
@@ -1406,12 +1439,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
           askUser,
           askUserQuestion,
           buildUserContent,
-        ).finally(() => {
-          submissionActiveRef.current = false;
-          store.setBusy(false);
-          const next = deferredSubmissionRef.current.shift();
-          if (next) void onSubmit(next);
-        });
+        ).finally(finishSubmission);
         return;
       }
 
@@ -1438,6 +1466,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       process.on("SIGINT", onSigint);
 
       void (async () => {
+        await deps.refreshWorkspaceExtensions?.();
         if (/^\/rewind\s*$/i.test(value)) {
           await openRewindMenu();
           return;
@@ -1641,16 +1670,10 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         .finally(() => {
           if (turnControllerRef.current === controller) turnControllerRef.current = null;
           process.removeListener("SIGINT", onSigint);
-          submissionActiveRef.current = false;
-          store.setBusy(false);
-          // A local command can finish without runTurn/drainFollowUpTurns.
-          // Release its ownership first, then run ONE deferred slash through
-          // the normal dispatcher; its completion releases the next in order.
-          const next = deferredSubmissionRef.current.shift();
-          if (next) void onSubmit(next);
+          finishSubmission();
         });
     },
-    [store, deps, askUser, askUserQuestion, buildUserContent, sessionId, openRewindMenu],
+    [store, deps, askUser, askUserQuestion, buildUserContent, sessionId, openRewindMenu, exit],
   );
 
   // Feedback on a background request starts only after all overlays close.

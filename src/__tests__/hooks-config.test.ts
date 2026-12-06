@@ -92,6 +92,56 @@ describe("warnUnknownSettings", () => {
   it("stays silent for null settings", () => {
     expect(warnUnknownSettings(null)).toEqual([]);
   });
+
+  it("reports ignored nested settings using their paths without printing values", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        warnUnknownSettings({
+          theme: "dark",
+          loop: { selectedProfile: "scheduled", profiles: {}, selectProfile: "unused" },
+          model: { name: "fixture", endpoint: "diagnostic-private-value" },
+          permissions: { defaultMode: "default", deny: ["Write"], denies: ["Bash"] },
+          env: { USER_DEFINED_NAME: "another-private-value" },
+          hooks: {
+            AfterTool: [],
+            PreToolUse: [
+              {
+                matcher: "Write",
+                match: "unused",
+                hooks: [
+                  {
+                    type: "http",
+                    url: "http://localhost",
+                    headers: { "X-Fixture": "private" },
+                    timout: 5,
+                  },
+                  {
+                    type: "mcp_tool",
+                    tool: "fixture",
+                    input: { customArgument: 1 },
+                    url: "unused",
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      ).toEqual([
+        "loop.selectProfile",
+        "model.endpoint",
+        "permissions.denies",
+        "hooks.AfterTool",
+        "hooks.PreToolUse[0].match",
+        "hooks.PreToolUse[0].hooks[0].timout",
+        "hooks.PreToolUse[0].hooks[1].url",
+      ]);
+      expect(warn).toHaveBeenCalledTimes(7);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe("parseHooksConfig", () => {
@@ -171,6 +221,115 @@ describe("readSettings", () => {
 });
 
 describe("registerHooksFromConfig (command execution)", () => {
+  it.each([
+    "Stop",
+    "PostToolUseFailure",
+  ] as const)("stops an already running synchronous %s command on turn cancellation", async (phase) => {
+    const directory = tmp();
+    const pidFile = path.join(directory, "stop.pid");
+    const lateFile = path.join(directory, "late");
+    const script = path.join(directory, "slow-stop.cjs");
+    fs.writeFileSync(
+      script,
+      [
+        "const fs = require('node:fs');",
+        "fs.writeFileSync('stop.pid', JSON.stringify({ node: process.pid, parent: process.ppid }));",
+        "setTimeout(() => fs.writeFileSync('late', 'finished'), 5000);",
+      ].join("\n"),
+    );
+    const registry = new HookRegistry();
+    registerHooksFromConfig(
+      registry,
+      {
+        [phase]: [
+          {
+            matcher: "*",
+            hooks: [{ type: "command", command: `${node} ${JSON.stringify(script)}` }],
+          },
+        ],
+      },
+      { sessionId: "cancel-hook", workspaceRoot: directory },
+    );
+    const controller = new AbortController();
+    const reason = new Error(`${phase} interrupted`);
+    const pending =
+      phase === "Stop"
+        ? registry.runStop({
+            messages: [],
+            stopHookActive: false,
+            abortSignal: controller.signal,
+          })
+        : registry.runEvent(
+            phase,
+            { tool_name: "write", error: "fixture failure" },
+            controller.signal,
+          );
+    const pids: Record<string, number> = {};
+    const running = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(pidFile)).toBe(true), { timeout: 3000 });
+      const launched = JSON.parse(fs.readFileSync(pidFile, "utf8")) as {
+        node: number;
+        parent: number;
+      };
+      expect(launched.node).toBeGreaterThan(0);
+      pids.node = launched.node;
+      if (process.platform === "win32") {
+        expect(launched.parent).not.toBe(process.pid);
+        expect(launched.parent).toBeGreaterThan(0);
+        pids.shell = launched.parent;
+      }
+      const rejected = expect(pending).rejects.toBe(reason);
+      controller.abort(reason);
+      await rejected;
+      if (process.platform === "win32") {
+        expect({ node: running(pids.node), shell: running(pids.shell) }).toEqual({
+          node: false,
+          shell: false,
+        });
+      } else {
+        await vi.waitFor(() => expect(running(launched.node)).toBe(false), { timeout: 3000 });
+      }
+      expect(fs.existsSync(lateFile)).toBe(false);
+    } finally {
+      controller.abort(reason);
+      await pending.catch(() => {});
+      // Even the negative result must leave both fixture processes stopped.
+      await vi.waitFor(() => expect(Object.values(pids).some(running)).toBe(false), {
+        timeout: 3000,
+      });
+    }
+  });
+
+  it("only reports configured Stop hooks capable of returning a synchronous decision", () => {
+    const observer = { type: "command", command: "echo observe", async: true };
+    const reviewer = { type: "command", command: "echo review" };
+    const registry = new HookRegistry();
+    registerHooksFromConfig(
+      registry,
+      parseHooksConfig({
+        hooks: {
+          SubagentStop: [{ hooks: [reviewer] }],
+          Stop: [{ hooks: [observer] }],
+        },
+      }),
+    );
+    expect(registry.hasBlockingStopHook()).toBe(false);
+
+    registerHooksFromConfig(
+      registry,
+      parseHooksConfig({ hooks: { Stop: [{ hooks: [observer, reviewer] }] } }),
+    );
+    expect(registry.hasBlockingStopHook()).toBe(true);
+  });
+
   function writeBlockScript(): string {
     const repo = tmp();
     const script = path.join(repo, "block.cjs");
@@ -404,6 +563,27 @@ describe("hook trust gate", () => {
     process.env.CCR_TRUST_STORE = store;
     return store;
   }
+
+  it("only advertises project Stop capability after the hook is trusted", async () => {
+    useTmpTrustStore();
+    const repo = tmp();
+    fs.mkdirSync(path.join(repo, ".claude"));
+    fs.writeFileSync(
+      path.join(repo, ".claude", "settings.json"),
+      JSON.stringify({
+        hooks: { Stop: [{ hooks: [{ type: "command", command: "echo review" }] }] },
+      }),
+    );
+
+    const live = new HookRegistry();
+    expect((await loadHooksFromSettingsTrusted(repo, live, null)).skippedUntrusted).toBe(true);
+    expect(live.hasBlockingStopHook()).toBe(false);
+
+    const project = new HookRegistry();
+    expect((await loadHooksFromSettingsTrusted(repo, project, async () => true)).loaded).toBe(1);
+    live.replaceProjectHooks(project);
+    expect(live.hasBlockingStopHook()).toBe(true);
+  });
 
   it("untrusted project hooks are NOT registered without confirmation", async () => {
     useTmpTrustStore();

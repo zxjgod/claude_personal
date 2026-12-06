@@ -1,12 +1,35 @@
+import { type SpawnOptions, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { query } from "../sdk.js";
 
-function fixture(source: string) {
+vi.mock("node:child_process", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...original,
+    spawn(command: string, args: string[], options: SpawnOptions) {
+      // CPython can close the OS stdout pipe independently of stdin on Windows.
+      return args[0]?.endsWith(".py")
+        ? original.spawn(
+            process.platform === "win32" ? "python" : "python3",
+            ["-u", args[0]],
+            options,
+          )
+        : original.spawn(command, args, options);
+    },
+  };
+});
+
+const hasPython =
+  spawnSync(process.platform === "win32" ? "python" : "python3", ["--version"], {
+    windowsHide: true,
+  }).status === 0;
+
+function fixture(source: string, filename = "fixture.mjs") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-input-"));
-  const file = path.join(root, "fixture.mjs");
+  const file = path.join(root, filename);
   fs.writeFileSync(file, source);
   return { root, file };
 }
@@ -110,6 +133,81 @@ it("rejects clean CLI exit when a submitted prompt never received a result", asy
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+it.skipIf(!hasPython).each(["before", "after"])(
+  "reaps a CLI that closes stdout %s its result",
+  async (when) => {
+    const { root, file } = fixture(
+      `import json, os, sys, time
+
+def emit(frame):
+    os.write(1, (json.dumps(frame) + "\\n").encode("utf-8"))
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame["type"] == "user":
+        emit({"type": "control_request", "request_id": "approval", "request": {"subtype": "can_use_tool", "tool_name": "Write", "input": {}}})
+        emit({"type": "system", "subtype": "ready"})
+    if frame.get("request", {}).get("subtype") == "set_model":
+        emit({"type": "system", "subtype": "queued_before_eof"})
+        if ${when === "after" ? "True" : "False"}:
+            emit({"type": "result", "result": "completed"})
+        os.close(1)
+        while True:
+            time.sleep(1)
+`,
+      "fixture.py",
+    );
+    const input = parkedInput();
+    let approvalSignal: AbortSignal | undefined;
+    let processClosed!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      processClosed = resolve;
+    });
+    const stream = query({
+      prompt: input.source,
+      options: {
+        cwd: root,
+        cliModule: file,
+        onDiagnostic: (event) => {
+          if (event.type === "process_closed") processClosed();
+        },
+        canUseTool: async (_name, _input, { signal }) => {
+          approvalSignal = signal;
+          await new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          return { behavior: "allow" };
+        },
+      },
+    });
+    try {
+      expect((await stream.next()).value).toMatchObject({ subtype: "ready" });
+      expect(approvalSignal?.aborted).toBe(false);
+      const pending = stream.setModel("not-answered").catch((error: Error) => error.message);
+      // Keep the consumer paused while the peer drops only its output pipe.
+      expect((await settlesWithin(closed)).settled).toBe(true);
+      expect(approvalSignal?.aborted).toBe(true);
+      expect(input.returned()).toBe(true);
+      await expect(pending).resolves.toContain("CLI output ended");
+      await expect(stream.setModel("after-eof")).rejects.toThrow("CLI output ended");
+      expect((await stream.next()).value).toMatchObject({ subtype: "queued_before_eof" });
+      if (when === "before") {
+        expect((await stream.next()).value).toMatchObject({ subtype: "abnormal_exit" });
+        await expect(stream.next()).rejects.toThrow("CLI closed before all query results (0/1)");
+      } else {
+        expect((await stream.next()).value).toMatchObject({ type: "result", result: "completed" });
+        expect((await stream.next()).value).toMatchObject({ subtype: "abnormal_exit" });
+        expect((await stream.next()).done).toBe(true);
+      }
+    } finally {
+      input.finishNext({ value: undefined, done: true });
+      await stream.return(undefined);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+  25000,
+);
 
 it.each([
   "correlated",
@@ -234,21 +332,41 @@ for await(const line of readline.createInterface({input:process.stdin})) {
   }
 }, 15000);
 
-it("preserves an input producer failure as the query error", async () => {
-  const { root, file } = fixture(`process.stdin.resume();`);
+it("preserves an input producer failure and ignores approvals during cleanup", async () => {
+  const { root, file } = fixture(`import readline from 'node:readline';
+const emit=frame=>new Promise(resolve=>process.stdout.write(JSON.stringify(frame)+'\\n',resolve));
+for await(const line of readline.createInterface({input:process.stdin})) {
+  const frame=JSON.parse(line);
+  if(frame.type==='user'&&frame.message.content==='first') {
+    await emit({type:'system',subtype:'user_received'});
+  }
+  if(frame.request?.subtype==='shutdown') {
+    await emit({type:'control_request',request_id:'late',request:{subtype:'can_use_tool',tool_name:'Read'}});
+    await emit({type:'system',subtype:'late_approval_sent'});
+    process.exit(0);
+  }
+}`);
+  const canUseTool = vi.fn(async () => ({ behavior: "allow" as const }));
+  const failure = new Error("producer failed with original detail");
+  let failProducer!: () => void;
+  const release = new Promise<void>((resolve) => {
+    failProducer = resolve;
+  });
   async function* prompts() {
     yield "first";
-    throw new Error("producer failed with original detail");
+    await release;
+    throw failure;
   }
+  const stream = query({ prompt: prompts(), options: { cwd: root, cliModule: file, canUseTool } });
   try {
-    await expect(async () => {
-      for await (const message of query({
-        prompt: prompts(),
-        options: { cwd: root, cliModule: file },
-      }))
-        void message;
-    }).rejects.toThrow("producer failed with original detail");
+    expect((await stream.next()).value).toMatchObject({ subtype: "user_received" });
+    failProducer();
+    expect((await stream.next()).value).toMatchObject({ subtype: "late_approval_sent" });
+    await expect(stream.next()).rejects.toBe(failure);
+    expect(canUseTool).not.toHaveBeenCalled();
   } finally {
+    failProducer();
+    await stream.return(undefined);
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -318,6 +436,51 @@ it("external abort releases the parked input producer and preserves AbortError",
   }
 });
 
+it("external abort rejects pending RPCs and skips approvals received during shutdown", async () => {
+  const { root, file } = fixture(`import readline from 'node:readline';
+const emit=frame=>new Promise(resolve=>process.stdout.write(JSON.stringify(frame)+'\\n',resolve));
+for await(const line of readline.createInterface({input:process.stdin})) {
+  const frame=JSON.parse(line);
+  if(frame.type==='user') await emit({type:'system',subtype:'ready'});
+  if(frame.request?.subtype==='set_model') await emit({type:'system',subtype:'pending_rpc'});
+  if(frame.request?.subtype==='shutdown') {
+    await emit({type:'control_request',request_id:'late',request:{subtype:'can_use_tool',tool_name:'Read'}});
+    await emit({type:'system',subtype:'late_approval_sent'});
+    process.exit(0);
+  }
+}`);
+  const abort = new AbortController();
+  const abortFailure = { name: "AbortError", code: "ABORT_ERR", cause: "test cancellation" };
+  const approvals: string[] = [];
+  const stream = query({
+    prompt: "start",
+    options: {
+      cwd: root,
+      cliModule: file,
+      signal: abort.signal,
+      canUseTool: async (tool) => {
+        approvals.push(tool);
+        return { behavior: "allow" };
+      },
+    },
+  });
+  try {
+    expect((await stream.next()).value).toMatchObject({ subtype: "ready" });
+    const pending = stream.setModel("pending").catch((error: unknown) => error);
+    expect((await stream.next()).value).toMatchObject({ subtype: "pending_rpc" });
+    abort.abort(abortFailure.cause);
+    const afterAbort = stream.setPermissionMode("default").catch((error: unknown) => error);
+    expect((await stream.next()).value).toMatchObject({ subtype: "late_approval_sent" });
+    await expect(stream.next()).rejects.toMatchObject(abortFailure);
+    expect(approvals).toEqual([]);
+    await expect(pending).resolves.toMatchObject(abortFailure);
+    await expect(afterAbort).resolves.toMatchObject(abortFailure);
+  } finally {
+    await stream.return(undefined);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("does not wait forever for a prompt iterator's uncooperative return", async () => {
   const { root, file } = fixture(
     `process.stdin.once('data',()=>console.log(JSON.stringify({type:'system',subtype:'ready'})));process.stdin.resume();`,
@@ -357,8 +520,11 @@ await new Promise(resolve=>setTimeout(resolve,50));fs.writeFileSync('cleanup','f
 it("does not let EOF execute queued work when closing before pending results", async () => {
   const { root, file } = fixture(`import fs from 'node:fs';import readline from 'node:readline';
 for await(const line of readline.createInterface({input:process.stdin})) {
-  console.log(JSON.stringify({type:'system',subtype:'ready'}));
+  const frame=JSON.parse(line);
+  if(frame.type==='user'&&frame.message.content==='queued')
+    console.log(JSON.stringify({type:'system',subtype:'queued_received',pid:process.pid}));
 }
+await new Promise(resolve=>setTimeout(resolve,100));
 fs.writeFileSync('queued-effect','executed after cancellation');`);
   async function* prompts() {
     yield "first";
@@ -366,8 +532,16 @@ fs.writeFileSync('queued-effect','executed after cancellation');`);
   }
   const stream = query({ prompt: prompts(), options: { cwd: root, cliModule: file } });
   try {
-    await stream.next();
+    const { value: queued } = await stream.next();
+    expect(queued).toMatchObject({
+      type: "system",
+      subtype: "queued_received",
+      pid: expect.any(Number),
+    });
+    const pid = Number(queued?.pid);
     await stream.return(undefined);
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    await new Promise((resolve) => setTimeout(resolve, 150));
     expect(fs.existsSync(path.join(root, "queued-effect"))).toBe(false);
   } finally {
     await stream.return(undefined);

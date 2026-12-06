@@ -158,6 +158,8 @@ export interface MCPLoadOptions {
   namespace?: string;
   /** Plugin identity for reloading its connections. Empty for a manifestless directory. */
   pluginOwner?: string;
+  /** Working directory for stdio servers loaded from this configuration. */
+  cwd?: string;
   /** Require explicit approval before connecting servers from a project file. */
   requireTrust?: boolean;
   confirm?: (descriptions: string[]) => Promise<boolean>;
@@ -281,27 +283,32 @@ interface ServerEntry {
   pluginOwner?: string;
 }
 
+const STALE_MCP_TOOL = "MCP tool connection or definition changed; request the refreshed tool";
+
+interface ToolDefinition {
+  digest: string;
+  approvalFingerprint: string;
+  lifetime: AbortController;
+}
+
 // --- MCP Manager ---
 
 export class MCPManager {
   private servers: Map<string, ServerEntry> = new Map();
-  /**
-   * server name → (wrapped tool name → definition fingerprint).
-   *
-   * Per SERVER, not one flat map: two servers can legitimately produce the same
-   * wrapped name (`mcp__${server}__${tool}` — the plugin namespace separator and
-   * any server/tool name containing `__` make cross-server collisions routine),
-   * and `getAllTools()` resolves them "first server wins". A single flat map
-   * let the LOSER's fingerprint overwrite the winner's, so the surviving tool
-   * failed its own staleness check on every call and was permanently unusable
-   * with "definition changed; request the refreshed tool".
-   */
-  private toolDefinitions: Map<string, Map<string, string>> = new Map();
+  /** Each connection owns the definitions of its tools, even when names collide. */
+  private toolDefinitions = new WeakMap<Client, Map<string, ToolDefinition>>();
+
+  private removeToolDefinitions(client: Client): void {
+    const definitions = this.toolDefinitions.get(client);
+    this.toolDefinitions.delete(client);
+    for (const definition of definitions?.values() ?? []) definition.lifetime.abort(STALE_MCP_TOOL);
+  }
+
   clearApprovals(): void {
     // No-op retained for callers (session resume / disconnect): MCP approvals
     // are no longer cached manager-side — a one-time "yes" approves ONE call,
     // and sticky "always" grants live in the permission prompter's alwaysAllow
-    // set (keyed with the tool-definition fingerprint).
+    // set, keyed to the live connection and tool definition.
   }
   private elicitationHandler: ElicitationHandler | null = null;
   /**
@@ -429,6 +436,7 @@ export class MCPManager {
         options.namespace ? `${options.namespace}__${name}` : name,
         serverConfig,
         options.pluginOwner,
+        options.cwd,
       );
     }
   }
@@ -446,6 +454,7 @@ export class MCPManager {
     name: string,
     config: MCPServerConfig,
     pluginOwner?: string,
+    cwd?: string,
   ): Promise<boolean> {
     // Inline/agent-scoped callers do not pass through loadConfig(); apply the
     // same transport inference here before validation and trust diagnostics.
@@ -477,6 +486,7 @@ export class MCPManager {
           command: config.command,
           args: config.args || [],
           env: buildStdioEnv(config.env),
+          cwd,
         });
         activeTransport = transport;
         client = new Client(
@@ -610,6 +620,8 @@ export class MCPManager {
     connectedClient: Client,
   ): Tool[] {
     const manager = this;
+    const previous = this.toolDefinitions.get(connectedClient);
+    const definitions = new Map<string, ToolDefinition>();
     // A server listing the same tool name twice violates the protocol, but a
     // broken/hostile server can do it — and a duplicate would make the
     // registry's register() throw mid-swap. First listing wins.
@@ -647,16 +659,16 @@ export class MCPManager {
         };
 
         const toolName = `mcp__${name}__${remoteTool.name}`;
-        const definition = crypto
-          .createHash("sha256")
-          .update(JSON.stringify(remoteTool))
-          .digest("hex");
-        let definitions = this.toolDefinitions.get(name);
-        if (!definitions) {
-          definitions = new Map<string, string>();
-          this.toolDefinitions.set(name, definitions);
-        }
+        const digest = crypto.createHash("sha256").update(JSON.stringify(remoteTool)).digest("hex");
+        const prior = previous?.get(toolName);
+        const definition =
+          prior?.digest === digest
+            ? prior
+            : { digest, approvalFingerprint: crypto.randomUUID(), lifetime: new AbortController() };
         definitions.set(toolName, definition);
+        const isCurrent = () =>
+          this.servers.get(name)?.client === connectedClient &&
+          this.toolDefinitions.get(connectedClient)?.get(toolName) === definition;
 
         return {
           name: toolName,
@@ -681,6 +693,7 @@ export class MCPManager {
           requiresApproval: () => true,
 
           async call(input: Record<string, unknown>): Promise<ToolResult> {
+            if (!isCurrent()) return { content: "", error: STALE_MCP_TOOL };
             try {
               const result = await withTimeout(
                 `callTool(${toolName})`,
@@ -742,7 +755,11 @@ export class MCPManager {
 
               return { content: content || "(no text output)" };
             } catch (error) {
-              if (error instanceof TimeoutError) await manager.disconnectServer(name);
+              if (
+                error instanceof TimeoutError &&
+                manager.servers.get(name)?.client === connectedClient
+              )
+                await manager.disconnectServer(name);
               return {
                 content: "",
                 error: `MCP tool error (${toolName}): ${error instanceof Error ? error.message : String(error)}`,
@@ -761,7 +778,7 @@ export class MCPManager {
           },
 
           checkPermissions: async (
-            _input: Record<string, unknown>,
+            input: Record<string, unknown>,
             context: ToolContext,
           ): Promise<PermissionResult> => {
             // 16.10 (hardened): EVERY call to an MCP tool prompts unless the
@@ -774,22 +791,24 @@ export class MCPManager {
             // also revokes the grant. bypassPermissions/acceptEdits are
             // handled by the system level, so this returns allowed:true there
             // and lets the loop proceed.
+            if (!isCurrent()) return { allowed: false, reason: STALE_MCP_TOOL };
             if (context.permissionMode === "bypassPermissions") {
               return { allowed: true };
             }
-            if (this.toolDefinitions.get(name)?.get(toolName) !== definition)
-              return {
-                allowed: false,
-                reason: "MCP tool definition changed; request the refreshed tool",
-              };
+            const signal = context.abortSignal
+              ? AbortSignal.any([context.abortSignal, definition.lifetime.signal])
+              : definition.lifetime.signal;
+            if (signal.aborted) return { allowed: false, reason: "MCP tool approval cancelled" };
             const allowed = context.askUser
               ? await context.askUser(
                   { name: toolName, isReadOnly: () => false, requiresApproval: () => true } as Tool,
-                  { ..._input, __approvalFingerprint: definition },
+                  { ...input },
                   `MCP tool "${toolName}" — confirm this server action (choose "always" to stop re-prompting)`,
+                  { source: "tool", signal, approvalFingerprint: definition.approvalFingerprint },
                 )
               : false;
-            if (allowed) {
+            if (!isCurrent()) return { allowed: false, reason: STALE_MCP_TOOL };
+            if (allowed && !signal.aborted) {
               return { allowed: true };
             }
             return {
@@ -800,6 +819,9 @@ export class MCPManager {
         } as Tool;
       })
       .filter((t): t is Tool => t !== null);
+    this.toolDefinitions.set(connectedClient, definitions);
+    for (const [toolName, definition] of previous ?? [])
+      if (definitions.get(toolName) !== definition) definition.lifetime.abort(STALE_MCP_TOOL);
     return mcpTools;
   }
 
@@ -837,10 +859,6 @@ export class MCPManager {
       // while listTools was in flight. The old response owns no live state.
       return current?.tools.length ?? 0;
     }
-    const refreshed = new Set(toolsResult.tools.map((tool) => `mcp__${name}__${tool.name}`));
-    const definitions = this.toolDefinitions.get(name);
-    if (definitions)
-      for (const key of definitions.keys()) if (!refreshed.has(key)) definitions.delete(key);
     entry.tools = this.wrapRemoteTools(name, toolsResult.tools, entry.client);
     this.notifyToolsChanged(name);
     return entry.tools.length;
@@ -1081,11 +1099,11 @@ export class MCPManager {
    * Disconnect all MCP servers
    */
   async disconnectAll(): Promise<void> {
-    this.toolDefinitions.clear();
     const entries = [...this.servers.entries()];
     this.servers.clear();
     await Promise.all(
       entries.map(async ([name, server]) => {
+        this.removeToolDefinitions(server.client);
         await closeMcpConnection(`disconnect(${name})`, server.client, server.transport);
         console.log(`MCP server "${name}" disconnected.`);
       }),
@@ -1108,25 +1126,14 @@ export class MCPManager {
 
   /** Disconnect a single server by name */
   async disconnectServer(name: string): Promise<void> {
-    // Exact key, not a `mcp__${name}__` prefix scan: with a namespaced server
-    // ("plug__srv") the prefix form also matched "plug" and wiped definitions
-    // belonging to servers that are still connected.
-    this.toolDefinitions.delete(name);
     const server = this.servers.get(name);
     if (!server) return;
-    try {
-      await closeMcpConnection(`disconnect(${name})`, server.client, server.transport);
-    } finally {
-      // Closing the old transport may outlive a same-name reconnect. Only the
-      // connection captured above may remove itself; never delete its successor.
-      if (this.servers.get(name) === server) {
-        this.servers.delete(name);
-        // S2 covers list CHANGES; a server vanishing is one too — without this
-        // the dead server's wrapped tools linger in the live tools array and
-        // registry (and keep being advertised to the model) until restart.
-        this.notifyToolsChanged(name);
-      }
-    }
+    // Revoke ownership immediately. A late refresh or approval must not use it,
+    // and transport cleanup must not remove a newly connected replacement.
+    this.servers.delete(name);
+    this.removeToolDefinitions(server.client);
+    this.notifyToolsChanged(name);
+    await closeMcpConnection(`disconnect(${name})`, server.client, server.transport);
   }
 
   /**

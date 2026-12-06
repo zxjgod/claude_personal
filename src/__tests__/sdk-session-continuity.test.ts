@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import { createRequire } from "node:module";
@@ -5,9 +6,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
+import { collectToolResultArchives } from "../context-pipeline.js";
 import { PersistenceManager } from "../persistence.js";
-import { query, type SDKMessage } from "../sdk.js";
-import type { ContentBlock, Message } from "../types.js";
+import { query, type SDKMessage, type SDKPrompt } from "../sdk.js";
+import type { ContentBlock, Message, ToolResultMessage } from "../types.js";
 
 it("stops an already resumed CLI after another process rewinds its conversation", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-rewind-"));
@@ -550,6 +552,313 @@ it("recovers a single oversized tool batch and reads its exact original result",
   }
 }, 45000);
 
+it("recovers exact character pages of a long archived line in a new CLI process", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-cheap-archive-"));
+  const persistence = new PersistenceManager(root);
+  const sessionId = persistence.generateId();
+  const firstMarker = "FIRST EXACT PARSER DIAGNOSTIC";
+  const expected = "PRESERVE THIS EXACT PARSER DIAGNOSTIC";
+  const pageBoundary = 49_999;
+  const prefix = `${"x".repeat(42_000)}${firstMarker}`.padEnd(pageBoundary, "y");
+  const original = `${prefix}😀${"y".repeat(5000)}${expected}${"z".repeat(745_000)}`;
+  const history: Message[] = [
+    { role: "user", content: [{ type: "text", text: "Keep the parser diagnostic" }] },
+  ];
+  for (let index = 0; index < 10; index++) {
+    const id = `previous-${index}`;
+    history.push({
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id, type: "function", function: { name: "read", arguments: "{}" } }],
+    });
+    history.push({
+      role: "tool",
+      name: "read",
+      tool_call_id: id,
+      content: index === 0 ? original : `related file ${index}`,
+    });
+  }
+  let observedArchive: string | undefined;
+  let observedRecoveryInstructions: string | undefined;
+  let firstPage: string | undefined;
+  let secondPage: string | undefined;
+  let resume = false;
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw) as {
+      messages: Array<{ role: string; content: string; tool_call_id?: string }>;
+    };
+    firstPage = messages.find(
+      (m) => m.role === "tool" && m.tool_call_id === "recover-first",
+    )?.content;
+    secondPage = messages.find(
+      (m) => m.role === "tool" && m.tool_call_id === "recover-second",
+    )?.content;
+    const system = messages.find(
+      (m) => m.role === "system" && m.content.includes("[ARCHIVED TOOL RESULTS]"),
+    );
+    const catalog = system?.content.split("[ARCHIVED TOOL RESULTS]\n")[1]?.split("\n") ?? [];
+    const archive = catalog
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line))
+      .find((entry) => entry.toolCallId === "previous-0")?.path;
+    if (archive) {
+      observedArchive = archive;
+      observedRecoveryInstructions = system?.content;
+    }
+    const call = resume && !secondPage && archive;
+    const offset = Number(firstPage?.match(/call again with offset (\d+)/)?.[1] ?? 0);
+    const delta = call
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: firstPage ? "recover-second" : "recover-first",
+              type: "function",
+              function: {
+                name: "RestoreContext",
+                arguments: JSON.stringify({ tool_call_id: "previous-0", offset }),
+              },
+            },
+          ],
+        }
+      : {
+          content:
+            firstPage?.includes(firstMarker) && secondPage?.includes(expected)
+              ? "exact diagnostic recovered"
+              : "history reviewed",
+        };
+    response.setHeader("Content-Type", "text/event-stream");
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  async function run(prompt: string, text: string) {
+    const results: SDKMessage[] = [];
+    for await (const frame of query({
+      prompt,
+      options: {
+        cwd: root,
+        resume: sessionId,
+        tools: ["RestoreContext"],
+        cliModule: path.resolve("src/cli.ts"),
+        signal: AbortSignal.timeout(30000),
+        env: {
+          NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+          WORKSPACE_ROOT: root,
+          LLM_PROVIDER: "custom",
+          LLM_MODEL: "fixture",
+          LLM_API_KEY: "unused",
+          LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+          CCR_USER_CONFIG_DIR: path.join(root, "user"),
+          CCR_AUTO_MEMORY_EXTRACT: "0",
+        },
+      },
+    }))
+      if (frame.type === "result") results.push(frame);
+    expect(results).toEqual([
+      expect.objectContaining({ session_id: sessionId, is_error: false, result: text }),
+    ]);
+  }
+  try {
+    await persistence.save(sessionId, history);
+    await run("Review the existing history", "history reviewed");
+    const saved = await new PersistenceManager(root).load(sessionId);
+    const prior = saved?.messages.find((m) => m.role === "tool" && m.tool_call_id === "previous-0");
+    expect(prior).toMatchObject({ content: expect.stringContaining("[evicted:") });
+    expect(observedArchive).toEqual(expect.any(String));
+    expect(fs.readFileSync(observedArchive!, "utf8")).toBe(original);
+    observedArchive = undefined;
+    resume = true;
+    await run("Read the previous exact diagnostic", "exact diagnostic recovered");
+    expect(observedArchive).toEqual(expect.any(String));
+    expect(observedRecoveryInstructions).toContain("Use RestoreContext");
+    expect(firstPage).toContain(`${prefix}\n[... restored`);
+    expect(firstPage).toContain(`offset ${pageBoundary}`);
+    expect(secondPage).toContain(original.slice(pageBoundary, pageBoundary + 50_000));
+    expect(secondPage).toContain(`offset ${pageBoundary + 50_000}`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 65000);
+
+it("archives both reads when the provider reuses its tool ID and restores them after compaction", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-repeated-tool-id-"));
+  const sources = ["first", "second"].map((label) => {
+    const file = path.join(root, `${label}.txt`);
+    fs.writeFileSync(
+      file,
+      Array.from({ length: 80 }, () => `${label} ${"value ".repeat(15)}`).join("\n"),
+    );
+    return file;
+  });
+  const repeatedId = "provider-read";
+  const persistence = new PersistenceManager(root);
+  const summary = "Both configuration files were read.";
+  let firstRun = true;
+  let captured: ToolResultMessage[] = [];
+  let restored: string[] = [];
+  let parentCallIds: string[] = [];
+  let summaryCalls = 0;
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw) as { messages: Message[] };
+    const priorResults = messages.filter((message) => message.role === "tool");
+    const user = messages.filter(({ role }) => role === "user").at(-1);
+    let text = "configuration results captured";
+    let tool: { id: string; name: string; input: Record<string, string> } | undefined;
+    const overflow = () =>
+      response
+        .writeHead(400, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ error: { message: "maximum context length exceeded" } }));
+
+    if (firstRun) {
+      if (priorResults.length < sources.length) {
+        tool = {
+          id: repeatedId,
+          name: priorResults.length === 0 ? "read" : "Read",
+          input: { file_path: sources[priorResults.length] },
+        };
+      } else if (!captured.length) {
+        captured = priorResults;
+        parentCallIds = messages.flatMap((entry) =>
+          entry.role === "assistant" ? (entry.tool_calls ?? []).map(({ id }) => id) : [],
+        );
+        overflow();
+        return;
+      }
+    } else if (JSON.stringify(user?.content).includes("Summarize the conversation so far")) {
+      summaryCalls++;
+      text = summary;
+    } else if (
+      !messages.some(({ role, content }) => role === "system" && content.includes(summary))
+    ) {
+      overflow();
+      return;
+    } else {
+      const pages = priorResults.filter(({ tool_call_id }) => tool_call_id.startsWith("restore-"));
+      const requested = captured[pages.length];
+      if (requested) {
+        tool = {
+          id: `restore-${pages.length}`,
+          name: "RestoreContext",
+          input: { tool_call_id: requested.tool_call_id },
+        };
+      } else {
+        restored = pages.map(({ content }) =>
+          content.slice(content.indexOf("\n") + 1).replace(/\n\[\d+ms\]$/, ""),
+        );
+        text = "configuration results restored";
+      }
+    }
+    const delta = tool
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: tool.id,
+              type: "function",
+              function: { name: tool.name, arguments: JSON.stringify(tool.input) },
+            },
+          ],
+        }
+      : { content: text };
+    response.setHeader("Content-Type", "text/event-stream");
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: tool ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const run = async (prompt: string, resume?: string) => {
+    const frames: SDKMessage[] = [];
+    for await (const frame of query({
+      prompt,
+      options: {
+        cwd: root,
+        resume,
+        tools: ["Read", "RestoreContext"],
+        cliModule: path.resolve("src/cli.ts"),
+        signal: AbortSignal.timeout(30_000),
+        env: {
+          NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+          WORKSPACE_ROOT: root,
+          LLM_PROVIDER: "custom",
+          LLM_MODEL: "fixture",
+          LLM_API_KEY: "fixture-unused",
+          LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+          CCR_USER_CONFIG_DIR: path.join(root, "user"),
+          CCR_CONFIG_TRUST_STORE: path.join(root, "trust.json"),
+          CCR_AUTO_MEMORY_EXTRACT: "0",
+        },
+      },
+    }))
+      frames.push(frame);
+    return frames;
+  };
+  try {
+    const initial = await run("Read both configuration files");
+    const result = initial.find(({ type }) => type === "result");
+    expect(result).toMatchObject({ is_error: false, result: "configuration results captured" });
+    const sessionId = result?.session_id;
+    if (!sessionId) throw new Error("Missing session ID");
+    const saved = await persistence.load(sessionId);
+    if (!saved) throw new Error("Missing saved session");
+    await persistence.save(sessionId, [
+      ...saved.messages,
+      ...Array.from({ length: 27 }, () => ({
+        role: "assistant" as const,
+        content: "Inspected related configuration",
+      })),
+    ]);
+    for (const source of sources) fs.writeFileSync(source, "changed after reading");
+
+    firstRun = false;
+    const resumed = await run("Compact the history and restore the exact reads", sessionId);
+    expect(resumed.find(({ type }) => type === "result")).toMatchObject({
+      session_id: sessionId,
+      is_error: false,
+      result: "configuration results restored",
+    });
+    expect(summaryCalls).toBe(1);
+    expect(captured.map(({ content }) => content)).toMatchObject([
+      expect.stringContaining("first value"),
+      expect.stringContaining("second value"),
+    ]);
+    expect(restored).toEqual(captured.map(({ content }) => content));
+    const ids = captured.map(({ tool_call_id }) => tool_call_id);
+    expect(ids[0]).toBe(repeatedId);
+    expect(new Set(ids).size).toBe(2);
+    expect(parentCallIds).toEqual(ids);
+    const sdkBlocks = initial.flatMap(
+      ({ message }) =>
+        (message as { content?: Array<{ type: string; id?: string; tool_use_id?: string }> })
+          ?.content ?? [],
+    );
+    expect(sdkBlocks.filter(({ type }) => type === "tool_use").map(({ id }) => id)).toEqual(ids);
+    expect(
+      sdkBlocks.filter(({ type }) => type === "tool_result").map(({ tool_use_id }) => tool_use_id),
+    ).toEqual(ids);
+    const compacted = await persistence.load(sessionId);
+    expect(
+      compacted?.messages
+        .filter((message) => message.role === "tool")
+        .map(({ tool_call_id }) => tool_call_id),
+    ).toEqual(["restore-0", "restore-1"]);
+    expect(
+      collectToolResultArchives(compacted?.messages ?? []).map(({ toolCallId }) => toolCallId),
+    ).toEqual(ids);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 65000);
+
 it("resumes and compacts a saved image request through the real SDK, CLI and provider adapter", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-image-continuity-"));
   const original = "Match the screenshot and preserve the public API.";
@@ -922,3 +1231,211 @@ it("continues after interruption and resumes the same session in a new SDK-owned
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 60000);
+
+async function* manualCompactionPrompts(...prompts: SDKPrompt[]) {
+  yield* prompts;
+}
+
+async function openManualCompactionGateway() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-manual-compact-"));
+  const source = path.join(root, "routing.txt");
+  const readId = "manual-compact-read";
+  const requests: Array<{ user: string; messages: Message[] }> = [];
+  const server = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const { messages } = JSON.parse(body) as { messages: Message[] };
+    const latestUser = messages.filter(({ role }) => role === "user").at(-1);
+    const user = JSON.stringify(latestUser?.content ?? "");
+    requests.push({ user, messages });
+    const previousRead = messages.find(
+      (message): message is ToolResultMessage =>
+        message.role === "tool" && message.tool_call_id === readId,
+    );
+    const shouldRead = user.includes("SEED_MANUAL_COMPACTION") && !previousRead;
+    let text = "routing task acknowledged";
+    if (user.includes("Summarize the conversation so far")) {
+      const constraint = JSON.stringify(messages).match(/keep route [a-f\d-]{36}/)?.[0];
+      const observed = previousRead?.content.match(/Routing key: [a-f\d-]{36}/)?.[0];
+      text = `Continuation summary. ${constraint ?? "Missing constraint"}. ${observed ?? "Missing routing key"}.`;
+    }
+    const delta = shouldRead
+      ? {
+          tool_calls: [
+            {
+              index: 0,
+              id: readId,
+              type: "function",
+              function: { name: "Read", arguments: JSON.stringify({ file_path: source }) },
+            },
+          ],
+        }
+      : { content: text };
+    response.setHeader("Content-Type", "text/event-stream");
+    response.end(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: shouldRead ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  async function run(prompt: SDKPrompt | AsyncIterable<SDKPrompt>, resume?: string) {
+    const frames: SDKMessage[] = [];
+    const pids: number[] = [];
+    for await (const frame of query({
+      prompt,
+      options: {
+        cwd: root,
+        resume,
+        tools: ["Read"],
+        cliModule: path.resolve("src/cli.ts"),
+        signal: AbortSignal.timeout(30_000),
+        onDiagnostic(event) {
+          if (event.type === "process_spawned" && typeof event.pid === "number")
+            pids.push(event.pid);
+        },
+        env: {
+          NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
+          WORKSPACE_ROOT: root,
+          LLM_PROVIDER: "custom",
+          LLM_MODEL: "fixture",
+          LLM_API_KEY: "fixture-unused",
+          LLM_BASE_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+          CCR_FAST_MODEL: "",
+          CCR_USER_CONFIG_DIR: path.join(root, "user"),
+          CCR_CONFIG_TRUST_STORE: path.join(root, "trust.json"),
+          CCR_AUTO_MEMORY_EXTRACT: "0",
+        },
+      },
+    }))
+      frames.push(frame);
+    return { frames, pids };
+  }
+
+  async function close() {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  return { close, requests, run, source, readId };
+}
+
+it("manually compacts real user and Read history and resumes the summary in a new SDK-owned CLI", async () => {
+  const gateway = await openManualCompactionGateway();
+  const constraint = `keep route ${randomUUID()}`;
+  const routingKey = `Routing key: ${randomUUID()}`;
+  const rawToolExcerpt = `raw implementation detail ${randomUUID()}`;
+  const unsummarizedPrompt = `old preliminary sketch ${randomUUID()}`;
+  const recentPrompt = "Final recent instruction: preserve dispatch ordering.";
+  try {
+    fs.writeFileSync(
+      gateway.source,
+      `${routingKey}\n${rawToolExcerpt}\n${"unneeded detail\n".repeat(70)}`,
+    );
+    const initial = await gateway.run(
+      manualCompactionPrompts(
+        `SEED_MANUAL_COMPACTION. Inspect routing.txt and ${constraint}. ${unsummarizedPrompt}.`,
+        ...Array.from({ length: 11 }, (_, index) => `Reviewed recent routing detail ${index + 1}.`),
+        recentPrompt,
+      ),
+    );
+    const initialResults = initial.frames.filter(({ type }) => type === "result");
+    expect(initialResults).toHaveLength(13);
+    expect(initialResults.every(({ is_error }) => is_error === false)).toBe(true);
+    const sessionId = initialResults[0].session_id;
+    if (!sessionId) throw new Error("Missing session ID");
+    const read = gateway.requests
+      .flatMap(({ messages }) => messages)
+      .find((message) => message.role === "tool" && message.tool_call_id === gateway.readId);
+    expect(read).toMatchObject({ content: expect.stringContaining(routingKey) });
+    expect(read).toMatchObject({ content: expect.stringContaining(rawToolExcerpt) });
+    fs.writeFileSync(gateway.source, "routing key changed after inspection\n");
+
+    const requestsBeforeCompact = gateway.requests.length;
+    const compacted = await gateway.run(
+      manualCompactionPrompts("/compact", "CHECK_SAME_CLI_SUMMARY"),
+      sessionId,
+    );
+    const requestsAfterCompact = gateway.requests.slice(requestsBeforeCompact);
+    expect(requestsAfterCompact.map(({ user }) => user)).toEqual([
+      expect.stringContaining("Summarize the conversation so far"),
+      expect.stringContaining("CHECK_SAME_CLI_SUMMARY"),
+    ]);
+    const summaryInput = JSON.stringify(requestsAfterCompact[0].messages);
+    expect(summaryInput).toContain(constraint);
+    expect(summaryInput).toContain(routingKey);
+    expect(summaryInput).toContain(rawToolExcerpt);
+
+    const results = compacted.frames.filter(({ type }) => type === "result");
+    expect(results).toMatchObject([
+      { session_id: sessionId, is_error: false, input_id: expect.any(String) },
+      { session_id: sessionId, is_error: false, input_id: expect.any(String) },
+    ]);
+    const boundaries = compacted.frames.filter(({ subtype }) => subtype === "compact_boundary");
+    expect(boundaries).toMatchObject([
+      {
+        type: "system",
+        session_id: sessionId,
+        input_id: results[0].input_id,
+        compact_metadata: { trigger: "manual", persisted: true },
+      },
+    ]);
+    const { pre_messages, post_messages } = boundaries[0].compact_metadata ?? {};
+    if (typeof pre_messages !== "number" || typeof post_messages !== "number")
+      throw new Error("Missing compaction message counts");
+    expect(post_messages).toBeGreaterThan(0);
+    expect(post_messages).toBeLessThan(pre_messages);
+    expect(compacted.frames.indexOf(boundaries[0])).toBeLessThan(
+      compacted.frames.indexOf(results[0]),
+    );
+    expect(results[0].input_id).not.toBe(results[1].input_id);
+
+    const resumed = await gateway.run("CHECK_NEW_CLI_SUMMARY", sessionId);
+    expect(resumed.frames.filter(({ type }) => type === "result")).toMatchObject([
+      { session_id: sessionId, is_error: false, input_id: expect.any(String) },
+    ]);
+    expect([initial.pids, compacted.pids, resumed.pids].map(({ length }) => length)).toEqual([
+      1, 1, 1,
+    ]);
+    expect(new Set([...initial.pids, ...compacted.pids, ...resumed.pids]).size).toBe(3);
+    const resumedInput = gateway.requests.find(({ user }) =>
+      user.includes("CHECK_NEW_CLI_SUMMARY"),
+    );
+    expect(resumedInput).toBeDefined();
+    for (const request of [requestsAfterCompact[1], resumedInput]) {
+      const history = JSON.stringify(request?.messages);
+      expect(history).toContain(`Continuation summary. ${constraint}. ${routingKey}.`);
+      expect(history).toContain(recentPrompt);
+      expect(history).not.toContain(unsummarizedPrompt);
+      expect(history).not.toContain(rawToolExcerpt);
+      expect(history).not.toContain(gateway.readId);
+      expect(history).not.toContain('"/compact"');
+    }
+  } finally {
+    await gateway.close();
+  }
+}, 65_000);
+
+it("keeps short history unchanged and does not send /compact to the model", async () => {
+  const gateway = await openManualCompactionGateway();
+  try {
+    const prior = `Keep short-history requirement ${randomUUID()}.`;
+    const next = "Check continuity after short-history compaction.";
+    const { frames } = await gateway.run(
+      manualCompactionPrompts(prior, [{ type: "text", text: "/compact" }], next),
+    );
+    const results = frames.filter(({ type }) => type === "result");
+    expect(results).toHaveLength(3);
+    expect(results.every(({ is_error }) => is_error === false)).toBe(true);
+    expect(new Set(results.map(({ input_id }) => input_id)).size).toBe(3);
+    expect(new Set(results.map(({ session_id }) => session_id)).size).toBe(1);
+    expect(frames.some(({ subtype }) => subtype === "compact_boundary")).toBe(false);
+    expect(gateway.requests.map(({ user }) => user)).toEqual([
+      expect.stringContaining(prior),
+      expect.stringContaining(next),
+    ]);
+    expect(JSON.stringify(gateway.requests[1].messages)).toContain(prior);
+  } finally {
+    await gateway.close();
+  }
+}, 45_000);

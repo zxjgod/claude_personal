@@ -13,7 +13,7 @@ const python = process.platform === "win32" ? "python" : "python3";
 const hasPython = spawnSync(python, ["--version"], { windowsHide: true }).status === 0;
 
 // The Python SDK has no vitest-native harness; run its self-contained unittest
-// modules (Node fixture CLI, no provider needed) and skip where Python is absent.
+// modules with fixture CLIs and a local model endpoint where Python is available.
 it.skipIf(!hasPython)(
   "python SDK passes its protocol unittest suite",
   async () => {
@@ -25,7 +25,7 @@ it.skipIf(!hasPython)(
         windowsHide: true,
       },
     );
-    expect(stderr).toMatch(/Ran 28 tests/);
+    expect(stderr).toMatch(/Ran 35 tests/);
     expect(stderr).toContain("OK");
   },
   60000,
@@ -37,8 +37,11 @@ it.skipIf(!hasPython)(
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-python-client-"));
     const original = path.join(root, "unapproved.txt");
     const approved = path.join(root, "approved.txt");
-    const requests: Array<{ model: string; messages: Array<{ role: string; content: unknown }> }> =
-      [];
+    const requests: Array<{
+      model: string;
+      messages: Array<{ role: string; content: unknown }>;
+      tools?: Array<{ function: { name: string } }>;
+    }> = [];
     const server = http.createServer(async (request, response) => {
       let body = "";
       for await (const chunk of request) body += chunk;
@@ -77,7 +80,7 @@ it.skipIf(!hasPython)(
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const script = `import asyncio,json,os
-from ccr_sdk import CCRClient
+from ccr_sdk import CCRClient, query
 async def main():
     started,cancelled=asyncio.Event(),asyncio.Event()
     calls=[]
@@ -88,7 +91,7 @@ async def main():
             try: await asyncio.Event().wait()
             finally: cancelled.set()
         return {"behavior":"allow","updatedInput":{"file_path":os.environ["APPROVED_PATH"],"content":"approved by Python"}}
-    async with CCRClient(cli=os.environ["CLI_PATH"],can_use_tool=approve) as client:
+    async with CCRClient(cli=os.environ["CLI_PATH"],can_use_tool=approve,tools=["Write"]) as client:
         await client.query("INTERRUPT_WRITE")
         await asyncio.wait_for(started.wait(),15)
         await client.interrupt()
@@ -109,13 +112,13 @@ async def main():
         assert failure["error_scope"]=="session" and failure["is_error"],failure
         assert failure["session_id"]==second["session_id"] and "input_id" not in failure,failure
         assert any("Invalid stream-json image source" in error for error in failure["errors"]),failure
-    async with CCRClient(cli=os.environ["CLI_PATH"],resume=second["session_id"]) as resumed:
-        await resumed.query("RESUMED_CHECK")
-        third=[m async for m in resumed.receive_response()][-1]
-        assert not third["is_error"],third
-        assert third["session_id"]==second["session_id"]
-        assert all(frame.get("input_id") for frame in (first,second,third))
-        assert len({frame["input_id"] for frame in (first,second,third)})==3
+    restored=[m async for m in query("RESUMED_CHECK",cli=os.environ["CLI_PATH"],resume=second["session_id"],tools=[]) if m["type"]=="result"]
+    assert len(restored)==1,restored
+    third=restored[0]
+    assert not third["is_error"],third
+    assert third["session_id"]==second["session_id"]
+    assert all(frame.get("input_id") for frame in (first,second,third))
+    assert len({frame["input_id"] for frame in (first,second,third)})==3
     print(json.dumps({"callbacks":calls,"resumed":third["result"]}))
 asyncio.run(asyncio.wait_for(main(),35))
 `;
@@ -149,6 +152,10 @@ asyncio.run(asyncio.wait_for(main(),35))
       expect(requests.some((request) => request.model === "fixture-next")).toBe(true);
       expect(JSON.stringify(requests)).not.toContain("invalid-image-uri");
       const restored = requests.at(-1);
+      expect(
+        requests.slice(0, -1).map((request) => request.tools?.map((tool) => tool.function.name)),
+      ).toEqual([["write"], ["write"], ["write"]]);
+      expect(restored?.tools).toBeUndefined();
       expect(JSON.stringify(restored?.messages)).toContain("WRITE_NEXT");
       expect(JSON.stringify(restored?.messages)).toContain("data:image/png;base64,cG5n");
       expect(JSON.stringify(restored?.messages)).toContain("approved write complete");

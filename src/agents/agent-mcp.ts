@@ -15,6 +15,7 @@
 //   handle.close()                          → disconnectAll (try/finally)
 // ============================================================
 
+import * as path from "node:path";
 import {
   isMcpConfigTrusted,
   MCPManager,
@@ -53,17 +54,23 @@ function describeServer(name: string, cfg: MCPServerConfig): string {
  *
  * Fail-closed: without an interactive `askUser` (headless, tests), an
  * untrusted declaration is an ERROR, never a silent connect. A trust approval
- * is persisted per (agent, declarations-fingerprint) — editing the frontmatter
- * re-prompts.
+ * is persisted for the declarations and the execution workspace of enabled stdio servers.
  */
 export async function prepareAgentMcpServers(
   type: SubagentType,
   context: ToolContext,
+  executionWorkspace?: string,
 ): Promise<AgentMcpPrepare> {
   const servers = type.mcpServers;
   if (!servers || Object.keys(servers).length === 0) return { kind: "none" };
 
-  const trustKey = `agent-mcp:${type.name}`;
+  const usesStdio = Object.values(servers).some(
+    ({ disabled, type, command }) =>
+      !disabled && (type ?? (command ? "stdio" : "http")) === "stdio",
+  );
+  const stdioWorkspace = usesStdio ? executionWorkspace : undefined;
+  const agentKey = `agent-mcp:${type.name}`;
+  const trustKey = stdioWorkspace ? path.resolve(stdioWorkspace, agentKey) : agentKey;
   const raw = JSON.stringify(servers);
   if (!isMcpConfigTrusted(trustKey, raw)) {
     if (!context.askUser) {
@@ -77,6 +84,7 @@ export async function prepareAgentMcpServers(
       };
     }
     const lines = Object.entries(servers).map(([name, cfg]) => `  - ${describeServer(name, cfg)}`);
+    if (stdioWorkspace) lines.unshift(`Working directory: ${stdioWorkspace}`);
     const approved = await context.askUser(
       { name: "mcp" } as unknown as Tool,
       { server: `agent:${type.name}` },
@@ -104,7 +112,7 @@ export async function prepareAgentMcpServers(
       // as optional); for an AGENT's declared servers a missing server means
       // the run cannot do its job — surface it as an error instead of
       // returning a "ready" handle with tools missing (review fix).
-      const ok = await manager.connectServer(name, cfg);
+      const ok = await manager.connectServer(name, cfg, undefined, executionWorkspace);
       if (!ok)
         throw new Error(
           `MCP server "${name}" (${cfg.type}) failed to connect — see the CLI log above.`,

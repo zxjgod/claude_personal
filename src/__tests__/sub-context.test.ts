@@ -119,14 +119,13 @@ describe("deriveSubContext", () => {
 
   it("produces only the allow-listed keys", () => {
     // A regression guard: a field added to ToolContext later must not reach
-    // a worker unless deriveSubContext names it. Keys the caller did not
-    // override are present but undefined, which is equivalent to absent for
-    // every consumer (`if (context.x)`, `?? fallback`).
+    // an ordinary worker unless deriveSubContext includes it by default.
     const child = deriveSubContext(richParent());
     expect(Object.keys(child).sort()).toEqual(
       [
         "abortSignal",
         "askUser",
+        "checkpointSessionId",
         "hooks",
         "jobOwnerSessionId",
         "jobScope",
@@ -140,6 +139,33 @@ describe("deriveSubContext", () => {
         "workspaceRoot",
       ].sort(),
     );
+  });
+
+  it("forwards explicit legacy links only to a worker in their checkout", () => {
+    const parent = richParent();
+    const legacySubagentRuns = {
+      workspaceRoot: parent.workspaceRoot,
+      links: [{ agentId: "child", sessionId: "parent-agent-1234", invocationId: "call" }],
+    };
+    const withLinks = deriveSubContext(parent, { legacySubagentRuns });
+    expect(withLinks.legacySubagentRuns).toBe(legacySubagentRuns);
+    expect(deriveSubContext(withLinks)).not.toHaveProperty("legacySubagentRuns");
+    expect(
+      deriveSubContext(parent, { workspaceRoot: "other-checkout", legacySubagentRuns }),
+    ).not.toHaveProperty("legacySubagentRuns");
+  });
+
+  it("inherits file rewind ownership only within the same checkout", () => {
+    const parent = richParent();
+    const worker = { sessionId: "worker" };
+    expect(deriveSubContext(parent, worker).checkpointSessionId).toBeUndefined();
+
+    const delegatedParent = { ...parent, checkpointSessionId: "owner" };
+    expect(deriveSubContext(delegatedParent, worker).checkpointSessionId).toBe("owner");
+    expect(
+      deriveSubContext(delegatedParent, { ...worker, workspaceRoot: "isolated-worktree" })
+        .checkpointSessionId,
+    ).toBeUndefined();
   });
 
   it("defaults the nesting depth to 0 and does not inherit the parent's", () => {

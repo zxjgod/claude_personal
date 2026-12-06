@@ -9,8 +9,10 @@ import {
   latestCheckpointTurn,
   listTurns,
   restoreToTurn,
+  setCheckpointWorkspaceRootResolver,
 } from "../../checkpoint.js";
 import { sessionGoal, setSessionGoal } from "../../goal-runtime.js";
+import { HookRegistry } from "../../hooks.js";
 import { PersistenceManager } from "../../persistence.js";
 import {
   restoreSessionRuntime,
@@ -18,8 +20,10 @@ import {
   saveSessionRuntime,
 } from "../../session-runtime.js";
 import { createTask, listTasks, updateTask } from "../../structured-tasks.js";
-import { listRuns } from "../../subagent-store.js";
+import { listRuns, type SubagentRunRecord } from "../../subagent-store.js";
+import { setCoreToolsForSubagents } from "../../subagents.js";
 import { createAgents, deleteAgent, listAgents, runAgentTurn } from "../../team.js";
+import { executeSingleTool } from "../../tool-executor.js";
 import { NotebookEditTool } from "../../tools/breadth/index.js";
 import {
   SendMessageTool,
@@ -49,8 +53,13 @@ import { schedulerTick, startScheduler } from "../../tools/extended/scheduler.js
 import { TaskTool } from "../../tools/extended/task.js";
 import { createJob, listJobs, settleJob } from "../../tools/job-store.js";
 import { TuiStore } from "../../tui/store.js";
-import type { AskUserFn, Message } from "../../types.js";
-import { listWorkflows, runWorkflow } from "../../workflow.js";
+import {
+  type AskUserFn,
+  isPendingToolResult,
+  type Message,
+  type SubAgentProgress,
+  type ToolResultMessage,
+} from "../../types.js";
 
 const [mode, root, sessionId = "owner", runId, args = "original"] = process.argv.slice(2);
 const emit = (value: unknown) => console.log(JSON.stringify(value));
@@ -66,6 +75,7 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
     const saved = await persistence.load(sessionId);
     emit({ turns: listTurns(sessionId), messages: saved?.messages });
   } else {
+    if (args === "observed-resume") emit({ resuming: true });
     const session = await persistence.loadForResume(sessionId);
     if (!session) throw new Error("Checkpoint test session missing");
     const { messages } = session;
@@ -102,13 +112,21 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
         if (!current) throw new Error("Checkpoint test session missing");
         messages.splice(0, messages.length, ...current.messages);
         emit({ resumed: true });
-      } else if (line === "rewind" || line === "rewind-observed" || line === "fork-rewind") {
-        const turn = latestCheckpointTurn(messages, sessionId);
-        if (line !== "rewind") emit({ rewindStarted: true });
+      } else if (
+        line === "rewind" ||
+        line === "rewind-observed" ||
+        line === "fork-rewind" ||
+        line.startsWith("rewind:")
+      ) {
+        const visibleThrough = latestCheckpointTurn(messages, sessionId);
+        const turn = line.startsWith("rewind:")
+          ? Number(line.slice("rewind:".length))
+          : visibleThrough;
+        if (line === "rewind-observed" || line === "fork-rewind") emit({ rewindStarted: true });
         emit(
           line === "fork-rewind"
-            ? forkCheckpoints(sessionId, `${sessionId}-fork`, { turn, visibleThrough: turn })
-            : restoreToTurn(sessionId, turn, turn),
+            ? forkCheckpoints(sessionId, `${sessionId}-fork`, { turn, visibleThrough })
+            : restoreToTurn(sessionId, turn, visibleThrough),
         );
       } else {
         const torn = line.startsWith("tear:");
@@ -138,8 +156,14 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
           if (parked) {
             const canonicalFilePath = path.join(fs.realpathSync.native(root), file);
             fs.writeFileSync = (target, ...params) => {
-              if (target === canonicalFilePath) {
-                if (torn) writeFileSync(target, "partial", "utf8");
+              const staging =
+                typeof target === "string" &&
+                ((path.dirname(target) === path.dirname(canonicalFilePath) &&
+                  path.basename(target).startsWith(".ccr-write-")) ||
+                  (path.dirname(path.dirname(target)) === path.dirname(canonicalFilePath) &&
+                    path.basename(path.dirname(target)).startsWith(".ccr-write-")));
+              if (target === canonicalFilePath || staging) {
+                if (torn) writeFileSync(target, "partial", params[1]);
                 emit({ paused: file });
                 const release = path.join(root, "release-write");
                 const deadline = Date.now() + 8000;
@@ -199,11 +223,70 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
   );
 } else if (mode === "agent-list") {
   emit(listRuns(root, sessionId));
-} else if (mode === "agent-run") {
+} else if (mode === "agent-run" || mode === "agent-checkpoint") {
+  const checkpointFixture = mode === "agent-checkpoint";
+  const [kind, failurePhase] = args.split(":");
+  const nested = failurePhase === "nested";
+  if (nested) setCoreToolsForSubagents([AgentTool, TaskTool, ReadTool, WriteTool]);
+  if (failurePhase === "rewind") {
+    setCheckpointWorkspaceRootResolver(() => root);
+    bindCheckpointSession(sessionId, root);
+  }
+  const review = failurePhase === "review" ? new HookRegistry() : undefined;
+  review?.register({
+    matcher: "*",
+    stop: ({ stopHookActive }) =>
+      stopHookActive ? {} : { blockingError: "Verify the original receipt before finishing." },
+  });
+  if (checkpointFixture) {
+    process.env.CLAUDE_CODE_DISABLE_SUBAGENT_OUTPUT_SCAN = "1";
+    process.env.CCR_AUDIT_LOG = path.join(root, "checkpoint-audit.jsonl");
+    const runDirectory = path.join(root, ".claude", "sessions", `subagents-${sessionId}`);
+    const receipt = path.join(fs.realpathSync.native(root), "receipt.txt");
+    const effects = path.join(root, "receipt-writes.jsonl");
+    const rename = fs.renameSync;
+    let failed = false;
+    fs.renameSync = (from, to) => {
+      const destination = String(to);
+      if (
+        !failed &&
+        failurePhase &&
+        path.dirname(destination) === runDirectory &&
+        destination.endsWith(".json")
+      ) {
+        const snapshot: SubagentRunRecord = JSON.parse(fs.readFileSync(from, "utf8"));
+        const writeResult = snapshot.messages.find(
+          (message): message is ToolResultMessage =>
+            message.role === "tool" && message.tool_call_id === "initial-receipt-write",
+        );
+        const last = snapshot.messages.at(-1);
+        const checkpoint =
+          (failurePhase === "before" && writeResult?.outcomeUnknown === true) ||
+          (failurePhase === "after" && writeResult && !isPendingToolResult(writeResult)) ||
+          (failurePhase === "review" && last?.role === "user" && last.synthetic);
+        if (checkpoint) {
+          failed = true;
+          emit({ checkpointFailure: failurePhase, agentId: snapshot.agentId });
+          throw Object.assign(new Error("ENOSPC: simulated checkpoint disk full"), {
+            code: "ENOSPC",
+          });
+        }
+      }
+      rename(from, to);
+      if (destination === receipt) fs.appendFileSync(effects, `${process.pid}\n`, "utf8");
+    };
+    syncBuiltinESMExports();
+  }
   const context = {
     workspaceRoot: root,
     sessionId,
-    permissionMode: "default" as const,
+    hooks: review,
+    onSubAgentProgress: nested
+      ? ({ phase, agentId }: SubAgentProgress) => {
+          if (phase === "started") emit({ workerStarted: agentId });
+        }
+      : undefined,
+    permissionMode: checkpointFixture ? ("bypassPermissions" as const) : ("default" as const),
     modelConfig: {
       provider: "custom" as const,
       model: "fixture",
@@ -213,9 +296,32 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
   };
   emit({ ready: true });
   for await (const command of readline.createInterface({ input: process.stdin })) {
-    const input = JSON.parse(command) as { prompt: string; resume?: string };
+    const input = JSON.parse(command) as {
+      prompt: string;
+      resume?: string;
+      isolation?: "worktree";
+    };
+    if (checkpointFixture) {
+      const tool = kind === "task" ? TaskTool : AgentTool;
+      emit(
+        await executeSingleTool(
+          {
+            id: "parent-delegation",
+            type: "function",
+            function: {
+              name: tool.name,
+              arguments: JSON.stringify({ ...input, description: "fixture" }),
+            },
+          },
+          [tool],
+          context,
+          async () => true,
+        ),
+      );
+      continue;
+    }
     emit(
-      args === "task"
+      kind === "task"
         ? await TaskTool.call({ ...input, description: "fixture" }, context)
         : await AgentTool.call(
             {
@@ -258,6 +364,18 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
     sessionId,
     permissionMode: "default" as const,
     askUser,
+    hooks: args.startsWith("idle-hook-")
+      ? {
+          runPre: async () => ({}),
+          runPost: async () => ({}),
+          runEvent: (event: string) => {
+            if (event !== "TeammateIdle") return Promise.resolve();
+            if (args === "idle-hook-error") throw new Error("TeammateIdle fixture failure");
+            emit({ idleHook: true });
+            return new Promise<void>(() => setInterval(() => {}, 1000));
+          },
+        }
+      : undefined,
     modelConfig: {
       provider: "custom" as const,
       model: "fixture",
@@ -627,54 +745,6 @@ if (mode === "checkpoints-seed" || mode === "checkpoints-write" || mode === "che
   emit({
     due: collectDueCronJobs(new Date(), scope).map(({ job }) => job.prompt),
     duplicate: collectDueCronJobs(new Date(), scope).map(({ job }) => job.prompt),
-  });
-} else if (mode === "workflow-list") {
-  emit(listWorkflows({ workspaceRoot: root, sessionId }));
-} else if (
-  [
-    "workflow-seed",
-    "workflow-crash",
-    "workflow-resume",
-    "workflow-retry",
-    "workflow-reconcile",
-    "workflow-hold-retry",
-  ].includes(mode)
-) {
-  const revised = args === "revised-plan";
-  const first = revised ? "revised first" : "first";
-  const plan = JSON.stringify({ steps: [{ agent: first }, { agent: "second" }] });
-  const hold = ["workflow-seed", "workflow-crash", "workflow-hold-retry"].includes(mode);
-  if (hold) setInterval(() => {}, 1000);
-  const result = await runWorkflow(
-    plan,
-    { workspaceRoot: root, sessionId, permissionMode: "default" },
-    {
-      args: revised || mode === "workflow-reconcile" ? "original" : args,
-      resumeFromRunId: runId || undefined,
-      ...(["workflow-retry", "workflow-hold-retry"].includes(mode) && { retryUnconfirmed: true }),
-      ...(mode === "workflow-reconcile" && { reconcileUnconfirmed: JSON.parse(args) }),
-      agentRunner: async (prompt) => {
-        if (hold && prompt === (revised ? first : "second")) {
-          if (mode !== "workflow-seed")
-            fs.appendFileSync(path.join(root, "calls.txt"), `${prompt}\n`);
-          const file = fs
-            .readdirSync(path.join(root, ".claude", "workflow-runs"))
-            .find((entry) => entry.endsWith(".json") && entry !== `${sessionId}-${runId}.json`);
-          emit({ ready: true, runId: file?.slice(sessionId.length + 1, -5) });
-          await new Promise(() => {});
-        }
-        fs.appendFileSync(path.join(root, "calls.txt"), `${prompt}\n`);
-        return `report:${prompt}`;
-      },
-    },
-  );
-  emit({
-    id: result.id,
-    status: result.status,
-    result: result.result,
-    logs: result.logs,
-    checkpointId: result.checkpointId,
-    unconfirmedWorkers: result.unconfirmedWorkers,
   });
 } else {
   throw new Error(`Unknown fixture mode: ${mode}`);

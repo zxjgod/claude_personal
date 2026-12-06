@@ -11,7 +11,7 @@ import { beginUserTurn } from "./checkpoint.js";
 import { resolveMaxTurns } from "./cli-config.js";
 import { formatCliError } from "./cli-errors.js";
 import type { ReplInput } from "./cli-input.js";
-import type { SessionState } from "./cli-session.js";
+import type { InteractiveToolCheckpoint, SessionState } from "./cli-session.js";
 import type { CommandContext } from "./commands/types.js";
 import { handleSlashCommand } from "./commands.js";
 import type { HookRegistry } from "./hooks.js";
@@ -48,6 +48,8 @@ import type {
 } from "./types.js";
 
 export interface ReplDeps {
+  toolCheckpoint?: InteractiveToolCheckpoint;
+  saveModelContinuation?: (messages: Message[]) => Promise<void>;
   onJobShutdown?: () => void | Promise<void>;
   messages: Message[];
   tools: Tool[];
@@ -55,6 +57,7 @@ export interface ReplDeps {
   modelConfig: ModelConfig;
   /** Rebuilt each turn so /goal or /output-style changes take effect. */
   buildTurnSystemPrompt: () => string;
+  refreshWorkspaceExtensions?: () => Promise<void>;
   /** Live getter — /cd can move the workspace mid-session. */
   getWorkspaceRoot: () => string;
   permissionModeState: {
@@ -116,6 +119,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
     isInteractive,
     quiet,
     getShowTokens,
+    toolCheckpoint,
   } = deps;
   const { persistence, session, recordTranscript, stats: sessionStats, telemetry } = deps.state;
 
@@ -128,6 +132,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
     taskState?: import("./session-memory.js").TaskState;
     lastTerminalReason?: string;
   }): void => {
+    if (toolCheckpoint?.failure) return;
     persistence.save(session.id, messages, opts).catch((err) => {
       console.error("Warning: session auto-save failed:", formatCliError(err));
     });
@@ -156,6 +161,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
   // signal handlers didn't exist for the whole session. Idempotent — safe to
   // call multiple times.
   let cleanedUp = false;
+  let turnInProgress = false;
   async function cleanup(): Promise<void> {
     if (cleanedUp) return;
     cleanedUp = true;
@@ -186,13 +192,16 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
     } catch {
       /* best-effort teardown */
     }
-    try {
-      await persistence.save(session.id, messages, {
-        taskState: "stopped_by_user",
-        waitForLock: true,
-      });
-    } catch (err) {
-      console.error("Warning: failed to save session on exit:", formatCliError(err));
+    // A fatal signal can run cleanup while the live tool batch still owns its snapshot.
+    if (!toolCheckpoint?.failure && !(toolCheckpoint && turnInProgress)) {
+      try {
+        await persistence.save(session.id, messages, {
+          taskState: "stopped_by_user",
+          waitForLock: true,
+        });
+      } catch (err) {
+        console.error("Warning: failed to save session on exit:", formatCliError(err));
+      }
     }
     try {
       await deps.onJobShutdown?.();
@@ -222,7 +231,6 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
   // delivers a signal to EVERY listener, so without this flag a mid-turn
   // Ctrl+C would BOTH abort the turn (per-turn handler) and kill the process
   // (top-level handler) at the same time.
-  let turnInProgress = false;
   // Review fix ("SIGINT 监听器泄漏致 Ctrl+C 失效"): the per-turn handler is
   // installed at the turn's start and removed after it — but ONLY on the
   // happy path. A throw from the turn body (permission prompt failure,
@@ -309,6 +317,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
       process.on("SIGINT", onSigint);
       let expandUserFileRefs = true;
       try {
+        await deps.refreshWorkspaceExtensions?.();
         // Local slash commands run before anything is sent to the model.
         if (userInput.startsWith("/")) {
           const commandContext = makeCommandContext();
@@ -437,6 +446,9 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                 ? { ...modelConfig, options: { ...modelConfig.options, ccrLoopExecution: ticket } }
                 : modelConfig;
               const loop = agentLoop(messages, tools, withLoopBudget(callModel), roundConfig, {
+                requireToolBatchCheckpoint: toolCheckpoint ? "mutating" : undefined,
+                saveToolBatchProgress: toolCheckpoint?.save,
+                saveModelContinuation: deps.saveModelContinuation,
                 systemPrompt: turnSystemPrompt,
                 maxTurns: resolveMaxTurns(),
                 toolContext: {
@@ -680,6 +692,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
 
                   case "error":
                     outcome.error = event.error;
+                    if (toolCheckpoint?.failure) outcome.aborted = true;
                     floatingSave({ taskState: "failed" });
                     spinner.stop();
                     renderer.flush();
@@ -747,6 +760,10 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
           },
         );
         spinner.stop();
+        if (toolCheckpoint?.failure) {
+          process.exitCode = 1;
+          break;
+        }
 
         console.log(""); // New line after response
         // Ensure Windows terminals paint the final buffered line before readline

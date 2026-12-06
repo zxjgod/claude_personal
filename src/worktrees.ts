@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { type ExecFileException, execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -24,12 +24,21 @@ export function isRegisteredWorktree(root: string): boolean {
 }
 
 export async function worktreeGit(args: string[], cwd: string): Promise<string> {
-  const { stdout } = await execFileAsync(resolveGitExecutable(), args, {
-    cwd,
-    timeout: 15000,
-    windowsHide: true,
-  });
-  return stdout.trim();
+  try {
+    const { stdout } = await execFileAsync(resolveGitExecutable(), args, {
+      cwd,
+      timeout: 15000,
+      windowsHide: true,
+    });
+    return stdout.trim();
+  } catch (error) {
+    // Agent and CLI callers may serialize the exception as text.
+    if (error instanceof Error) {
+      const { code, signal, killed } = error as ExecFileException;
+      error.message = `${error.message.trimEnd()}\nGit process: code=${code ?? "null"}, signal=${signal ?? "null"}, killed=${killed ?? "unknown"}`;
+    }
+    throw error;
+  }
 }
 
 export function activeWorkspace(sessionId: string, fallback: string): string {
@@ -90,6 +99,10 @@ export async function createIsolatedWorktree(
     repository: fs.realpathSync.native(repository),
     baseCommit,
   };
+}
+
+export function createAgentWorktree(repository: string): Promise<WorktreeInfo> {
+  return createIsolatedWorktree(repository, randomWorktreeName("agent-wt"));
 }
 
 export async function openExistingWorktree(

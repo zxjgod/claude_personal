@@ -52,6 +52,21 @@ describe("renameWithRetry", () => {
     expect(fs.existsSync(from)).toBe(false);
   });
 
+  it("preserves the old file if the pending rename is cancelled before a retry", async () => {
+    const controller = new AbortController();
+    const cancelled = new Error("compaction cancelled");
+    vi.mocked(renameMock).mockImplementationOnce(async () => {
+      controller.abort(cancelled);
+      throw errno("EBUSY");
+    });
+    await expect(
+      renameWithRetry(from, to, 3, () => controller.signal.throwIfAborted()),
+    ).rejects.toBe(cancelled);
+    expect(renameMock).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(to, "utf8")).toBe("old");
+    expect(fs.readFileSync(from, "utf8")).toBe("new");
+  });
+
   it.each(["EPERM", "EBUSY", "EACCES"])("retries past a transient %s", async (code) => {
     let calls = 0;
     (renameMock as unknown as Mock).mockImplementation(async () => {
@@ -121,6 +136,20 @@ describe("renameSyncWithRetry", () => {
       expect.objectContaining({ code: "EPERM" }),
     );
     expect(renameSyncMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rechecks the destination before a retry", () => {
+    (renameSyncMock as unknown as Mock).mockImplementation(() => {
+      fs.writeFileSync(to, "external edit");
+      throw errno("EPERM");
+    });
+    expect(() =>
+      renameSyncWithRetry(from, to, undefined, () => {
+        if (fs.readFileSync(to, "utf8") !== "old") throw new Error("Destination changed");
+      }),
+    ).toThrow("Destination changed");
+    expect(renameSyncMock).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(to, "utf8")).toBe("external edit");
   });
 
   it("does not retry a permanent error", () => {

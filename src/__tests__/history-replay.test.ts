@@ -91,6 +91,20 @@ describe("messagesToTranscript", () => {
     expect((item as any).result.result.content).toBe("rm: permission denied");
   });
 
+  it("preserves literal error tags in a saved successful tool result", () => {
+    const content = "<tool_use_error>literal source content</tool_use_error>";
+    const [item] = messagesToTranscript([
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: "c1", name: "read", content, isError: false },
+    ]);
+    expect(item).toMatchObject({ kind: "tool", result: { formatted: content } });
+    expect(item).not.toMatchObject({ result: { isError: true } });
+  });
+
   it("skips synthetic tool-image and continuation user messages (F2)", () => {
     const msgs: Message[] = [
       { role: "user", content: [{ type: "text", text: "read report.pdf" }] },

@@ -1,9 +1,10 @@
 {
-  "version": "profile-workspace-v1",
+  "version": "profile-workspace-v2",
   "patchReplay": true,
   "maxTurns": 24,
   "maxOutputTokens": 4096,
   "timeoutMs": 360000,
+  "availableTools": ["Read", "Glob", "Grep", "Edit", "Write", "Bash"],
   "allowedTools": ["Read", "Glob", "Grep", "Edit", "Write"],
   "disallowedTools": ["Agent", "Task", "Workflow"],
   "cases": [

@@ -33,8 +33,14 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
  * Genuinely permanent errors (ENOENT, EXDEV, a directory in the way) still
  * throw on the first attempt — only sharing violations are retried.
  */
-export async function renameWithRetry(from: string, to: string, attempts = 6): Promise<void> {
+export async function renameWithRetry(
+  from: string,
+  to: string,
+  attempts = 6,
+  beforeAttempt?: () => void,
+): Promise<void> {
   for (let attempt = 1; ; attempt++) {
+    beforeAttempt?.();
     try {
       await fsPromises.rename(from, to);
       return;
@@ -65,8 +71,14 @@ function sleepSync(ms: number): void {
  * throws on the first attempt. Blocking up to ~150ms on a transient violation is
  * strictly cheaper than the alternative, which is silently losing the write.
  */
-export function renameSyncWithRetry(from: string, to: string, attempts = 6): void {
+export function renameSyncWithRetry(
+  from: string,
+  to: string,
+  attempts = 6,
+  beforeAttempt?: () => void,
+): void {
   for (let attempt = 1; ; attempt++) {
+    beforeAttempt?.();
     try {
       fs.renameSync(from, to);
       return;

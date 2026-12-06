@@ -17,6 +17,35 @@ function mem(text: string): ExtractedMemory {
   return { id: text, ts: "2026-06-30T00:00:00Z", source: "manual", text };
 }
 
+function wordSegmenter(split: (text: string) => string[]) {
+  return class {
+    segment(input: string) {
+      let index = 0;
+      return split(input).map((segment) => {
+        const word = { segment, index, input, isWordLike: true };
+        index += segment.length;
+        return word;
+      });
+    }
+  };
+}
+
+async function withSegmenter(
+  segmenter: unknown,
+  check: (prefetch: typeof import("../prefetch.js")) => void,
+) {
+  const shim = Intl as unknown as { Segmenter?: unknown };
+  const original = shim.Segmenter;
+  shim.Segmenter = segmenter;
+  try {
+    vi.resetModules();
+    check(await import("../prefetch.js"));
+  } finally {
+    shim.Segmenter = original;
+    vi.resetModules();
+  }
+}
+
 const skills: SkillInfo[] = [
   { name: "security-review", description: "Security review of pending changes" },
   { name: "deep-research", description: "Fan out web searches and synthesize a report" },
@@ -80,22 +109,35 @@ describe("keywords (CJK)", () => {
     expect(k.size).toBeGreaterThanOrEqual(2);
   });
 
-  it("falls back to bigrams when Intl.Segmenter is unavailable", async () => {
-    const shim = Intl as unknown as { Segmenter?: unknown };
-    const orig = shim.Segmenter;
-    shim.Segmenter = undefined;
-    try {
-      vi.resetModules();
-      const fresh = await import("../prefetch.js");
-      const k = fresh.keywords("数据库查询很慢");
-      expect(k.size).toBeGreaterThan(0);
-      // Bigram degradation must still match against another bigram set.
-      const ranked = fresh.rankMemories("数据库查询很慢", [mem("数据库查询要走索引")]);
-      expect(ranked.length).toBeGreaterThan(0);
-    } finally {
-      shim.Segmenter = orig;
-      vi.resetModules();
-    }
+  it.each([
+    ["is unavailable", undefined],
+    ["returns the entire run", wordSegmenter((text) => [text])],
+    ["returns only individual characters", wordSegmenter((text) => [...text])],
+  ])("falls back to bigrams when Intl.Segmenter %s", async (_description, segmenter) => {
+    await withSegmenter(segmenter, (fresh) => {
+      const relevant = mem("数据库查询要走索引");
+      const ranked = fresh.rankMemories("数据库查询很慢怎么优化", [
+        mem("部署前要先跑集成测试"),
+        relevant,
+      ]);
+      expect(ranked.map(({ memory }) => memory)).toEqual([relevant]);
+      expect(fresh.keywords("我们，可以，数据库查询 + Vitest and")).toEqual(
+        new Set(["数据", "据库", "库查", "查询", "vitest"]),
+      );
+    });
+  });
+
+  it("keeps word boundaries and stopwords with a working Chinese segmenter", async () => {
+    const segmenter = wordSegmenter(
+      (text) => text.match(/数据库|查询|需要|优化|我们|可以|./g) ?? [],
+    );
+    await withSegmenter(segmenter, (fresh) => {
+      expect(fresh.keywords("我们可以数据库查询 + Vitest and")).toEqual(
+        new Set(["数据库", "查询", "vitest"]),
+      );
+      expect(fresh.keywords("数据库")).toEqual(new Set(["数据库"]));
+      expect(fresh.keywords("甲乙丙")).toEqual(new Set());
+    });
   });
 });
 

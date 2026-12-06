@@ -141,6 +141,27 @@ describe("prepareAgentMcpServers (#14-B)", () => {
     if (r2.kind === "ready") await r2.handle.close();
   });
 
+  it("reuses declaration trust for remote servers when an isolated workspace is specified", async () => {
+    const agent: SubagentType = {
+      ...agentWithMcp(),
+      mcpServers: {
+        web: { type: "http", url: "https://mcp.example.test/api" },
+        disabled: { type: "stdio", command: "unused", disabled: true },
+      },
+    };
+    const approver = vi.fn(async () => true);
+    const first = await prepareAgentMcpServers(agent, { ...ctx, askUser: approver });
+    expect(first.kind).toBe("ready");
+    if (first.kind === "ready") await first.handle.close();
+
+    const isolated = path.join(path.dirname(storeFile), "worktree");
+    const resumed = await prepareAgentMcpServers(agent, ctx, isolated);
+    expect(resumed.kind).toBe("ready");
+    if (resumed.kind === "ready") await resumed.handle.close();
+    expect(approver).toHaveBeenCalledTimes(1);
+    expect(connectCalls.map(([name]) => name)).toEqual(["web", "web"]);
+  });
+
   it("connect failure cleans up partial connections and errors", async () => {
     ctx.askUser = async () => true;
     failOnConnect = "web";

@@ -35,4 +35,22 @@ describe("Grep batching bounds", () => {
     const result = await GrepTool.call({ pattern: "x", path: "no/such/dir" }, ctx);
     expect(result.error).toContain("Path not found");
   });
+
+  it("pages positions in path order across ripgrep batches", async () => {
+    for (let i = 34; i >= 0; i--) {
+      fs.writeFileSync(path.join(fixture, `f${String(i).padStart(2, "0")}.txt`), "😀 hit\n");
+    }
+    const paths = [];
+    for (const offset of [31, 33]) {
+      const page = await GrepTool.call(
+        { pattern: "hit", output_mode: "positions", offset, head_limit: 2 },
+        ctx,
+      );
+      expect(page.error).toBeUndefined();
+      expect(page.truncated).toBe(offset === 31);
+      for (const row of page.content.split("\n"))
+        paths.push(path.basename(JSON.parse(row).file_path));
+    }
+    expect(paths).toEqual(["f31.txt", "f32.txt", "f33.txt", "f34.txt"]);
+  });
 });

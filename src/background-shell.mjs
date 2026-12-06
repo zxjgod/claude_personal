@@ -10,17 +10,29 @@ let stopping = false;
 let exited = false;
 let finished = false;
 let killAttempt;
+let cleanupTimer;
+let foreground = false;
+const cleanupWarning = "Windows descendant cleanup could not be confirmed; some processes may still be running.";
+
+function finishUnconfirmed() {
+  const exit = () => process.exit(1);
+  if (!process.connected) return exit();
+  process.send({ type: "shell_exit", cleanupWarning, exitCode: child.exitCode }, exit);
+}
 
 function stop() {
   if (!child?.pid || stopping || finished) return;
   stopping = true;
   if (windows) {
     const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows";
+    // A process created during taskkill's tree snapshot can outlive the shell
+    // and hold its inherited output pipe. Its PID cannot be safely inferred.
+    if (foreground) cleanupTimer = setTimeout(finishUnconfirmed, 2500);
     if (exited) return;
     killAttempt = new Promise((resolve) => {
       const killer = spawn(join(systemRoot, "System32", "taskkill.exe"), [
         "/PID", String(child.pid), "/T", "/F",
-      ], { windowsHide: true, stdio: "ignore", detached: true });
+      ], { windowsHide: true, stdio: "ignore", detached: true, timeout: foreground ? 2500 : undefined });
       killer.once("error", (error) => {
         console.error(`background process cleanup failed: ${error.message}`);
         if (!exited) child.kill("SIGKILL");
@@ -57,6 +69,7 @@ process.on("message", (message) => {
     return;
   }
   if (message?.type !== "start" || child || !process.connected) return;
+  foreground = message.reportExit === true;
   child = spawn(message.command, message.args ?? [], {
     shell: message.shell, cwd: message.cwd, windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -67,12 +80,26 @@ process.on("message", (message) => {
   process.stderr.on("error", () => {});
   child.stdout.pipe(process.stdout, { end: false });
   child.stderr.pipe(process.stderr, { end: false });
-  child.once("error", (error) => console.error(`spawn failed: ${error.message}`));
+  let spawnError;
+  child.once("error", (error) => {
+    if (!child.pid) spawnError = error.message;
+    console.error(`spawn failed: ${error.message}`);
+  });
   child.once("exit", () => { exited = true; });
   child.once("close", async (code, signal) => {
     finished = true;
     await killAttempt;
+    clearTimeout(cleanupTimer);
     process.exitCode = code ?? (signal ? 128 + constants.signals[signal] : 1);
-    if (process.connected) process.disconnect();
+    if (!process.connected) return;
+    // A real launch failure or signal can have the same numeric exit status as
+    // an application. Keep that distinction off stderr and the exit-code path.
+    if (foreground && (spawnError || signal)) {
+      process.send({ type: "shell_exit", spawnError, signal }, () => {
+        if (process.connected) process.disconnect();
+      });
+    } else {
+      process.disconnect();
+    }
   });
 });

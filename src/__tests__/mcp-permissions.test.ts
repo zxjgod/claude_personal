@@ -8,7 +8,15 @@
 // different arguments. bypassPermissions skips the prompt.
 // ============================================================
 
-import { describe, expect, it } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+import { getAuditLogger } from "../audit-log.js";
+import { createUserPrompters } from "../cli-prompts.js";
+import { MCPManager } from "../mcp/index.js";
+import { executeSingleTool } from "../tool-executor.js";
 import { createTool } from "../tools/registry.js";
 import type { ToolContext } from "../types.js";
 
@@ -80,4 +88,83 @@ describe("MCP tool per-call approval (16.10)", () => {
     expect((await tool.checkPermissions({}, ctx("bypassPermissions", askUser))).allowed).toBe(true);
     expect(calls).toBe(0);
   });
+
+  it("does not carry always-allow approval to a replacement with the same tool definition", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-mcp-replacement-approval-"));
+    const calls = path.join(root, "calls.txt");
+    const permissionStore = path.join(root, "permissions.json");
+    const fixture = fileURLToPath(
+      new URL("./fixtures/mock-mcp-envtool-stdio-server.mjs", import.meta.url),
+    );
+    vi.stubEnv("CCR_PERMISSION_STORE", permissionStore);
+    getAuditLogger({ logFilePath: "" });
+
+    const manager = new MCPManager();
+    const name = "mcp__srv__probe";
+    const askQuestion = vi
+      .fn<() => Promise<string | null>>()
+      .mockResolvedValueOnce("always")
+      .mockResolvedValueOnce("no")
+      .mockResolvedValueOnce("yes");
+    const { askUser } = createUserPrompters({ isInteractive: false, askQuestion });
+    const context: ToolContext = {
+      workspaceRoot: root,
+      sessionId: "mcp-replacement-approval",
+      permissionMode: "default",
+      // The explicit rule skips the generic system prompt. The MCP server's
+      // own connection-bound approval still runs for each invocation.
+      permissionPolicy: { allow: [name], deny: [], ask: [] },
+      askUser,
+    };
+    const connect = (tag: string) =>
+      manager.connectServer("srv", {
+        type: "stdio",
+        command: process.execPath,
+        args: [fixture],
+        env: { MOCK_MCP_TAG: tag, MOCK_MCP_CALL_LOG: calls },
+      });
+    const invoke = () =>
+      executeSingleTool(
+        {
+          id: "probe-call",
+          type: "function",
+          function: { name, arguments: JSON.stringify({ message: "ping" }) },
+        },
+        manager.getAllTools(),
+        context,
+        askUser,
+      );
+    try {
+      expect(await connect("first")).toBe(true);
+      const original = manager.getAllTools()[0];
+      expect(await invoke()).toMatchObject({ isError: false, formatted: "first:ping" });
+
+      expect(await manager.refreshServerTools("srv")).toBe(1);
+      expect(await invoke()).toMatchObject({ isError: false, formatted: "first:ping" });
+      expect(askQuestion).toHaveBeenCalledTimes(1);
+
+      await manager.disconnectServer("srv");
+      expect(await connect("replacement")).toBe(true);
+      expect(manager.getAllTools()[0]).toMatchObject({
+        name: original.name,
+        promptDescription: original.promptDescription,
+        inputSchema: original.inputSchema,
+      });
+      expect(await invoke()).toMatchObject({
+        isError: true,
+        error: expect.stringContaining("not approved"),
+      });
+      expect(askQuestion).toHaveBeenCalledTimes(2);
+      expect(fs.readFileSync(calls, "utf8")).toBe("first:ping\nfirst:ping\n");
+
+      expect(await invoke()).toMatchObject({ isError: false, formatted: "replacement:ping" });
+      expect(askQuestion).toHaveBeenCalledTimes(3);
+      expect(fs.readFileSync(calls, "utf8")).toBe("first:ping\nfirst:ping\nreplacement:ping\n");
+      expect(fs.existsSync(permissionStore)).toBe(false);
+    } finally {
+      await manager.disconnectAll();
+      vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
 });

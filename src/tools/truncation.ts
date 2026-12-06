@@ -1,13 +1,9 @@
 // ============================================================
 // Tool Result Spill — bound model-facing result size (M30)
 // ============================================================
-// Replaces per-tool hard truncation (e.g. Bash's old 30k char cut) with a
-// uniform "spill to disk" pass. When a tool's model-facing text exceeds its
-// `maxResultSizeChars`, the FULL text is written to a workspace file and the
-// model receives a preview (head + tail) plus the path — which it can `Read`
-// to recover the rest. The UI still renders the full `formatted` result; only
-// the model's history copy is bounded, keeping the context window small while
-// losing nothing.
+// Provider requests preview large results. The original stays in the session
+// and can be paged with RestoreContext. Context recovery can also archive it
+// in the workspace before replacing a message with a shorter preview.
 //
 // Design notes:
 //   - The spill file lives under `.ccr/tool-results/` INSIDE the workspace so
@@ -16,19 +12,23 @@
 //     and it is gitignored.
 //   - Read opts out of routine truncation. After a context overflow, the
 //     loop may archive a large Read result and ask the model to page it.
-//   - Write failures NEVER throw or lose the turn: we fall back to an in-memory
-//     head+tail truncation so the model still gets a bounded, usable result.
-//   - CRITICAL FIX (P0-1): truncation now happens at API call time, NOT in
-//     STEP 6. The message history and session snapshot always store the FULL
-//     result. This ensures resume after a spill correctly restores the full
-//     tool output for the next model call.
+//   - Archive writes return a reference only after the exact bytes are stored.
+//     Callers can keep the original in memory if the write fails.
 // ============================================================
 
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ToolResultArchive } from "../types.js";
+import { StringDecoder } from "node:string_decoder";
+import {
+  isPendingToolResult,
+  isToolResultError,
+  type Tool,
+  type ToolResultArchive,
+  type ToolResultMessage,
+} from "../types.js";
 import { renameSyncWithRetry } from "../utils/atomic-rename.js";
+import { resolveTool } from "./utils/official-names.js";
 import { resolveAllowedWorkspaceFile } from "./utils/path.js";
 
 /**
@@ -46,6 +46,8 @@ const TAIL_CHARS = 4_000;
 export const SPILL_DIR = path.join(".ccr", "tool-results");
 
 export interface SpillOptions {
+  /** Recorded outcome, used to select diagnostic text from failed shell runs. */
+  isError?: boolean;
   /** Per-tool cap; results longer than this spill. Defaults to DEFAULT_MAX_RESULT_CHARS. */
   maxChars?: number;
   /** Tool name — used in the spill filename and the model-facing notice. */
@@ -57,18 +59,36 @@ export interface SpillOptions {
 }
 
 /**
- * Build a head+tail preview joined by an elision marker noting the spill target.
- * Head/tail lengths are capped by both the fixed limits and the budget (~60% /
- * ~20% of it) so the preview is always meaningfully shorter than both the
- * budget and the original — never longer, even for a result only slightly over
- * a small cap.
+ * Divide the excerpt allowance between the head and tail. A failed shell
+ * command can use part of the head allowance for diagnostic lines in the middle.
+ * The marker is additional to the character allowance.
  */
-function preview(content: string, budget: number, note: string): string {
+function preview(content: string, budget: number, note: string, failedShell = false): string {
   const headLen = Math.min(HEAD_CHARS, Math.max(1, Math.floor(budget * 0.6)));
   const tailLen = Math.min(TAIL_CHARS, Math.max(1, Math.floor(budget * 0.2)));
-  const head = content.slice(0, headLen);
   const tail = content.slice(content.length - tailLen);
-  return `${head}\n\n[... result truncated — ${note} ...]\n\n${tail}`;
+  const marker = `\n\n[... result truncated — ${note} ...]\n\n`;
+  if (failedShell && headLen >= 1024) {
+    // Spend part of the existing head allowance on the first omitted diagnostic.
+    // Copy original output verbatim, including diff signs, stack locations and values.
+    const window = Math.min(4000, Math.floor(headLen / 3));
+    const headEnd = headLen - window;
+    const omittedEnd = content.length - tailLen;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: test reporters colorize failure labels with ANSI SGR sequences.
+    const failure =
+      /^[ \t]*(?:\x1b\[[\d;]*m)*(?:(not ok\b[^\r\n]*)|AssertionError\b|E[ \t]+(?:assert\b|AssertionError\b)|FAIL[ \t]+\S|[✖×][ \t]+\S)/gm;
+    failure.lastIndex = headEnd;
+    for (
+      let match = failure.exec(content);
+      match && match.index < omittedEnd;
+      match = failure.exec(content)
+    ) {
+      if (match[1] && /\s#\s*(?:TODO|SKIP)\b/i.test(match[1])) continue;
+      const excerpt = content.slice(match.index, Math.min(match.index + window, omittedEnd));
+      return `${content.slice(0, headEnd)}${marker}[Output at character ${match.index}]\n${excerpt}\n\n[...]\n\n${tail}`;
+    }
+  }
+  return `${content.slice(0, headLen)}${marker}${tail}`;
 }
 
 /**
@@ -85,6 +105,7 @@ function preview(content: string, budget: number, note: string): string {
 export function truncateToolResult(
   content: string,
   maxChars: number,
+  options?: { failedShell: boolean; canRestore?: boolean },
 ): { truncated: false } | { truncated: true; preview: string; originalLength: number } {
   if (content.length <= maxChars) {
     return { truncated: false };
@@ -94,10 +115,31 @@ export function truncateToolResult(
     preview: preview(
       content,
       maxChars,
-      `result too long (${content.length} chars), shown head + tail only`,
+      `result too long (${content.length} chars), ${options?.failedShell ? "showing selected output" : "shown head + tail only"}` +
+        (options?.canRestore
+          ? "; page the original with RestoreContext using this tool call ID"
+          : ""),
+      options?.failedShell,
     ),
     originalLength: content.length,
   };
+}
+
+/** Both provider protocols see the same excerpt. The session retains the original. */
+export function modelToolResultText(message: ToolResultMessage, tools: Tool[]): string {
+  const tool = resolveTool(message.name ?? "", tools);
+  const maxChars = tool?.maxResultSizeChars || DEFAULT_MAX_RESULT_CHARS;
+  if (message.content.length <= maxChars) return message.content;
+  const failedShell = isShell(tool?.name ?? message.name) && isToolResultError(message);
+  const truncated = truncateToolResult(message.content, maxChars, {
+    failedShell,
+    canRestore: !isPendingToolResult(message) && !!resolveTool("RestoreContext", tools),
+  });
+  return truncated.truncated ? truncated.preview : message.content;
+}
+
+function isShell(name: string | undefined): boolean {
+  return /^(?:bash|powershell)$/i.test(name ?? "");
 }
 
 /**
@@ -113,14 +155,12 @@ export function truncateToolResult(
 export function spillIfLarge(formatted: string, opts: SpillOptions): string {
   const maxChars = opts.maxChars ?? DEFAULT_MAX_RESULT_CHARS;
   if (formatted.length <= maxChars) return formatted;
-  return (
-    spillToolResultPreview(formatted, opts)?.preview ??
-    preview(
-      formatted,
-      maxChars,
-      `result too long (${formatted.length} chars), shown head + tail only`,
-    )
-  );
+  const archive = spillToolResultPreview(formatted, opts);
+  if (archive) return archive.preview;
+  const fallback = truncateToolResult(formatted, maxChars, {
+    failedShell: opts.isError === true && isShell(opts.toolName),
+  });
+  return fallback.truncated ? fallback.preview : formatted;
 }
 
 /** Return a short model preview only after the exact original has been written. */
@@ -145,6 +185,7 @@ export function spillToolResultPreview(
       formatted,
       maxChars,
       `full ${totalChars}-char result written to ${target.path}; use the read tool on that path with offset and limit to view it in sections`,
+      opts.isError && isShell(opts.toolName),
     );
     if (shortened.length >= totalChars) return undefined;
     const archived = { preview: shortened, path: target.path };
@@ -174,6 +215,63 @@ export function spillToolResultPreview(
   }
 }
 
+function resolveToolResultArchive(archivePath: string, root: string): string | undefined {
+  if (!path.isAbsolute(archivePath)) return undefined;
+  const relative = path.relative(root, archivePath);
+  const digest = /^[\w-]+-([a-f0-9]{32})\.txt$/.exec(path.basename(relative))?.[1];
+  if (!digest || path.dirname(relative) !== SPILL_DIR) return undefined;
+  const target = resolveAllowedWorkspaceFile(relative, root);
+  if (!target.ok || target.path !== archivePath) return undefined;
+  return fs.lstatSync(archivePath).isFile() ? digest : undefined;
+}
+
+/** Read a UTF-16 range and verify the archive without buffering the entire file. */
+export async function readToolResultArchive(
+  archivePath: string,
+  workspaceRoot: string,
+  start: number,
+  end: number,
+  signal?: AbortSignal,
+): Promise<{ content: string; total: number } | undefined> {
+  try {
+    const root = fs.realpathSync.native(workspaceRoot);
+    const expected = resolveToolResultArchive(archivePath, root);
+    if (!expected) return undefined;
+
+    const file = await fs.promises.open(
+      archivePath,
+      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK,
+    );
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size === 0) return undefined;
+      const decoder = new StringDecoder("utf8");
+      const hash = createHash("sha256");
+      let total = 0;
+      let content = "";
+      const append = (text: string) => {
+        if (total < end && total + text.length > start)
+          content += text.slice(Math.max(0, start - total), end - total);
+        total += text.length;
+      };
+      for await (const bytes of file.createReadStream({
+        autoClose: false,
+        end: stat.size - 1,
+        signal,
+      })) {
+        hash.update(bytes);
+        append(decoder.write(bytes));
+      }
+      append(decoder.end());
+      return hash.digest("hex").slice(0, 32) === expected ? { content, total } : undefined;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 /** Render only references to existing archives in the active workspace. */
 export function formatToolResultArchives(
   entries: ToolResultArchive[],
@@ -187,17 +285,8 @@ export function formatToolResultArchives(
   }
   const lines: string[] = [];
   for (const entry of entries) {
-    if (!path.isAbsolute(entry.path)) continue;
-    const relative = path.relative(root, entry.path);
-    if (
-      path.dirname(relative) !== SPILL_DIR ||
-      !/^[\w-]+-[a-f0-9]{32}\.txt$/.test(path.basename(relative))
-    )
-      continue;
-    const target = resolveAllowedWorkspaceFile(relative, root);
-    if (!target.ok || target.path !== entry.path) continue;
     try {
-      if (!fs.lstatSync(entry.path).isFile()) continue;
+      if (!resolveToolResultArchive(entry.path, root)) continue;
       lines.push(
         JSON.stringify({
           toolCallId: entry.toolCallId.slice(0, 200),

@@ -17,6 +17,7 @@ import {
   prepareCheapLayers,
   TOOL_RESULT_ARCHIVE_MARKER,
 } from "./context-pipeline.js";
+import { armQueryDeadline, QUERY_DEADLINE_REACHED } from "./delegation-budget.js";
 import { getEffortStrategy, withEffortInstruction } from "./effort.js";
 import {
   handleModelError,
@@ -28,6 +29,7 @@ import { evaluateSessionGoal, sessionGoal, suspendGoal } from "./goal-runtime.js
 import { loopExecution } from "./loop-execution-context.js";
 import { modelContextWindow } from "./model-metadata.js";
 import { policyDecision } from "./permission-policy.js";
+import { foregroundExitCode, recentShellExitCode } from "./query/shell-receipt.js";
 import {
   buildContinuationNudge,
   checkTokenBudget,
@@ -46,6 +48,7 @@ import {
 import { predictReads, SpeculationCache } from "./speculation.js";
 import { StreamingToolExecutor } from "./streaming-tool-executor.js";
 import { annotateSubagentRecovery } from "./subagent-store.js";
+import { DYNAMIC_BOUNDARY } from "./system-prompt.js";
 import { estimateTokens, providerPromptTokens } from "./token-estimator.js";
 import {
   backfillMissingToolResults,
@@ -55,10 +58,11 @@ import {
 import { visibleTools } from "./tools/registry.js";
 import { startToolSummary } from "./tools/summary.js";
 import { formatToolResultArchives, spillToolResultPreview } from "./tools/truncation.js";
-import { canonicalToolKey } from "./tools/utils/official-names.js";
+import { canonicalToolKey, resolveTool } from "./tools/utils/official-names.js";
 import type {
   AskUserFn,
   AssistantMessage,
+  HookRunner,
   LoopEvent,
   LoopOptions,
   Message,
@@ -71,13 +75,45 @@ import type {
   ToolContext,
   ToolExecutionResult,
   ToolResultArchive,
+  ToolResultMessage,
 } from "./types.js";
-import { isUnknownToolOutcome, UNKNOWN_TOOL_OUTCOME } from "./types.js";
-import { isInterrupt } from "./utils/cancellation.js";
+import {
+  closePendingStopReview,
+  isPendingToolResult,
+  isSyntheticUserMessage,
+  isToolResultError,
+  isUnknownToolOutcome,
+  pendingStopReviewIndex,
+  STOP_REVIEW_INSTRUCTION,
+  UNKNOWN_TOOL_OUTCOME,
+} from "./types.js";
+import { awaitAbortable, CancellationScope, isInterrupt } from "./utils/cancellation.js";
+import { annotateWorkflowRecovery } from "./workflow.js";
 import { activeWorkspace } from "./worktrees.js";
 
 // Default approver used when the caller (CLI) does not supply one.
 const defaultAskUser: AskUserFn = async () => true;
+
+function canRunWithoutToolCheckpoint(
+  tool: Tool,
+  input: Record<string, unknown>,
+  hooks?: HookRunner,
+): boolean {
+  const name = canonicalToolKey(tool.name);
+  try {
+    // Shell processes and configured hooks can affect state independently of the tool's declaration.
+    if (
+      name === "bash" ||
+      name === "powershell" ||
+      (hooks && (hooks.hasToolHooks?.(tool.name) ?? true))
+    )
+      return false;
+    const validated = tool.validateInput ? tool.validateInput(input) : input;
+    return tool.isReadOnly(validated as Record<string, unknown>) === true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * M41: consecutive turn extensions driven only by background completion
@@ -174,10 +210,12 @@ export async function* agentLoop(
     contextHardLimit: contextHardLimitOpt,
     systemPrompt,
     abortSignal,
+    queryDeadlineAt,
     toolContext,
     askUser = defaultAskUser,
     hooks = toolContext?.hooks,
     speculation = true,
+    requireToolBatchCheckpoint,
     turnOutputBudget = 0,
     drainQueuedInput,
     drainNotifications,
@@ -207,7 +245,9 @@ export async function* agentLoop(
   const effectiveSystemPrompt = applyEffortInstruction
     ? withEffortInstruction(systemPrompt, modelConfig.options)
     : systemPrompt;
-  const effectiveSpeculation = speculation && effort.speculation;
+  const effectiveSpeculation =
+    speculation && effort.speculation && requireToolBatchCheckpoint !== true;
+  const deadlineElapsed = () => queryDeadlineAt !== undefined && Date.now() >= queryDeadlineAt;
 
   // Keep the caller-owned array identity stable. The CLI autosaves this array
   // while the loop runs; replacing it after compaction would leave persistence
@@ -226,6 +266,7 @@ export async function* agentLoop(
   let toolResultPreviews: WeakMap<Message, Message> | undefined;
   const safeCallModel: ModelCaller = async function* (...args) {
     try {
+      if (deadlineElapsed()) throw new Error(QUERY_DEADLINE_REACHED);
       const root = toolContext?.workspaceRoot ?? process.cwd();
       const active = activeWorkspace(toolContext?.sessionId ?? "default", root);
       if (active !== root)
@@ -238,13 +279,32 @@ export async function* agentLoop(
             ? []
             : [toolResultPreviews?.get(message) ?? message],
         );
-      if (archiveEntries.length && args[1].some((tool) => tool.name === "read")) {
-        const catalog = formatToolResultArchives(archiveEntries, active);
-        if (catalog)
-          args[2] += `\n\nUse Read with offset and limit to inspect an archived tool result when needed.\n[ARCHIVED TOOL RESULTS]\n${catalog}`;
+      if (archiveEntries.length) {
+        const instructions: string[] = [];
+        if (args[1].some((tool) => tool.name === "read"))
+          instructions.push(
+            "Use Read with offset and limit to inspect an archived tool result when needed.",
+          );
+        if (args[1].some((tool) => tool.name === "RestoreContext"))
+          instructions.push(
+            "Use RestoreContext with tool_call_id and a character offset for exact pages, including long lines.",
+          );
+        if (instructions.length) {
+          const catalog = formatToolResultArchives(archiveEntries, active);
+          if (catalog)
+            args[2] += `\n\n${instructions.join("\n")}\n[ARCHIVED TOOL RESULTS]\n${catalog}`;
+        }
       }
-      if (toolContext?.sessionId)
-        args[0] = annotateSubagentRecovery(active, toolContext.sessionId, args[0]);
+      if (toolContext?.sessionId) {
+        args[0] = annotateSubagentRecovery(
+          active,
+          toolContext.sessionId,
+          args[0],
+          toolContext.legacySubagentRuns,
+        );
+        if (args[1].some((tool) => tool.name === "workflow"))
+          args[0] = annotateWorkflowRecovery(active, toolContext.sessionId, args[0]);
+      }
       yield* callModel(...args);
     } catch (error) {
       yield {
@@ -287,6 +347,8 @@ export async function* agentLoop(
     workspaceRoot: toolContext?.workspaceRoot ?? process.cwd(),
     allowedDirectories: toolContext?.allowedDirectories,
     sessionId: toolContext?.sessionId ?? "default",
+    checkpointSessionId: toolContext?.checkpointSessionId,
+    legacySubagentRuns: toolContext?.legacySubagentRuns,
     jobOwnerSessionId: toolContext?.jobOwnerSessionId,
     jobScope: toolContext?.jobScope,
     permissionMode: toolContext?.getPermissionMode?.() ?? toolContext?.permissionMode ?? "default",
@@ -323,6 +385,12 @@ export async function* agentLoop(
     subagentDepth: toolContext?.subagentDepth,
     collapseStore,
   };
+  const compactHistory = () =>
+    autoCompact(messages, safeCallModel, modelConfig, abortSignal, options.fastModel, {
+      workspaceRoot: activeWorkspace(baseContext.sessionId, baseContext.workspaceRoot),
+      sessionId: baseContext.sessionId,
+      store: collapseStore,
+    });
 
   const MAX_RATE_LIMIT_RETRIES = 3;
   if (hooks?.runEvent) {
@@ -352,16 +420,33 @@ export async function* agentLoop(
     transientRetries: 0,
     transition: { reason: "start" },
     budget: createTokenBudgetState(),
-    stopHookActive: false,
+    stopHookActive: pendingStopReviewIndex(messages) >= 0,
     stopHookContinuations: 0,
     notificationContinuations: 0,
     truncationContinuations: 0,
     fallbackIndex: 0,
   };
+  let previousModelResponseSeconds = 0;
 
   const budgetConfig = { ...DEFAULT_TOKEN_BUDGET, maxOutputTokens: turnOutputBudget };
   const specCache = new SpeculationCache(effectiveSpeculation);
   const readFiles = new Set<string>();
+  const usedToolCallIds = new Set(
+    collectToolResultArchives(messages).map((entry) => entry.toolCallId),
+  );
+  for (const message of messages) {
+    if (message.role === "tool") {
+      usedToolCallIds.add(message.tool_call_id);
+      if (message.isError === undefined && isToolResultError(message)) {
+        // Keep status when compaction or recovery later replaces the legacy text.
+        if (isUnknownToolOutcome(message)) message.outcomeUnknown = true;
+        message.isError = true;
+      }
+    }
+    if (message.role === "assistant") {
+      for (const call of message.tool_calls ?? []) usedToolCallIds.add(call.id);
+    }
+  }
 
   const streamExecutor = new StreamingToolExecutor(
     effectiveSpeculation,
@@ -393,15 +478,28 @@ export async function* agentLoop(
     // would otherwise pop a permission prompt mid-stream, concurrently with
     // the rest of the turn. Veto early-start for those.
     (toolName, input) => {
-      const tool = tools.find((t) => t.name === toolName);
+      const tool = resolveTool(toolName, tools);
+      if (!tool) return false;
       try {
-        if (tool?.requiresApproval?.()) return false;
+        if (tool.requiresApproval?.()) return false;
+        const runner = baseContext.hooks;
+        // Hooks may perform side effects or rewrite input before the tool runs.
+        if (runner && (runner.hasToolHooks?.(tool.name) ?? true)) return false;
+        if (
+          requireToolBatchCheckpoint === "mutating" &&
+          !canRunWithoutToolCheckpoint(tool, input, runner)
+        )
+          return false;
       } catch {
         return false;
       }
       return (
-        policyDecision(baseContext.permissionPolicy, toolName, input, baseContext.workspaceRoot) !==
-        "ask"
+        policyDecision(
+          baseContext.permissionPolicy,
+          tool.name,
+          input,
+          baseContext.workspaceRoot,
+        ) !== "ask"
       );
     },
   );
@@ -422,6 +520,7 @@ export async function* agentLoop(
   // that consumed them finishes — they used to linger for the rest of the
   // session, stacking dozens of stale reminder messages in every later prompt.
   const oneShotAttachments: Message[] = [];
+  let responsePrefix = "";
 
   try {
     while (state.turnCount < maxTurns) {
@@ -431,17 +530,50 @@ export async function* agentLoop(
         yield { type: "aborted", reason: abortSignal.reason };
         return terminal(isInterrupt(abortSignal) ? "aborted_interrupt" : "aborted_streaming");
       }
+      if (deadlineElapsed()) {
+        const error = new Error(QUERY_DEADLINE_REACHED);
+        yield { type: "error", error };
+        return terminal("model_error", error);
+      }
 
       // === STEP 1: Context preparation pipeline (M31, kernel §6) ===
       const estTokens = (msgs: Message[]): number =>
         estimateContextTokens(msgs, state.usageBaseline);
+      const collapsed = new Set<ToolResultMessage>();
+      const archiveCompactedResults =
+        options.archiveCompactedResults !== false &&
+        toolContext?.sessionId !== undefined &&
+        toolContext.workspaceRoot !== undefined &&
+        tools.some((tool) => tool.name === "read" || tool.name === "RestoreContext");
       const prepared = prepareCheapLayers(messages, {
         estimateTokens: estTokens,
         threshold: autoCompactThreshold,
         store: collapseStore,
+        onCollapse: archiveCompactedResults ? (message) => collapsed.add(message) : undefined,
       });
       if (prepared.messages !== messages) {
         replaceMessages(prepared.messages);
+        if (collapsed.size > 0) {
+          const workspaceRoot = activeWorkspace(baseContext.sessionId, baseContext.workspaceRoot);
+          const archives = [...collapsed].slice(-MAX_TOOL_RESULT_ARCHIVES).flatMap((result) => {
+            const toolName = result.name ?? "tool";
+            const archive = spillToolResultPreview(result.content, {
+              workspaceRoot,
+              sessionId: baseContext.sessionId,
+              toolName,
+              maxChars: 512,
+            });
+            return archive
+              ? [{ toolCallId: result.tool_call_id, toolName, path: archive.path }]
+              : [];
+          });
+          if (archives.length)
+            messages.push({
+              role: "system",
+              content: TOOL_RESULT_ARCHIVE_MARKER,
+              toolResultArchives: archives,
+            });
+        }
         state = { ...state, usageBaseline: undefined };
       }
       for (const note of prepared.notes) {
@@ -458,9 +590,7 @@ export async function* agentLoop(
         yield { type: "compacting" };
         try {
           const messagesBefore = messages.length;
-          replaceMessages(
-            await autoCompact(messages, safeCallModel, modelConfig, abortSignal, options.fastModel),
-          );
+          replaceMessages(await compactHistory());
           await baseContext.hooks
             ?.runEvent?.("PostCompact", {
               session_id: baseContext.sessionId,
@@ -515,7 +645,10 @@ export async function* agentLoop(
       // is a narrowing of what we advertise, not a replacement for the gate.
       // Recomputed per turn because /permissions can change the policy
       // mid-session.
-      const advertisedTools = visibleTools(tools, baseContext.permissionPolicy);
+      // MCP refresh updates the live array in place. Dispatch this response
+      // against the definitions it saw, then advertise refreshed tools next time.
+      const requestTools = [...tools];
+      const advertisedTools = visibleTools(requestTools, baseContext.permissionPolicy);
 
       if (prefetchPromise && !prefetchInjected) {
         prefetchInjected = true;
@@ -544,6 +677,8 @@ export async function* agentLoop(
       // the assistant message for verbatim passback (see anthropic-adapter.ts).
       let thinkingBlocks: AssistantMessage["thinking"];
       const toolCalls: ToolCall[] = [];
+      const toolAnnouncements: Extract<LoopEvent, { type: "tool_use" }>[] = [];
+      const attemptToolCallIds = new Set<string>();
       let usage: { input_tokens: number; output_tokens: number } | null = null;
       const windowAtCall = messages.length;
       let nextAction: "proceed" | "retry" | "abort" = "proceed";
@@ -553,12 +688,77 @@ export async function* agentLoop(
       let abortError: unknown = null;
       let streamEnded = false;
       let modelFinishReason = "stop";
+      const remainingSeconds =
+        queryDeadlineAt === undefined
+          ? undefined
+          : Math.max(0, Math.ceil((queryDeadlineAt - Date.now()) / 1000));
+      let requestSystemPrompt = effectiveSystemPrompt;
+      const hasTurnLimit = Number.isFinite(maxTurns);
+      const additionalDirectories = baseContext.allowedDirectories;
+      const beforeStopReview =
+        !state.stopHookActive && baseContext.hooks?.hasBlockingStopHook?.() === true;
+      const stopReviewBudget = (beforeStopReview || state.stopHookActive) && hasTurnLimit;
+      if (
+        (hasTurnLimit ||
+          remainingSeconds !== undefined ||
+          additionalDirectories?.length ||
+          beforeStopReview) &&
+        !requestSystemPrompt.includes(DYNAMIC_BOUNDARY)
+      )
+        requestSystemPrompt += `\n\n${DYNAMIC_BOUNDARY}`;
+      // Directory grants belong to the current process and tool context. A fork
+      // inherits the base prompt; its own request describes only its own roots.
+      if (additionalDirectories?.length)
+        requestSystemPrompt += `\n\nAdditional working directories available to file tools for this request: ${JSON.stringify(additionalDirectories)}`;
+      if (hasTurnLimit) {
+        // Retries reuse turnCount.
+        const remaining = Math.ceil(maxTurns - turnCount);
+        requestSystemPrompt += "\n\n[MODEL TURN BUDGET]\n";
+        if (remaining === 1) {
+          requestSystemPrompt +=
+            "1 model turn remains, including this turn. Report verified progress and any unfinished work. A tool call can still run, with no further model turn to review its result or give a final answer.";
+        } else {
+          requestSystemPrompt += `${remaining} model turns remain, including this turn.`;
+          if (remaining <= 3)
+            requestSystemPrompt +=
+              " Plan verification now and leave a turn to review the results and report any unfinished work.";
+        }
+      }
+      if (remainingSeconds !== undefined)
+        requestSystemPrompt += `\n\n[QUERY TIME BUDGET]\nAbout ${remainingSeconds} seconds remain for this query. Use the remaining time to make the smallest complete change and run the required checks. Report any unfinished work accurately.`;
+      if (
+        remainingSeconds !== undefined &&
+        (beforeStopReview || state.stopHookActive) &&
+        previousModelResponseSeconds > 0
+      ) {
+        const unit = previousModelResponseSeconds === 1 ? "second" : "seconds";
+        requestSystemPrompt += ` The previous model response took about ${previousModelResponseSeconds} ${unit}. Leave time for both tool execution and later model responses.`;
+      }
+      if (beforeStopReview) {
+        requestSystemPrompt +=
+          "\n\nA Stop hook is configured. Once the requested work and checks are complete, give a concise, complete answer with the evidence the user asked for. " +
+          "Ending that response lets the hook run. It may request further work within the same budget. Leave time and turns to act on its feedback.";
+        if (stopReviewBudget)
+          requestSystemPrompt +=
+            " The draft uses the current model turn. If review requests tools, each dependent tool batch needs another model turn, followed by a turn to interpret the last results and give the final answer. " +
+            "For example, if review may require reading files and then rerunning a check, leave three more turns for review reads, the check, and the final answer.";
+        const code = recentShellExitCode(messages);
+        if (code === 0)
+          requestSystemPrompt +=
+            "\nThe latest foreground shell command exited with code 0. If the required checks are verified and their inputs are still current, submit the answer now to start Stop review. Use the confirmed results in your answer and rerun checks when changes or review instructions require it.";
+        else if (code !== undefined)
+          requestSystemPrompt += `\nThe latest foreground shell command exited with code ${code}. Use its output to identify what failed. After a repair, run the relevant check before reporting success.`;
+      } else if (stopReviewBudget) {
+        requestSystemPrompt +=
+          "\n\nGroup independent review checks into one tool batch when supported. Complete dependent checks in order. Leave a model turn after the last batch to inspect its results and answer.";
+      }
 
+      const modelResponseStarted = performance.now();
       try {
         for await (const event of safeCallModel(
           messages,
           advertisedTools,
-          effectiveSystemPrompt,
+          requestSystemPrompt,
           modelConfig,
           abortSignal,
         )) {
@@ -574,21 +774,35 @@ export async function* agentLoop(
               if (event.delta) yield { type: "thinking_delta", delta: event.delta };
               break;
 
-            case "tool_use":
+            case "tool_use": {
+              let id = event.id;
+              // Compatible providers may reuse a call id in a later response.
+              // Assign the local id before caching, surfacing or storing the call.
+              while (!id.trim() || usedToolCallIds.has(id) || attemptToolCallIds.has(id))
+                id = `call_${randomUUID().replaceAll("-", "")}`;
+              attemptToolCallIds.add(id);
               toolCalls.push({
-                id: event.id,
+                id,
                 type: "function",
                 function: {
                   name: event.name,
                   arguments: event.rawArguments ?? JSON.stringify(event.input),
                 },
               });
-              if (event.rawArguments === undefined)
-                streamExecutor.add(event.id, event.name, event.input);
-              yield { type: "tool_use", id: event.id, name: event.name, input: event.input };
+              if (event.rawArguments === undefined) streamExecutor.add(id, event.name, event.input);
+              toolAnnouncements.push({
+                type: "tool_use",
+                id,
+                name: event.name,
+                input: event.input,
+              });
               break;
+            }
 
             case "done": {
+              previousModelResponseSeconds = Math.round(
+                (performance.now() - modelResponseStarted) / 1000,
+              );
               usage = event.usage;
               lastTurnOutput = event.usageIncomplete
                 ? estimateTokens([
@@ -621,6 +835,9 @@ export async function* agentLoop(
                 rateLimitRetries: 0,
                 transientRetries: 0,
               };
+              // The provider confirmed this attempt. Announce only calls that
+              // can now enter the conversation and receive tool results.
+              for (const announcement of toolAnnouncements) yield announcement;
               yield {
                 type: "usage",
                 usage: event.usage,
@@ -644,6 +861,7 @@ export async function* agentLoop(
                   maxRateLimitRetries: MAX_RATE_LIMIT_RETRIES,
                   maxContextLengthRetries: MAX_CONTEXT_LENGTH_RETRIES,
                   maxTransientRetries: MAX_TRANSIENT_RETRIES,
+                  queryDeadlineAt,
                 },
                 (notice) => {
                   // P0-4: surface the pending backoff to the UI before sleeping.
@@ -683,7 +901,9 @@ export async function* agentLoop(
                 if (
                   toolContext?.sessionId &&
                   toolContext.workspaceRoot &&
-                  advertisedTools.some((tool) => tool.name === "read")
+                  advertisedTools.some(
+                    (tool) => tool.name === "read" || tool.name === "RestoreContext",
+                  )
                 ) {
                   const workspaceRoot = activeWorkspace(
                     toolContext.sessionId,
@@ -697,7 +917,7 @@ export async function* agentLoop(
                     if (
                       message.role !== "tool" ||
                       previews.has(message) ||
-                      isUnknownToolOutcome(message)
+                      isPendingToolResult(message)
                     )
                       continue;
                     const toolName = message.name ?? "tool";
@@ -705,6 +925,7 @@ export async function* agentLoop(
                       workspaceRoot,
                       sessionId: toolContext.sessionId,
                       toolName,
+                      isError: isToolResultError(message),
                       maxChars: 2048,
                     });
                     if (!archived) continue;
@@ -749,13 +970,7 @@ export async function* agentLoop(
                         message_count: messages.length,
                       })
                       .catch(() => {});
-                    compacted = await autoCompact(
-                      messages,
-                      safeCallModel,
-                      modelConfig,
-                      abortSignal,
-                      options.fastModel,
-                    );
+                    compacted = await compactHistory();
                     await baseContext.hooks
                       ?.runEvent?.("PostCompact", {
                         session_id: baseContext.sessionId,
@@ -904,6 +1119,7 @@ export async function* agentLoop(
           textBuffer.trim().length >= 1000 &&
           modelConfig.provider !== "anthropic";
         if (continueFromPartial) {
+          responsePrefix += textBuffer;
           messages.push({ role: "assistant", content: textBuffer });
           messages.push({
             role: "user",
@@ -923,6 +1139,14 @@ export async function* agentLoop(
         continue;
       }
 
+      const precedingText = responsePrefix;
+      responsePrefix = "";
+      const providerContinues =
+        toolCalls.length === 0 &&
+        (modelFinishReason === "length" || modelFinishReason === "pause_turn");
+      if (state.truncationContinuations && !providerContinues)
+        state = { ...state, truncationContinuations: 0 };
+
       // === STEP 3: No tool calls — turn would end here (kernel §8) ===
       if (toolCalls.length === 0) {
         // A thinking-only turn (no text, no tools) must still persist its signed
@@ -935,11 +1159,75 @@ export async function* agentLoop(
           });
         }
 
-        if (baseContext.hooks?.runStop) {
-          const stop = await baseContext.hooks.runStop({
-            messages,
-            stopHookActive: state.stopHookActive,
-          });
+        // A provider continuation is still generating the same answer. Only the
+        // completed draft is eligible for Stop review or a task-budget nudge.
+        if (providerContinues) {
+          if (state.truncationContinuations >= MAX_TRUNCATION_CONTINUATIONS) {
+            yield {
+              type: "done",
+              finishReason: "max_turns",
+              turns: turnCount,
+              message: `Output kept getting truncated after ${MAX_TRUNCATION_CONTINUATIONS} continuations — stopped to avoid an endless paid loop.`,
+              speculation: specCache.isEnabled ? specCache.getStats() : undefined,
+            };
+            return terminal("max_turns");
+          }
+          responsePrefix = precedingText + textBuffer;
+          const nudgeText =
+            modelFinishReason === "pause_turn"
+              ? "The response was paused by the provider (pause_turn). Continue exactly from where you stopped — do not repeat text already written."
+              : "Your answer reached the output limit. Continue exactly where the text ended, without repeating it.";
+          const nudgeMsg: Message = {
+            role: "user",
+            synthetic: true,
+            content: [{ type: "text", text: nudgeText }],
+          };
+          messages.push(nudgeMsg);
+          state = {
+            ...state,
+            truncationContinuations: state.truncationContinuations + 1,
+            turnCount: turnCount + 1,
+            transition: { reason: "model_retry" },
+          };
+          continue;
+        }
+
+        const finishResponse = (reason: "completed" | "stop_hook_prevented"): Terminal => {
+          closePendingStopReview(messages);
+          return {
+            ...terminal(reason),
+            ...(precedingText && { continuedResponse: precedingText + textBuffer }),
+          };
+        };
+        const stopRunner = baseContext.hooks;
+        const runStop = stopRunner?.runStop?.bind(stopRunner);
+        if (runStop) {
+          const scope = new CancellationScope(abortSignal);
+          const clearDeadline = armQueryDeadline(scope.controller, queryDeadlineAt);
+          let stop: Awaited<ReturnType<typeof runStop>>;
+          try {
+            stop = await awaitAbortable(
+              () =>
+                runStop({
+                  messages: messages.slice(),
+                  stopHookActive: state.stopHookActive,
+                  abortSignal: scope.signal,
+                }),
+              scope.signal,
+            );
+            if (deadlineElapsed()) scope.controller.abort(QUERY_DEADLINE_REACHED);
+            scope.signal.throwIfAborted();
+          } catch (error) {
+            if (!scope.signal.aborted) throw error;
+            yield { type: "aborted", reason: scope.signal.reason };
+            return terminal(
+              isInterrupt(scope.signal) ? "aborted_interrupt" : "aborted_streaming",
+              scope.signal.reason === QUERY_DEADLINE_REACHED ? scope.signal.reason : undefined,
+            );
+          } finally {
+            clearDeadline?.();
+            scope.dispose();
+          }
           if (stop.preventContinuation) {
             yield {
               type: "done",
@@ -948,7 +1236,7 @@ export async function* agentLoop(
               message: stop.reason ?? "Stop hook prevented continuation.",
               speculation: specCache.isEnabled ? specCache.getStats() : undefined,
             };
-            return terminal("stop_hook_prevented");
+            return finishResponse("stop_hook_prevented");
           }
           if (stop.blockingError) {
             if (state.stopHookContinuations >= MAX_STOP_HOOK_CONTINUATIONS) {
@@ -963,12 +1251,29 @@ export async function* agentLoop(
               };
               return terminal("stop_hook_limit");
             }
-            const stopMsg: Message = {
-              role: "user",
-              synthetic: true,
-              content: [{ type: "text", text: stop.blockingError }],
-            };
-            messages.push(stopMsg);
+            closePendingStopReview(messages);
+            messages.push(stopHookContinuation(messages, stop.blockingError));
+            // The next response can stall or the process can exit before any
+            // more tools run. Persist the rejected draft and the review request
+            // together. Worker run records use the same writer for both phases.
+            const save = options.saveModelContinuation ?? options.saveToolBatchProgress;
+            if (save) {
+              try {
+                await save(messages);
+              } catch (cause) {
+                if (abortSignal?.aborted && cause === abortSignal.reason) {
+                  yield { type: "aborted", reason: abortSignal.reason };
+                  return terminal(
+                    isInterrupt(abortSignal) ? "aborted_interrupt" : "aborted_streaming",
+                  );
+                }
+                const error = new Error(`Failed to save Stop continuation: ${String(cause)}`, {
+                  cause,
+                });
+                yield { type: "error", error };
+                return terminal("model_error", error);
+              }
+            }
             state = {
               ...state,
               stopHookActive: true,
@@ -996,59 +1301,6 @@ export async function* agentLoop(
           continue;
         }
         state = { ...state, budget: decision.state };
-
-        // M40: truncation recovery — the provider cut the output off
-        // (finish_reason === "length"). The turn isn't genuinely complete; take
-        // the accumulated text as valid progress and nudge the loop to continue,
-        // rather than silently ending on a half answer.
-        //
-        // Deliberately INDEPENDENT of `decision.shouldContinue` (which is
-        // "disabled" by default — maxOutputTokens is 0 unless the caller opts
-        // into a turn-output budget). A long task that needs many
-        // continuations to finish may run them — but NOT without bound:
-        // `maxTurns` defaults to Infinity, so the old "maxTurns is the
-        // backstop" claim was empty and a provider that never stops
-        // truncating could loop paid calls forever (review follow-up #6).
-        // MAX_TRUNCATION_CONTINUATIONS consecutive truncations end the loop
-        // as max_turns; any turn that ends differently resets the counter.
-        //
-        // Review fix ("pause_turn 被当作正常结束"): Anthropic's long-running
-        // pause (stop_reason "pause_turn") is the same shape — the answer is
-        // NOT finished; the protocol says to send the history back and let
-        // the model continue. It shares this bounded continuation path.
-        if (modelFinishReason === "length" || modelFinishReason === "pause_turn") {
-          if (state.truncationContinuations >= MAX_TRUNCATION_CONTINUATIONS) {
-            yield {
-              type: "done",
-              finishReason: "max_turns",
-              turns: turnCount,
-              message: `Output kept getting truncated after ${MAX_TRUNCATION_CONTINUATIONS} continuations — stopped to avoid an endless paid loop.`,
-              speculation: specCache.isEnabled ? specCache.getStats() : undefined,
-            };
-            return terminal("max_turns");
-          }
-          const nudgeText =
-            modelFinishReason === "pause_turn"
-              ? "The response was paused by the provider (pause_turn). Continue exactly from where you stopped — do not repeat text already written."
-              : buildContinuationNudge(state.budget);
-          const nudgeMsg: Message = {
-            role: "user",
-            synthetic: true,
-            content: [{ type: "text", text: nudgeText }],
-          };
-          messages.push(nudgeMsg);
-          state = {
-            ...state,
-            truncationContinuations: state.truncationContinuations + 1,
-            turnCount: turnCount + 1,
-            transition: { reason: "model_retry" },
-          };
-          continue;
-        }
-        // Any other finish reason breaks a truncation streak.
-        if (state.truncationContinuations > 0) {
-          state = { ...state, truncationContinuations: 0 };
-        }
 
         // M41: deliver pending background completion notifications before the
         // turn ends. A notification-driven continuation extends the turn (the
@@ -1131,7 +1383,7 @@ export async function* agentLoop(
               message:
                 "Goal evaluation is unavailable. The goal remains incomplete and automatic continuation is paused; set /goal again to resume.",
             };
-            return terminal("completed");
+            return finishResponse("completed");
           }
         }
         if (goal && !goal.complete && !goal.suspended) {
@@ -1149,12 +1401,13 @@ export async function* agentLoop(
           turns: turnCount,
           speculation: specCache.isEnabled ? specCache.getStats() : undefined,
         };
-        return terminal("completed");
+        return finishResponse("completed");
       }
 
       // === STEP 4: Add assistant message to history ===
       // The thinking blocks MUST ride along here: with interleaved thinking the
       // API 400s the next request if the tool_use turn lost its thinking block.
+      for (const id of attemptToolCallIds) usedToolCallIds.add(id);
       messages.push({
         role: "assistant",
         content: textBuffer || null,
@@ -1163,58 +1416,126 @@ export async function* agentLoop(
       });
 
       // === STEP 5: Execute tool calls ===
+      options.onToolBatchStart?.(toolCalls.length);
       const toolResults: ToolExecutionResult[] = new Array(toolCalls.length);
+      const pendingOutput = new Map<number, ToolExecutionResult>();
+      const saveProgress = options.saveToolBatchProgress;
+      const checkpointRequired =
+        requireToolBatchCheckpoint === true ||
+        (requireToolBatchCheckpoint === "mutating" &&
+          toolCalls.some(({ function: { name, arguments: raw } }) => {
+            const tool = resolveTool(name, requestTools);
+            if (!tool) return false;
+            try {
+              return !canRunWithoutToolCheckpoint(
+                tool,
+                raw.trim() ? JSON.parse(raw) : {},
+                baseContext.hooks,
+              );
+            } catch {
+              return true;
+            }
+          }));
+      const checkpointScope = checkpointRequired ? new CancellationScope(abortSignal) : undefined;
+      const batchSignal = checkpointScope?.signal ?? abortSignal;
+      let checkpointFailure: { error: unknown } | undefined;
       const delegationInvocations = new Map<ToolCall, string>();
-      if (options.saveToolBatchProgress) {
+      if (saveProgress) {
         for (const call of toolCalls) {
           const name = canonicalToolKey(call.function.name);
-          if (name === "agent" || name === "task") delegationInvocations.set(call, randomUUID());
+          if (name === "agent" || name === "task" || name === "workflow")
+            delegationInvocations.set(call, randomUUID());
         }
       }
-      const resultMessage = (
-        call: ToolCall,
-        content: string,
-        failed?: boolean,
-        outcomeUnknown?: true,
-      ): Message => {
-        const toolInvocationId = outcomeUnknown ? delegationInvocations.get(call) : undefined;
+      const resultMessage = (call: ToolCall, result?: ToolExecutionResult): Message => {
+        const content = result?.formatted ?? UNKNOWN_TOOL_OUTCOME;
+        const outputPending = result?.outputPending;
+        const outcomeUnknown = !result || (!outputPending && result.outcomeUnknown);
+        const isError = !result || result.isError === true || outcomeUnknown === true;
+        const toolInvocationId =
+          outcomeUnknown || outputPending ? delegationInvocations.get(call) : undefined;
+        const writeContentRetry =
+          !outcomeUnknown && !outputPending ? result?.writeContentRetry : undefined;
+        const exitCode =
+          result && !outcomeUnknown && !outputPending
+            ? foregroundExitCode(result, tools)
+            : undefined;
         return {
           role: "tool",
           tool_call_id: call.id,
           name: call.function.name,
-          content: failed ? `<tool_use_error>${content}</tool_use_error>` : content,
+          content: isError ? `<tool_use_error>${content}</tool_use_error>` : content,
+          isError,
           ...(outcomeUnknown && { outcomeUnknown }),
+          ...(outputPending && { outputPending }),
           ...(toolInvocationId && { toolInvocationId }),
+          ...(writeContentRetry && { writeContentRetry }),
+          ...(exitCode !== undefined && { foregroundExitCode: exitCode }),
         };
       };
-      const saveBatchProgress = () =>
-        options.saveToolBatchProgress?.([
+      let pendingSave = Promise.resolve();
+      let savedResults: ToolExecutionResult[] = [];
+      let savingToolBatch = true;
+      const saveBatchProgress = () => {
+        if (!saveProgress) return Promise.resolve();
+        const completed = toolResults.slice();
+        const snapshot = [
           ...messages,
           ...toolCalls.map((call, index) => {
-            const result = toolResults[index];
-            return result
-              ? resultMessage(call, result.formatted, result.isError)
-              : resultMessage(call, UNKNOWN_TOOL_OUTCOME, true, true);
+            return resultMessage(call, completed[index] ?? pendingOutput.get(index));
           }),
-        ]);
+        ];
+        // Parallel calls may return while another checkpoint is being written.
+        const save = pendingSave.then(async () => {
+          if (checkpointFailure) throw checkpointFailure.error;
+          try {
+            await saveProgress(snapshot, checkpointRequired ? true : undefined);
+          } catch (error) {
+            if (checkpointScope) {
+              checkpointFailure = { error };
+              checkpointScope.cancel("hard", "Tool batch checkpoint failed");
+            }
+            throw error;
+          }
+          savedResults = completed;
+        });
+        pendingSave = save.catch(() => {});
+        return save;
+      };
       try {
-        if (options.saveToolBatchProgress) await saveBatchProgress();
+        if (saveProgress) await saveBatchProgress();
         for await (const done of executeToolCalls(
           toolCalls,
-          tools,
-          baseContext,
+          requestTools,
+          !streamEnded || modelFinishReason === "length" || modelFinishReason === "pause_turn"
+            ? { ...baseContext, incompleteToolTurn: true }
+            : baseContext,
           askUser,
-          abortSignal,
+          batchSignal,
           hooks,
           specCache,
           readFiles,
           streamExecutor,
           effort.toolConcurrency,
           delegationInvocations,
+          saveProgress
+            ? {
+                savePendingOutput: (index, result) => {
+                  if (!savingToolBatch)
+                    return Promise.reject(new Error("Tool batch is no longer active"));
+                  pendingOutput.set(index, result);
+                  return saveBatchProgress();
+                },
+                onParallelResult: (index, result) => {
+                  // Capture settled siblings while their stream events wait for disk.
+                  if (savingToolBatch && !toolResults[index]) toolResults[index] = result;
+                },
+              }
+            : undefined,
         )) {
           toolResults[done.index] = done.result;
-          if (options.saveToolBatchProgress) await saveBatchProgress();
-          yield { type: "tool_result", id: toolCalls[done.index]!.id, result: done.result };
+          if (saveProgress && savedResults[done.index] !== done.result) await saveBatchProgress();
+          yield { type: "tool_result", id: toolCalls[done.index]?.id, result: done.result };
         }
       } catch (error) {
         // Normalize executor/stream failures into tool results so one rejected
@@ -1222,42 +1543,64 @@ export async function* agentLoop(
         const message = error instanceof Error ? error.message : String(error);
         for (let i = 0; i < toolCalls.length; i++) {
           if (!toolResults[i]) {
-            toolResults[i] = {
-              toolName: toolCalls[i]!.function.name,
+            toolResults[i] = pendingOutput.get(i) ?? {
+              toolName: toolCalls[i]?.function.name,
               error: message,
-              formatted: `Error executing ${toolCalls[i]!.function.name}: ${message}`,
+              formatted: `Error executing ${toolCalls[i]?.function.name}: ${message}`,
               isError: true,
             };
           }
         }
       } finally {
+        savingToolBatch = false;
+        await pendingSave;
+        checkpointScope?.dispose();
         streamExecutor.clear();
         // === STEP 6: Add tool results to history ===
         for (let i = 0; i < toolCalls.length; i++) {
           if (!toolResults[i]) {
             toolResults[i] = {
-              toolName: toolCalls[i]!.function.name,
+              toolName: toolCalls[i]?.function.name,
               error: "Did not complete",
-              formatted: `Error: ${toolCalls[i]!.function.name} did not complete (interrupted before producing a result).`,
+              formatted: `Error: ${toolCalls[i]?.function.name} did not complete (interrupted before producing a result).`,
               isError: true,
             };
           }
-          const r = toolResults[i]!;
-          messages.push(resultMessage(toolCalls[i]!, r.formatted, r.isError));
+          messages.push(resultMessage(toolCalls[i]!, toolResults[i]!));
         }
         backfillMissingToolResults(messages, toolCalls);
+      }
+
+      if (checkpointFailure) {
+        yield { type: "error", error: checkpointFailure.error };
+        return terminal("aborted_tools", checkpointFailure.error);
+      }
+      if (abortSignal?.aborted) {
+        yield { type: "tool_results", results: toolResults };
+        yield { type: "aborted", reason: abortSignal.reason };
+        return terminal(isInterrupt(abortSignal) ? "aborted_interrupt" : "aborted_tools");
       }
 
       // 12.2: Speculatively prefetch likely follow-up Reads. Hooks are passed
       // so a PreToolUse block/rewrite policy also governs the speculative
       // read itself (Top10 #6 — the prefetch used to bypass them).
       if (specCache.isEnabled) {
+        const prefetchContext = {
+          ...baseContext,
+          workspaceRoot: activeWorkspace(baseContext.sessionId, baseContext.workspaceRoot),
+        };
         for (const r of toolResults) {
           if (r.result) {
+            const predictions = predictReads(r.toolName, r.result, {}, readFiles);
             specCache.prefetch(
-              predictReads(r.toolName, r.result, {}, readFiles),
+              requireToolBatchCheckpoint === "mutating"
+                ? predictions.filter(({ toolName, input }) => {
+                    const tool = resolveTool(toolName, tools);
+                    return tool && canRunWithoutToolCheckpoint(tool, input, prefetchContext.hooks);
+                  })
+                : predictions,
               tools,
-              baseContext,
+              prefetchContext,
               hooks,
             );
           }
@@ -1275,13 +1618,6 @@ export async function* agentLoop(
             if (attachment) readyToolSummary = attachment;
           });
         }
-      }
-
-      if (abortSignal?.aborted) {
-        streamExecutor.clear();
-        yield { type: "tool_results", results: toolResults };
-        yield { type: "aborted", reason: abortSignal.reason };
-        return terminal(isInterrupt(abortSignal) ? "aborted_interrupt" : "aborted_tools");
       }
 
       // Tool results may carry images. Synthetic attachment — no boundary.
@@ -1350,6 +1686,35 @@ function estimateContextTokens(messages: Message[], baseline: LoopState["usageBa
 }
 
 // --- Helper Utilities ---
+
+/** Keep the current user request in view when review feedback starts another model turn. */
+function stopHookContinuation(messages: Message[], reason: string): Message {
+  const message: Message = {
+    role: "user",
+    synthetic: true,
+    stopReviewPending: true,
+    content: [
+      { type: "text", text: reason },
+      {
+        type: "text",
+        text: STOP_REVIEW_INSTRUCTION,
+      },
+    ],
+  };
+  const request = latestUserText(messages.filter((entry) => !isSyntheticUserMessage(entry)));
+  if (request.trim()) {
+    // Avoid duplicating an unbounded prompt. Keep the opening task and the closing directions.
+    const clipped = request.length > 2000;
+    const excerpt = clipped
+      ? `${request.slice(0, 1000).replace(/[\uD800-\uDBFF]$/u, "")}\n[…]\n${request.slice(-1000).replace(/^[\uDC00-\uDFFF]/u, "")}`
+      : request;
+    message.content.push({
+      type: "text",
+      text: `${clipped ? "Current user request (excerpt)" : "Current user request"}\n${excerpt}`,
+    });
+  }
+  return message;
+}
 
 /**
  * Inject queued type-ahead input as follow-up user messages (M36, kernel §9).

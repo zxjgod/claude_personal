@@ -69,6 +69,23 @@ describe("retryAfterMsFrom (unit normalization)", () => {
   });
 });
 
+it.each([429, 503])("skips a %i backoff that would consume the query deadline", async (status) => {
+  const onRetry = vi.fn();
+  vi.useFakeTimers();
+  try {
+    const decision = handleModelError(
+      httpError(status, "wait before retrying", { "retry-after": "120" }),
+      state({ queryDeadlineAt: Date.now() + 5000 }),
+      onRetry,
+    );
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(await decision).toBe("abort");
+    expect(onRetry).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 describe("sleep abortability (E1)", () => {
   it("resolves immediately for an already-aborted signal", async () => {
     const c = new AbortController();
@@ -162,6 +179,24 @@ describe("handleModelError budgets", () => {
   it("retries 529 overloaded as transient", async () => {
     const r = await handleModelError(httpError(529, "overloaded", { "retry-after": "0" }), state());
     expect(r).toBe("retry_transient");
+  });
+
+  it("uses the rate-limit budget and avoids fallback for a streamed rate-limit error", async () => {
+    const error = Object.assign(new Error("Too many requests"), {
+      type: "rate_limit_error",
+      headers: new Headers({ "retry-after": "0" }),
+    });
+    const onRetry = vi.fn();
+    expect(await handleModelError(error, state({ transientRetries: 3 }), onRetry)).toBe("retry");
+    expect(onRetry).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "rate_limit",
+        error: expect.objectContaining({ code: "rate_limit_error", category: "rate_limit" }),
+      }),
+    );
+    expect(await handleModelError(error, state({ rateLimitRetries: 3 }))).toBe("abort");
+    expect(isFallbackableModelError(error)).toBe(false);
+    expect(describeModelError(error)).not.toHaveProperty("status");
   });
 
   it("aborts 5xx once the transient budget is exhausted", async () => {
