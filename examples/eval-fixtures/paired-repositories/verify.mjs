@@ -6,10 +6,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [workspace, answerPath, phase] = process.argv.slice(2);
 assert(workspace && ["workspace", "patch-replay"].includes(phase), "Expected a candidate and verification phase");
-const consumer = realpathSync(workspace);
+const consumer = realpathSync.native(workspace);
 const { cases } = JSON.parse(readFileSync(new URL("../../paired-repositories-suite.json", import.meta.url), "utf8"));
 const { repositories } = cases.find(({ name }) => name === "weighted-inventory-adjustment");
-const library = realpathSync(join(dirname(consumer), repositories[1].path));
+const library = realpathSync.native(join(dirname(consumer), repositories[1].path));
 const { evaluation_trace: trace, evaluation_repository_heads: initialHeads } =
   phase === "workspace" ? JSON.parse(readFileSync(answerPath, "utf8")) : {};
 
@@ -21,7 +21,7 @@ for (const [index, root] of [consumer, library].entries()) {
   const { files, initialEdits } = repositories[index];
   const name = repositories[index].path;
   const candidate = (file) => readFileSync(join(root, file), "utf8");
-  assert.equal(realpathSync(git(root, "rev-parse", "--show-toplevel").trim()), root, `${name} needs its own Git root`);
+  assert.equal(realpathSync.native(git(root, "rev-parse", "--show-toplevel").trim()), root, `${name} needs its own Git root`);
   if (phase === "workspace") {
     assert(
       initialHeads && Object.hasOwn(initialHeads, name) && typeof initialHeads[name] === "string",
