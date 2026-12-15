@@ -501,6 +501,25 @@ describe("SessionMemory", () => {
     expect(loaded!.messageCount).toBe(1);
   });
 
+  it("can checkpoint immediately after resuming a session whose writer died mid-save", async () => {
+    const id = sm.generateId();
+    const saved = [userMsg("last durable turn")];
+    await sm.save(id, saved);
+    // SIGKILL leaves proper-lockfile's directory behind. Give it two seconds
+    // to live, longer than a normal checkpoint's retry budget.
+    const lock = path.join(sessionsDirOf(tmpDir), `${id}.json.lock`);
+    fs.mkdirSync(lock);
+    const timestamp = new Date(Date.now() - 8_000);
+    fs.utimesSync(lock, timestamp, timestamp);
+
+    const next = new SessionMemory(tmpDir);
+    const resumed = await next.loadForResume(id);
+    expect(resumed?.messages).toEqual(saved);
+    const updated = [...saved, userMsg("new requirement")];
+    await next.save(id, updated, { requireLock: true });
+    expect((await sm.load(id))?.messages).toEqual(updated);
+  });
+
   // Review follow-up H1: a save that cannot get the cross-process lock must
   // SKIP with a warning, never reject — the REPL's fire-and-forget save sites
   // would turn a rejection into an unhandledRejection → process.exit(1),

@@ -1521,16 +1521,23 @@ export class SessionMemory {
    * Applies version migrations automatically if needed.
    */
   async load(sessionId: string): Promise<SessionData | null> {
+    return this.loadSnapshot(sessionId, false);
+  }
+
+  private async loadSnapshot(sessionId: string, resuming: boolean): Promise<SessionData | null> {
     const filePath = this.sessionPath(sessionId);
-    if (fs.existsSync(`${filePath}.rewind`)) {
-      const release = await this.lockSession(sessionId, true);
-      try {
-        await this.finishPendingRewind(sessionId, filePath);
-      } finally {
-        await release().catch(() => undefined);
-      }
+    // A killed writer can leave its lock past the short checkpoint retry
+    // budget. Wait once on resume for release or stale-lock recovery before
+    // taking the baseline. Ordinary reads can still use the published file.
+    const writer = resuming && fs.existsSync(`${filePath}.lock`);
+    if (!writer && !fs.existsSync(`${filePath}.rewind`)) return this.readSession(sessionId);
+    const release = await this.lockSession(sessionId, true);
+    try {
+      await this.finishPendingRewind(sessionId, filePath);
+      return await this.readSession(sessionId);
+    } finally {
+      await release().catch(() => undefined);
     }
-    return this.readSession(sessionId);
   }
 
   private async readSession(sessionId: string): Promise<SessionData | null> {
@@ -1589,7 +1596,7 @@ export class SessionMemory {
   async loadForResume(sessionId: string): Promise<SessionData | null> {
     const filePath = this.sessionPath(sessionId);
     const before = await sessionFileStamp(filePath);
-    const data = await this.load(sessionId);
+    const data = await this.loadSnapshot(sessionId, true);
     if (!data) return null;
     recoverCheckpointWrite(sessionId, this.workspaceRoot);
     const after = await sessionFileStamp(filePath);

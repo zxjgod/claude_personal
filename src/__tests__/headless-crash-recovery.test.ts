@@ -892,6 +892,10 @@ await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
       .map((line) => JSON.parse(line))
       .find((frame) => frame.type === "result");
     expect(result).toMatchObject({ session_id: sessionId, is_error: false });
+    if (interruptedSave) {
+      expect(output.stderr).not.toContain("session save failed");
+      expect(result).not.toHaveProperty("session_save_failed");
+    }
     expect(resumedHistory?.filter((entry) => entry.role === "tool")).toEqual(
       expect.arrayContaining(expectedResults),
     );
