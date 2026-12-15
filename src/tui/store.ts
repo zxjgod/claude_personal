@@ -12,8 +12,17 @@
 import { addAbortListener } from "node:events";
 import type { LoopScope } from "../loop-runtime.js";
 import type { LoopConfig, LoopProfile } from "../loop-settings.js";
-import type { PermissionMode, TodoDisplayItem, ToolExecutionResult } from "./../types.js";
+import { listRuns, type SubagentRunRecord } from "../subagent-store.js";
+import { getJob } from "../tools/job-store.js";
+import { canonicalToolKey } from "../tools/utils/official-names.js";
+import type {
+  PermissionMode,
+  SubAgentProgress,
+  TodoDisplayItem,
+  ToolExecutionResult,
+} from "../types.js";
 import type { EffortLevel } from "./effort.js";
+import { type SubagentRow, subagentRoleLabel } from "./subagent-state.js";
 import { sanitizeTerminalText } from "./terminal-width.js";
 
 export type TranscriptItem =
@@ -23,7 +32,7 @@ export type TranscriptItem =
       text: string;
       /** Batch B1: echoed `!command` line — renders with the bash "! " marker. */
       bash?: boolean;
-      /** Batch B2: echoed `#memory` line — renders with the remember-blue "#". */
+      /** An echoed `#memory` line uses the theme's lavender prompt marker. */
       memory?: boolean;
     }
   | { kind: "assistant"; id: number; text: string }
@@ -81,15 +90,12 @@ export interface SessionPickerItem {
   current?: boolean;
 }
 
-export interface ProviderPickerItem {
-  /** Profile name (returned by the picker on selection). */
+export interface ModelPickerItem {
+  id?: string;
   name: string;
-  /** One-line summary: "provider/model". */
   label: string;
-  /** Optional detail (e.g. base URL). */
   detail?: string;
-  /** True when this profile matches the active provider/model. */
-  current?: boolean;
+  current: boolean;
 }
 
 /** One row in the /help command palette. */
@@ -135,6 +141,10 @@ export interface RetryStatus {
 
 /** A pending interactive prompt the App should overlay. */
 export type Overlay =
+  | {
+      kind: "subagentPanel";
+      resolve: () => void;
+    }
   | {
       kind: "loopMenu";
       scope: LoopScope;
@@ -186,6 +196,7 @@ export type Overlay =
       question: string;
       options: Array<{ label: string; description?: string; preview?: string }>;
       multiSelect: boolean;
+      allowCustom?: boolean;
       resolve: (labels: string[] | null) => void;
     }
   | {
@@ -196,12 +207,8 @@ export type Overlay =
   | {
       kind: "sessionPicker";
       sessions: SessionPickerItem[];
+      title?: string;
       resolve: (sessionId: string | null) => void;
-    }
-  | {
-      kind: "providerPicker";
-      profiles: ProviderPickerItem[];
-      resolve: (name: string | null) => void;
     }
   | {
       kind: "commandPicker";
@@ -224,7 +231,7 @@ export type Overlay =
       /** Batch B8 (alt+p): quick model switcher. Items are provider/model
        *  pairs (from provider profiles); resolving picks the profile choice id. */
       kind: "modelPicker";
-      items: Array<{ id?: string; name: string; label: string; current: boolean }>;
+      items: ModelPickerItem[];
       resolve: (model: string | null) => void;
     }
   | {
@@ -301,6 +308,7 @@ export interface StoreState {
   contextLimit: number;
   /** Current pending overlay, if any. */
   overlay: Overlay | null;
+  subagents: SubagentRow[];
   /** True while the agent loop is running (input disabled). */
   busy: boolean;
   /**
@@ -457,6 +465,7 @@ export class TuiStore {
       contextUsed: 0,
       contextLimit: 0,
       overlay: null,
+      subagents: [],
       busy: false,
       queuedInputs: 0,
       permissionMode: opts?.permissionMode ?? "default",
@@ -575,13 +584,206 @@ export class TuiStore {
     this.push({ kind: "log", lines } as TranscriptItem);
   }
 
-  /**
-   * Live sub-agent activity line (e.g. a Task's nested Read). Pushed as a
-   * dim notice so the user sees files being read *as it happens*, instead of
-   * the whole batch landing at once when the Task finishes.
-   */
-  addSubAgentActivity(text: string): void {
-    this.push({ kind: "notice", text } as TranscriptItem);
+  private subagentSession?: string;
+  private subagentWorkspaceRoot?: string;
+  private subagentSessions = new Map<string, SubagentRow[]>();
+
+  setSubagentSession(sessionId: string, workspaceRoot?: string): void {
+    if (workspaceRoot !== undefined) this.subagentWorkspaceRoot = workspaceRoot;
+    if (sessionId === this.subagentSession) return;
+    this.subagentSession = sessionId;
+    this.set({ subagents: this.subagentSessions.get(sessionId) ?? [] });
+  }
+
+  private saveSubagentRows(sessionId: string, rows: SubagentRow[]): void {
+    const active = rows.filter((row) => row.endedAt === undefined);
+    const recent = rows
+      .filter((row) => row.endedAt !== undefined)
+      .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))
+      .slice(0, 50);
+    const snapshot = [...active, ...recent];
+    this.subagentSessions.set(sessionId, snapshot);
+    if (this.subagentSession === sessionId) this.set({ subagents: snapshot });
+  }
+
+  private updateSubagent(
+    sessionId: string,
+    id: string,
+    update: (row: SubagentRow) => SubagentRow,
+  ): void {
+    const rows = this.subagentSessions.get(sessionId);
+    if (!rows) return;
+    const index = rows.findIndex((row) => row.id === id);
+    const row = rows[index];
+    if (!row) return;
+    const next = update(row);
+    if (next !== row) {
+      const snapshot = [...rows];
+      snapshot[index] = next;
+      this.saveSubagentRows(sessionId, snapshot);
+    }
+  }
+
+  loadSubagentHistory(sessionId: string, runs: SubagentRunRecord[]): void {
+    this.setSubagentSession(sessionId);
+    const rows = this.state.subagents;
+    const known = new Set(rows.map((row) => row.id));
+    const historical: SubagentRow[] = runs
+      .filter((run) => run.status !== "running" && !known.has(run.agentId))
+      .map((run) => ({
+        id: run.agentId,
+        name: sanitizeTerminalText(
+          String(run.name ?? subagentRoleLabel(String(run.typeName ?? run.agentId))),
+        ),
+        role: sanitizeTerminalText(subagentRoleLabel(String(run.typeName ?? ""))),
+        usage: run.usage,
+        task: sanitizeTerminalText(String(run.description ?? "").slice(0, 2000)),
+        status:
+          run.status === "completed"
+            ? "completed"
+            : run.status === "interrupted"
+              ? "stopped"
+              : "failed",
+        startedAt: Date.parse(run.invocationStartedAt ?? run.createdAt) || 0,
+        endedAt: Date.parse(run.updatedAt) || 0,
+        report:
+          typeof run.report === "string"
+            ? sanitizeTerminalText(run.report.slice(0, 12_000))
+            : undefined,
+        approvals: 0,
+        dismissed: true,
+      }));
+    this.saveSubagentRows(sessionId, [...rows, ...historical]);
+  }
+
+  reportSubagent(sessionId: string, event: SubAgentProgress): void {
+    const id = event.agentId;
+    if (!id) return;
+    const rows = this.subagentSessions.get(sessionId) ?? [];
+    const previous = rows.find((row) => row.id === id);
+    if (
+      event.phase === "starting" ||
+      (event.phase === "started" && (!previous || previous.endedAt !== undefined))
+    ) {
+      const role = subagentRoleLabel(event.subagentName);
+      const row: SubagentRow = {
+        id,
+        parentId: event.parentAgentId,
+        name: sanitizeTerminalText(event.name ?? role),
+        role: sanitizeTerminalText(role),
+        task: sanitizeTerminalText((event.description ?? "").slice(0, 2000)),
+        status: event.phase === "starting" ? "starting" : "running",
+        jobId: event.jobId,
+        startedAt: Date.now() - (event.elapsedMs ?? 0),
+        stop: event.stop,
+        approvals: 0,
+      };
+      this.saveSubagentRows(sessionId, [...rows.filter((entry) => entry.id !== id), row]);
+      const job = event.jobId && getJob(sessionId, event.jobId);
+      if (job) {
+        void job.settled.then(() => {
+          this.updateSubagent(sessionId, id, (current) =>
+            current.jobId !== job.id
+              ? current
+              : {
+                  ...current,
+                  status:
+                    job.status === "done"
+                      ? "completed"
+                      : job.status === "killed"
+                        ? "stopped"
+                        : "failed",
+                  endedAt: job.endedAt ?? Date.now(),
+                  report: sanitizeTerminalText(
+                    [job.stdout, job.stderr].filter(Boolean).join("\n").slice(0, 12_000),
+                  ),
+                  reason: job.killReason && sanitizeTerminalText(job.killReason),
+                  stop: undefined,
+                },
+          );
+        });
+      }
+      return;
+    }
+    this.updateSubagent(sessionId, id, (row) => {
+      if (row.endedAt !== undefined || row.stop !== event.stop) return row;
+      if (event.phase === "started") return { ...row, status: "running" };
+      if (event.phase === "progress" && (event.usage || event.tokens !== undefined))
+        return { ...row, tokens: event.tokens, usage: event.usage };
+      if (event.phase === "tool_results") {
+        let todos: TodoDisplayItem[] | undefined;
+        for (const { toolName, error, result } of event.results ?? []) {
+          if (!error && !result?.error && canonicalToolKey(toolName) === "todo") {
+            todos = result?.metadata?.todos ?? todos;
+          }
+        }
+        if (todos) {
+          const next =
+            todos.find(({ status }) => status === "pending") ??
+            todos.find(({ status }) => status === "in_progress");
+          return { ...row, todo: sanitizeTerminalText((next?.content ?? "").slice(0, 2000)) };
+        }
+      }
+      if (event.phase === "done" && !row.jobId) {
+        return {
+          ...row,
+          status:
+            event.reason === "end_turn"
+              ? "completed"
+              : event.reason === "aborted"
+                ? "stopped"
+                : "failed",
+          endedAt: Date.now(),
+          reason: event.reason && sanitizeTerminalText(event.reason),
+          report: event.report && sanitizeTerminalText(event.report.slice(0, 12_000)),
+          stop: undefined,
+        };
+      }
+      return row;
+    });
+  }
+
+  subagentApproval(sessionId: string, id: string, delta: number): void {
+    this.updateSubagent(sessionId, id, (row) =>
+      row.endedAt !== undefined
+        ? row
+        : {
+            ...row,
+            approvals: Math.max(0, row.approvals + delta),
+          },
+    );
+  }
+
+  stopOrDismissSubagent(id: string): void {
+    const sessionId = this.subagentSession;
+    if (!sessionId) return;
+    const row = this.state.subagents.find((entry) => entry.id === id);
+    if (!row || (row.stopping && row.endedAt === undefined)) return;
+    if (row.endedAt !== undefined) {
+      this.updateSubagent(sessionId, id, (current) => ({ ...current, dismissed: true }));
+    } else if (row.stop) {
+      this.updateSubagent(sessionId, id, (current) => ({ ...current, stopping: true }));
+      row.stop();
+    }
+  }
+
+  openSubagentPanel(): Promise<void> {
+    if (this.state.overlay) return Promise.resolve();
+    if (this.subagentSession && this.subagentWorkspaceRoot) {
+      this.loadSubagentHistory(
+        this.subagentSession,
+        listRuns(this.subagentWorkspaceRoot, this.subagentSession),
+      );
+    }
+    return new Promise((resolve) =>
+      this.openOverlay({
+        kind: "subagentPanel",
+        resolve: () => {
+          this.set({ overlay: null });
+          resolve();
+        },
+      }),
+    );
   }
 
   setBusy(busy: boolean): void {
@@ -650,9 +852,7 @@ export class TuiStore {
   }
 
   /** Batch B8 (alt+p): provider/model picker overlay. */
-  askModelPicker(
-    items: Array<{ id?: string; name: string; label: string; current: boolean }>,
-  ): Promise<string | null> {
+  askModelPicker(items: ModelPickerItem[]): Promise<string | null> {
     return new Promise((resolve) => {
       this.openOverlay({
         kind: "modelPicker",
@@ -848,6 +1048,11 @@ export class TuiStore {
     // the popup's transience.
   }
 
+  /** Match the CLI's fresh session counters after a successful /resume. */
+  resetSessionUsage(): void {
+    this.set({ tokensIn: 0, tokensOut: 0, cacheReadTokens: 0, contextUsed: 0 });
+  }
+
   /** Set the context-window size for the gauge (0 = unknown → gauge hidden). */
   setContextLimit(limit: number): void {
     this.set({ contextLimit: Math.max(0, limit) });
@@ -906,6 +1111,7 @@ export class TuiStore {
     question: string,
     options: Array<{ label: string; description?: string; preview?: string }>,
     multiSelect: boolean,
+    allowCustom = true,
   ): Promise<string[] | null> {
     // Option labels/descriptions/previews are written by the model and often
     // quote file content — sanitize before they reach the overlay. The labels
@@ -922,6 +1128,7 @@ export class TuiStore {
           preview: o.preview && sanitizeTerminalText(o.preview),
         })),
         multiSelect,
+        allowCustom,
         resolve: (labels) => {
           this.set({ overlay: null });
           resolve(labels);
@@ -985,10 +1192,11 @@ export class TuiStore {
    * null if the user cancelled (Esc). The overlay takes over input until the
    * user selects or cancels — like the permission/question/effort overlays.
    */
-  pickSession(sessions: SessionPickerItem[]): Promise<string | null> {
+  pickSession(sessions: SessionPickerItem[], title?: string): Promise<string | null> {
     return new Promise((resolve) => {
       this.openOverlay({
         kind: "sessionPicker",
+        title,
         // label/preview are re-formatted by the caller but ultimately come
         // from the session file on disk, so they are sanitized on the way in.
         sessions: sessions.map((s) => ({
@@ -999,30 +1207,6 @@ export class TuiStore {
         resolve: (sessionId) => {
           this.set({ overlay: null });
           resolve(sessionId);
-        },
-      });
-    });
-  }
-
-  /**
-   * Open the /provider profile picker; resolves with the chosen profile name,
-   * or null if the user cancelled (Esc). Switching mutates the live ModelConfig
-   * in place — no LLM call, applies to the next turn.
-   */
-  pickProvider(profiles: ProviderPickerItem[]): Promise<string | null> {
-    return new Promise((resolve) => {
-      this.openOverlay({
-        kind: "providerPicker",
-        // label/detail are display-only ("provider/model", base URL); `name`
-        // is the returned profile key and stays byte-identical.
-        profiles: profiles.map((p) => ({
-          ...p,
-          label: sanitizeTerminalText(p.label),
-          detail: p.detail && sanitizeTerminalText(p.detail),
-        })),
-        resolve: (name) => {
-          this.set({ overlay: null });
-          resolve(name);
         },
       });
     });
@@ -1081,7 +1265,10 @@ export class TuiStore {
   private overlaySource?: Overlay;
 
   private openOverlay(overlay: Overlay): void {
-    if (this.state.overlay?.kind === "loopMenu" && overlay.kind !== "loopMenu")
+    if (
+      (this.state.overlay?.kind === "loopMenu" && overlay.kind !== "loopMenu") ||
+      this.state.overlay?.kind === "subagentPanel"
+    )
       this.state.overlay.resolve();
     if (this.state.overlay) {
       this.overlayQueue.push(overlay);
@@ -1123,7 +1310,7 @@ export class TuiStore {
   }
 
   /** Cancel all waiting interactions on interruption/turn teardown. */
-  cancelOverlays(preserveLoopMenu = false): void {
+  cancelOverlays(preserveManagementPanels = false): void {
     const queued = this.overlayQueue.splice(0);
     const cancel = (overlay: Overlay) => {
       switch (overlay.kind) {
@@ -1139,8 +1326,15 @@ export class TuiStore {
           return overlay.resolve(null);
       }
     };
-    if (this.state.overlay && !(preserveLoopMenu && this.state.overlay.kind === "loopMenu"))
-      cancel(this.state.overlay);
+    const current = this.state.overlay;
+    if (
+      current &&
+      !(
+        preserveManagementPanels &&
+        (current.kind === "loopMenu" || current.kind === "subagentPanel")
+      )
+    )
+      cancel(current);
     queued.forEach(cancel);
   }
 

@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executeSingleTool } from "../tool-executor.js";
+import { ResearchReadTool } from "../tools/core/read.js";
 import {
   BashTool,
   bashCommandIsReadOnly,
@@ -34,7 +35,7 @@ beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-test-"));
   ctx = {
     workspaceRoot: tmpDir,
-    sessionId: "test",
+    sessionId: path.basename(tmpDir),
     permissionMode: "default",
   };
 });
@@ -83,6 +84,27 @@ describe("ReadTool", () => {
     expect(result.content).toContain("line10");
     expect(result.content).toContain("line14");
     expect(result.content).not.toContain("line5");
+  });
+
+  it.each([
+    "buffered",
+    "streamed",
+  ])("pages dense %s research results at complete UTF-8 lines", async (mode) => {
+    const filePath = path.join(tmpDir, "research.txt");
+    const rows = Array.from({ length: 10 }, (_, i) => `${i + 1} ${"文".repeat(1000)}`);
+    fs.writeFileSync(filePath, rows.join("\r\n"));
+    if (mode === "streamed") fs.appendFileSync(filePath, "\r\n" + "z".repeat(11 * 1024 * 1024));
+    const first = await ResearchReadTool.call({ filePath, offset: 2, limit: 8 }, ctx);
+    expect(first.metadata?.linesRead).toBe(4);
+    expect(first.content).toContain(`   5: ${rows[4]}\n[Use offset 6 to continue.]`);
+    const next = await ResearchReadTool.call({ filePath, offset: 6, limit: 2 }, ctx);
+    expect(next.content).toContain(`   6: ${rows[5]}\n   7: ${rows[6]}`);
+    expect(next.metadata?.linesRead).toBe(2);
+    const column = await ResearchReadTool.call({ filePath, offset: 6, column: 1001 }, ctx);
+    expect(column.content).toBe("   6:1001: 文文");
+    expect((await ReadTool.call({ filePath, offset: 2, limit: 8 }, ctx)).metadata?.linesRead).toBe(
+      8,
+    );
   });
 
   it("should reject directory reads", async () => {
@@ -487,6 +509,16 @@ describe("EditTool", () => {
 const IS_WINDOWS = process.platform === "win32";
 
 describe("BashTool", () => {
+  it.skipIf(!IS_WINDOWS)("guides Git Bash-style drive paths to cmd.exe syntax", async () => {
+    expect(BashTool.promptDescription).toContain("cmd.exe syntax");
+    const result = await BashTool.call(
+      { command: "cd /d/项目/example && git status --short", description: "Inspect worktree" },
+      ctx,
+    );
+    expect(result.error).toContain("Bash runs cmd.exe on Windows");
+    expect(result.error).toContain('git -C "D:\\project"');
+  });
+
   it("should execute simple commands", async () => {
     // Use platform-appropriate echo
     const cmd = IS_WINDOWS ? "echo hello" : "echo hello";

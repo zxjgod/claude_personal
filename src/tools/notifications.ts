@@ -26,6 +26,8 @@ export interface TaskNotificationInput {
   loopId?: string;
   /** Stable id of the finished work (e.g. "job-3"). */
   id: string;
+  /** Address for sending further instructions to a subagent. */
+  agentId?: string;
   /** Kind of work ("bash", "agent", …). */
   kind: string;
   /** Terminal status: "done" | "killed" | "error". */
@@ -41,6 +43,7 @@ export function formatTaskNotification(input: TaskNotificationInput): string {
   const parts = [
     "<task_notification>",
     `<task_id>${input.id}</task_id>`,
+    ...(input.agentId ? [`<agent_id>${input.agentId}</agent_id>`] : []),
     `<kind>${input.kind}</kind>`,
     `<status>${input.status}</status>`,
     `<summary>${input.summary}</summary>`,
@@ -113,12 +116,15 @@ export function pushTaskNotification(sessionId: string, input: TaskNotificationI
  * with it — a notification the model has already received must not also be
  * re-shown to the user as new.
  */
-export function drainNotifications(sessionId: string): string[] {
+export function drainNotifications(sessionId: string, kind?: string): string[] {
   const q = queues.get(sessionId);
   if (!q || q.length === 0) return [];
-  const out = q.map((n) => n.text);
-  queues.delete(sessionId);
-  return out;
+  const retained = kind === undefined ? [] : q.filter((note) => note.input.kind !== kind);
+  if (retained.length) queues.set(sessionId, retained);
+  else queues.delete(sessionId);
+  return q
+    .filter((note) => kind === undefined || note.input.kind === kind)
+    .map((note) => note.text);
 }
 
 /**

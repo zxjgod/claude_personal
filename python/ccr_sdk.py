@@ -139,8 +139,11 @@ class CCRClient:
             args = ["node", str(cli_path), "--print"]
         args.extend(["--input-format", "stream-json", "--output-format", "stream-json",
                      "--max-turns", str(self._max_turns)])
-        if self._resume:
-            args.extend(["--resume", self._resume])
+        if self._resume is not None:
+            if not self._resume or self._resume.startswith("-"):
+                args.append(f"--resume={self._resume}")
+            else:
+                args.extend(["--resume", self._resume])
         if self._cli_executable is not None and self._model:
             args.extend(["--model", self._model])
         if self._agents_json is not None:

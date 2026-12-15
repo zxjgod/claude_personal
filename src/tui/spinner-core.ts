@@ -467,9 +467,6 @@ export function actionLabel(name: string, detail = ""): string {
       return target ? `Searching ${clip(target)}` : "Searching";
     case "webfetch":
       return target ? `Fetching ${host(target)}` : "Fetching";
-    case "task":
-    case "agent":
-      return "Delegating";
     default: {
       const cap = key.length === 0 ? key : key[0]!.toUpperCase() + key.slice(1);
       return target ? `${cap} ${clip(basename(target))}` : cap;

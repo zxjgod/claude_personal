@@ -20,9 +20,11 @@ import {
   formatDiagnostics as lspFormatDiagnostics,
 } from "../../lsp.js";
 import { filterByFile, formatDiagnostics, parseTscOutput } from "../../lsp-legacy.js";
+import { isToolHiddenByPolicy } from "../../permission-policy.js";
 import { checkReadBeforeEdit } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
 import { buildTool } from "../registry.js";
+import { canonicalToolKey } from "../utils/official-names.js";
 import {
   relForDisplay,
   resolveAllowedWorkspaceFile,
@@ -410,9 +412,8 @@ export const LspCompletionsTool: Tool = buildTool({
 // ============================================================
 // 8.5 ToolSearch — discover tools by description (factory)
 // ============================================================
-// ToolSearch needs the live tool list, so it's built via a factory that the
-// CLI calls with a getter into the registry. Matching is a simple scored
-// substring/keyword search over name + description + prompt description.
+// Never consult a changing registry during a model turn. The fallback getter
+// supports standalone callers without an agent loop.
 
 export function createToolSearchTool(getTools: () => Tool[]): Tool {
   const ToolSearchSchema = z.strictObject({
@@ -429,14 +430,24 @@ export function createToolSearchTool(getTools: () => Tool[]): Tool {
     isReadOnly: true,
     isConcurrencySafe: true,
 
-    async call(input): Promise<ToolResult> {
+    async call(input, context): Promise<ToolResult> {
       const query = input.query.toLowerCase().trim();
       if (!query) return { content: "", error: "query is required" };
-      const terms = query.split(/\s+/).filter(Boolean);
+      const exact = query.startsWith("select:") ? query.slice(7).trim() : query;
+      const terms = exact.split(/\s+/).filter(Boolean);
 
-      const scored = getTools()
-        .filter((t) => t.name !== "tool_search")
+      const visible =
+        context.getParentTools?.() ??
+        getTools().filter(
+          (tool) =>
+            tool.isEnabled?.() !== false &&
+            !isToolHiddenByPolicy(context.permissionPolicy, tool.name),
+        );
+      const scored = visible
+        .filter((t) => canonicalToolKey(t.name) !== "tool_search")
         .map((t) => {
+          if (t.name.toLowerCase() === exact) return { tool: t, score: Infinity };
+          if (query.startsWith("select:")) return { tool: t, score: 0 };
           const haystack = `${t.name} ${t.description} ${t.promptDescription}`.toLowerCase();
           let score = 0;
           for (const term of terms) {
@@ -452,8 +463,15 @@ export function createToolSearchTool(getTools: () => Tool[]): Tool {
       if (scored.length === 0) {
         return { content: `No tools matched "${input.query}".` };
       }
-      const lines = scored.map((s) => `- ${s.tool.name} — ${s.tool.promptDescription}`);
-      return { content: `Matching tools:\n${lines.join("\n")}` };
+      const hits = scored[0]?.score === Infinity ? scored.slice(0, 1) : scored;
+      const lines = hits.map((s) => `- ${s.tool.name} — ${s.tool.promptDescription}`);
+      const matchedMcpTools = hits
+        .map((s) => s.tool.name)
+        .filter((name) => name.startsWith("mcp__"));
+      return {
+        content: `Matching tools:\n${lines.join("\n")}`,
+        ...(matchedMcpTools.length && { metadata: { matchedMcpTools } }),
+      };
     },
   });
 }

@@ -7,9 +7,11 @@
 // NAMES, which are checked in seven independent places.
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { HookRegistry } from "../hooks.js";
 import { isToolHiddenByPolicy, permissionRuleMatches } from "../permission-policy.js";
 import { resolveSubagentTools } from "../subagents.js";
 import { callIsConcurrencySafe, executeSingleTool } from "../tool-executor.js";
+import { CORE_TOOLS } from "../tools/core-tools.js";
 import { buildTool } from "../tools/registry.js";
 import { canonicalToolKey, resolveTool } from "../tools/utils/official-names.js";
 import type { Tool, ToolContext } from "../types.js";
@@ -108,6 +110,23 @@ describe("resolveTool", () => {
     expect(resolveTool("WebFetch", tools)?.name).toBe("web_fetch");
     expect(resolveTool("TodoWrite", tools)?.name).toBe("todo");
     expect(resolveTool("Read", tools)?.name).toBe("read");
+  });
+
+  it("exposes one Agent tool and preserves the Task alias, wildcard rules, and hooks", async () => {
+    expect(
+      CORE_TOOLS.filter(({ name }) => canonicalToolKey(name) === "agent").map(({ name }) => name),
+    ).toEqual(["Agent"]);
+    expect(resolveTool("Task", CORE_TOOLS)?.name).toBe("Agent");
+    expect(resolveTool("TaskCreate", CORE_TOOLS)?.name).toBe("TaskCreate");
+    expect(permissionRuleMatches("Task*", "Agent", {})).toBe(true);
+    expect(permissionRuleMatches("Task*", "TaskCreate", {})).toBe(true);
+    expect(permissionRuleMatches("Task", "TaskCreate", {})).toBe(false);
+    const hooks = new HookRegistry();
+    hooks.register({ matcher: "Task", pre: async () => ({ block: true, reason: "legacy hook" }) });
+    expect(await hooks.runPre({ toolName: "Agent", input: {} })).toMatchObject({
+      block: true,
+      reason: "legacy hook",
+    });
   });
 
   it("returns undefined for a genuinely unknown name", () => {

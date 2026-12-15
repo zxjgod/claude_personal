@@ -36,7 +36,8 @@ export const JobListTool: Tool = buildTool({
     }
     const lines = jobs.map((job) => {
       const label = job.description || job.command;
-      return `${job.id}  ${job.kind}  ${job.status}  ${label.slice(0, 60)}`;
+      const identity = job.agentId ? `  ${job.agentName ?? job.agentId} (${job.agentId})` : "";
+      return `${job.id}  ${job.kind}  ${job.status}${identity}  ${label.slice(0, 60)}`;
     });
     return { content: lines.join("\n") };
   },
@@ -49,7 +50,9 @@ export const JobListTool: Tool = buildTool({
 // --- job_output -----------------------------------------------------------
 
 const JobOutputSchema = z.strictObject({
-  job_id: z.string().describe("Job id returned by the tool that started the background work"),
+  job_id: z
+    .string()
+    .describe("Job id or agent id returned by the tool that started the background work"),
   wait: z
     .boolean()
     .optional()
@@ -95,6 +98,7 @@ export const JobOutputTool: Tool = buildTool({
       content: `${output || "(no output yet)"}\n[status: ${job.status}]${flagNote}`,
       metadata: {
         jobId: job.id,
+        agentId: job.agentId,
         jobStatus: job.status,
         exitCode: job.exitCode,
         killReason: job.killReason,

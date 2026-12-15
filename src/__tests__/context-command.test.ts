@@ -2,6 +2,7 @@ import chalk from "chalk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { countTokensAnthropic } from "../anthropic-adapter.js";
 import { contextCommand } from "../commands/context.js";
+import { statusCommand } from "../commands/status.js";
 import type { CommandContext } from "../commands/types.js";
 import { registerSkill, renderSkillCatalog, resetSkills } from "../skills.js";
 import { buildSystemPrompt, renderSystemPrompt, resetSystemPromptCache } from "../system-prompt.js";
@@ -9,6 +10,7 @@ import { estimateTokens } from "../token-estimator.js";
 import * as terminalWidth from "../tui/terminal-width.js";
 import { palette } from "../tui/theme.js";
 import type { Tool } from "../types.js";
+import { makePdf } from "./fixtures/pdf.js";
 
 vi.mock("../anthropic-adapter.js", () => ({ countTokensAnthropic: vi.fn(async () => null) }));
 
@@ -41,6 +43,56 @@ afterEach(() => {
 });
 
 describe("/context usage display", () => {
+  it("attributes the actual prepared PDF, attached files and MCP definitions without printing file bodies", async () => {
+    const ctx = makeContext();
+    ctx.messages = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: '<file path="src/main.ts" attached_by="@file">\nprivate-body\n</file>',
+          },
+          {
+            type: "image",
+            source: {
+              type: "base64",
+              media_type: "application/pdf",
+              data: makePdf().toString("base64"),
+            },
+          },
+        ],
+      },
+    ];
+    ctx.tools = [
+      {
+        source: "mcp",
+        tool: {
+          name: "mcp__books__search",
+          promptDescription: "lookup",
+          inputSchema: { type: "object", properties: {} },
+          isEnabled: () => true,
+        } as unknown as Tool,
+      },
+    ];
+    const text = await output(ctx);
+    expect(text).toContain("src/main.ts");
+    expect(text).toContain("PDF pages");
+    expect(text).toContain("MCP · books");
+    expect(text).not.toContain("private-body");
+    const sent = vi.mocked(countTokensAnthropic).mock.calls.at(-1)?.[2];
+    expect(JSON.stringify(sent)).not.toContain("application/pdf");
+  });
+
+  it("identifies the shell, real directory and origin of model capabilities in /status", async () => {
+    const ctx = makeContext();
+    ctx.modelConfig.options = { supportsImages: false };
+    await statusCommand.run("", ctx);
+    const text = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(text).toContain(process.platform === "win32" ? "cmd.exe" : "/bin/bash");
+    expect(text).toContain("images off (configured)");
+    expect(text).toContain("FFmpeg");
+  });
   it("renders the grid alongside the model and six categories", async () => {
     const text = await output();
     expect(text).toContain("Context Usage");
@@ -206,7 +258,7 @@ describe("/context usage display", () => {
     try {
       const text = await output();
       expect(text).toContain(
-        `${chalk.yellow("⛁")} ${chalk.hex(palette.text)("Skills:")} ${chalk.hex(palette.secondary)("0 tokens (0.0%)")}`,
+        `${chalk.hex(palette.syntax.string)("⛁")} ${chalk.hex(palette.text)("Skills:")} ${chalk.hex(palette.secondary)("0 tokens (0.0%)")}`,
       );
       expect(text).toContain(
         `${chalk.hex(palette.secondary)("⛁")} ${chalk.hex(palette.text)("System prompt:")} ${chalk.hex(palette.secondary)("23 tokens (0.0%)")}`,

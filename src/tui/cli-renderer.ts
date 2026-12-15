@@ -19,6 +19,7 @@ import {
   truncateVisual,
   visualWidth,
 } from "./terminal-width.js";
+import { terminalColors } from "./theme.js";
 import { toolOutputLines } from "./tool-output.js";
 import { toolResultSummary } from "./tool-result-summary.js";
 
@@ -115,10 +116,10 @@ export function renderWelcome(info: {
   const rows = [
     chalk.bold("  Welcome back!"),
     "",
-    `  ${chalk.dim("Model:")}     ${chalk.cyan(info.model)} ${chalk.dim("(" + info.provider + ")")}`,
+    `  ${chalk.dim("Model:")}     ${terminalColors.highlight(info.model)} ${chalk.dim("(" + info.provider + ")")}`,
     `  ${chalk.dim("Workspace:")} ${chalk.dim(info.workspaceRoot)}`,
     "",
-    `  ${chalk.dim("Tips:")} ${chalk.dim("type")} ${chalk.cyan("/")} ${chalk.dim("for commands,")} ${chalk.cyan("@path")} ${chalk.dim("to attach a file")}`,
+    `  ${chalk.dim("Tips:")} ${chalk.dim("type")} ${terminalColors.highlight("/")} ${chalk.dim("for commands,")} ${terminalColors.highlight("@path")} ${chalk.dim("to attach a file")}`,
   ];
 
   process.stdout.write(top + "\n");
@@ -215,8 +216,10 @@ export function renderPermissionPrompt(
   const bottom = "└" + "─".repeat(width - 2) + "┘";
   // P3-13: title/labels/hint come from i18n so this fallback speaks the same
   // language as the interactive menu and the Ink prompt (follows LANG).
-  process.stdout.write("\n" + chalk.yellow(top) + "\n");
-  process.stdout.write(boxLine(chalk.bold.yellow(t("ui.permission.title")), width) + "\n");
+  process.stdout.write("\n" + terminalColors.highlight(top) + "\n");
+  process.stdout.write(
+    boxLine(terminalColors.highlight.bold(t("ui.permission.title")), width) + "\n",
+  );
   process.stdout.write(boxLine("", width) + "\n");
 
   // Unknown tools: t() echoes the key back — detect that and use the generic
@@ -238,7 +241,7 @@ export function renderPermissionPrompt(
     // — model-produced text on the consent screen; sanitize before wrapping.
     const wrapped = wrapText(sanitizeTerminalText(riskHint), width - 6);
     for (const line of wrapped) {
-      process.stdout.write(boxLine("  " + chalk.yellow("⚠️ " + line), width) + "\n");
+      process.stdout.write(boxLine("  " + terminalColors.warning("⚠︎ " + line), width) + "\n");
     }
   }
   process.stdout.write(chalk.dim(bottom) + "\n");

@@ -46,6 +46,9 @@
 
 import { Box, Text, useInput, usePaste } from "ink";
 import { useEffect, useRef, useState } from "react";
+import { matchSlashCommands } from "../commands/names.js";
+import type { CommandCatalogEntry } from "../commands/types.js";
+import { fileRefAtCursor, formatFileRef } from "../tools/utils/file-ref-tokens.js";
 import { formatCommandMenuRow } from "./command-menu-layout.js";
 import { t } from "./i18n.js";
 import { editInEditor } from "./open-editor.js";
@@ -56,10 +59,7 @@ import { palette } from "./theme.js";
 import { useTerminalSize } from "./useTerminalSize.js";
 import { VimEngine } from "./vim/index.js";
 
-export interface CommandInfo {
-  name: string;
-  description: string;
-}
+export type CommandInfo = CommandCatalogEntry;
 
 /** Maximum number of history entries to keep. */
 const MAX_HISTORY_SIZE = 100;
@@ -168,20 +168,6 @@ function inkKeyToVim(
   if (key.upArrow) return "k";
   if (key.downArrow) return "j";
   return input;
-}
-
-/**
- * The "@word" at the cursor: the run of non-whitespace ending at the cursor
- * that begins with '@'. Returns the query plus the buffer offset of the '@'
- * so an accepted completion can replace exactly that span (nothing before or
- * after the word moves). A bare `@` opens the workspace's initial file list.
- */
-function atTokenAt(buffer: string, cursor: number): { query: string; start: number } | null {
-  let start = cursor;
-  while (start > 0 && !/\s/.test(buffer[start - 1]!)) start--;
-  const word = buffer.slice(start, cursor);
-  if (!word.startsWith("@")) return null;
-  return { query: word.slice(1), start };
 }
 
 /** Offset of the start of the word before `cursor` (skips whitespace, then
@@ -295,7 +281,7 @@ export function InputBox({
     clamp(initialDraft?.cursor ?? 0, 0, (initialDraft?.text ?? "").length),
   );
   // B1/B2: `!` bash mode tints the whole frame pink; `#` memory mode uses the
-  // official remember blue for the marker only.
+  // lavender for the memory marker only.
   const bashMode = buffer.startsWith("!");
   const memoryMode = buffer.startsWith("#");
   // Official chrome: the border stays the prompt gray (dimmed when the box is
@@ -307,7 +293,12 @@ export function InputBox({
       : disabled && !keepColorWhenDisabled
         ? "#666666"
         : palette.promptBorder;
-  const [selected, setSelected] = useState(0);
+  const [selected, setSelectedState] = useState(0);
+  const selectedRef = useRef(0);
+  const setSelected = (index: number) => {
+    selectedRef.current = index;
+    setSelectedState(index);
+  };
   // First-visible index of the dropdown scroll window; nudged as `selected`
   // moves so the highlighted command stays on screen (see MAX_SUGGESTIONS).
   const [suggestOffset, setSuggestOffset] = useState(0);
@@ -398,6 +389,11 @@ export function InputBox({
 
   const setBuffer = (updater: string | ((prev: string) => string)) => {
     const next = typeof updater === "function" ? updater(bufferRef.current) : updater;
+    if (next !== bufferRef.current) {
+      setSelected(0);
+      setSuggestOffset(0);
+      setSlashDismissed(null);
+    }
     bufferRef.current = next;
     // Draft mirror travels with the ref write (same synchronous rationale as
     // above): two keypresses in one stdin chunk must not report a stale draft.
@@ -444,27 +440,22 @@ export function InputBox({
   // Full filtered command list (no longer capped): the palette windows over
   // this so a long list scrolls with the cursor instead of truncating at 8.
   // Esc-dismissed queries hide the palette until the query changes.
-  const slashQuery = buffer.startsWith("/") ? buffer.slice(1).split(/\s+/)[0]!.toLowerCase() : null;
-  const suggestions =
-    slashQuery !== null && slashQuery !== slashDismissed
-      ? commands.filter((c) => c.name.startsWith(slashQuery))
-      : [];
+  const commandMatches = (value: string) =>
+    value === slashDismissed ? [] : matchSlashCommands(value, commands);
+  const suggestions = commandMatches(buffer);
   const windowSize = Math.min(MAX_SUGGESTIONS, suggestions.length);
 
-  // `selected` is plain state that can outlive a shrinking filtered list:
-  // type "/", arrow down to a high index, then narrow the query and the list
-  // gets shorter while `selected` stays put — now pointing past the end.
-  // Clamp at every read site so Enter / Tab / render never deref undefined.
-  // (This was a latent crash: `suggestions[selected]!.name` on a stale index.)
+  // The live catalog can shrink without an edit when extensions reload.
   const safeSelected = suggestions.length > 0 ? Math.min(selected, suggestions.length - 1) : 0;
 
   // "@path" completion (P2-10): the '@'-word at the cursor, matched against
   // the workspace by the injected `completeFiles`. Mutually exclusive with
   // the slash palette by construction ("/…" has no '@'-word at its cursor
   // position while the query is being typed). Esc-dismissed queries hide it.
-  const atToken = completeFiles ? atTokenAt(buffer, cursor) : null;
-  const fileSuggestions =
-    atToken && atToken.query !== atDismissed ? (completeFiles?.(atToken.query) ?? []) : [];
+  const atToken = completeFiles ? fileRefAtCursor(buffer, cursor) : null;
+  const fileMatches = (token: ReturnType<typeof fileRefAtCursor>) =>
+    token && token.query !== atDismissed ? (completeFiles?.(token.query) ?? []) : [];
+  const fileSuggestions = fileMatches(atToken);
   const safeFileSelected =
     fileSuggestions.length > 0 ? Math.min(fileSelected, fileSuggestions.length - 1) : 0;
 
@@ -647,9 +638,12 @@ export function InputBox({
       // --- Esc: close the open dropdown ("/" palette or "@" files) ---
       // Runs BEFORE the vim branch: leaving insert mode with a dropdown open
       // is the rarer intent than dismissing the list you're looking at.
-      if (key.escape && (suggestions.length > 0 || fileSuggestions.length > 0)) {
+      // A terminal can deliver an edit and the next key before React renders.
+      const matches =
+        bufferRef.current === buffer ? suggestions : commandMatches(bufferRef.current);
+      if (key.escape && (matches.length > 0 || fileSuggestions.length > 0)) {
         if (fileSuggestions.length > 0 && atToken) setAtDismissed(atToken.query);
-        if (suggestions.length > 0 && slashQuery !== null) setSlashDismissed(slashQuery);
+        if (matches.length > 0) setSlashDismissed(bufferRef.current);
         setFileSelected(0);
         return;
       }
@@ -764,8 +758,8 @@ export function InputBox({
         // command *name* (no args typed yet), Enter runs the highlighted
         // command — so "/" + Enter selects e.g. /help instead of submitting a
         // bare "/" (which would be "Unknown command: /").
-        if (suggestions.length > 0 && buffer.startsWith("/") && !buffer.trimEnd().includes(" ")) {
-          value = "/" + suggestions[safeSelected].name;
+        if (matches.length > 0) {
+          value = `/${matches[Math.min(selectedRef.current, matches.length - 1)].name}`;
         }
         pushHistory(value);
         if (!preserveDraftOnSubmit) reset();
@@ -776,32 +770,38 @@ export function InputBox({
       // key.tab for Shift+Tab too (shift is a modifier flag), and Shift+Tab is
       // the global permission-mode cycle (keybindings/defaults). Accepting the
       // completion as well made one keypress do both.
-      if (key.tab && !key.shift && suggestions.length > 0) {
-        const next = "/" + suggestions[safeSelected].name + " ";
+      if (key.tab && !key.shift && matches.length > 0) {
+        const next = `/${matches[Math.min(selectedRef.current, matches.length - 1)].name} `;
         setBuffer(next);
         setCursor(next.length);
-        setSelected(0);
         return;
       }
       // Tab on the "@" dropdown: replace the '@'-word at the cursor with the
-      // selected path (plus a trailing space to end the word). Only the
-      // [start, cursor) span is replaced — surrounding text is untouched.
-      if (key.tab && !key.shift && fileSuggestions.length > 0 && atToken) {
-        const path = fileSuggestions[safeFileSelected]!;
-        const replacement = `@${path} `;
-        setBuffer((b) => b.slice(0, atToken.start) + replacement + b.slice(cursorRef.current));
-        setCursor(atToken.start + replacement.length);
-        setFileSelected(0);
-        setAtDismissed(null);
+      // selected path, including any closing quote already in the buffer.
+      if (key.tab && !key.shift) {
+        const liveToken = fileRefAtCursor(bufferRef.current, cursorRef.current);
+        if (liveToken) {
+          const path =
+            liveToken.query === atToken?.query
+              ? fileSuggestions[safeFileSelected]
+              : fileMatches(liveToken)[0];
+          if (path) {
+            const replacement = `${formatFileRef(path)} `;
+            setBuffer((b) => b.slice(0, liveToken.start) + replacement + b.slice(liveToken.end));
+            setCursor(liveToken.start + replacement.length);
+            setFileSelected(0);
+            setAtDismissed(null);
+          }
+        }
         return;
       }
 
       // --- "@" file dropdown navigation (palette closed; P2-10) ---
-      if (key.upArrow && suggestions.length === 0 && fileSuggestions.length > 0) {
+      if (key.upArrow && matches.length === 0 && fileSuggestions.length > 0) {
         setFileSelected((s) => (s - 1 + fileSuggestions.length) % fileSuggestions.length);
         return;
       }
-      if (key.downArrow && suggestions.length === 0 && fileSuggestions.length > 0) {
+      if (key.downArrow && matches.length === 0 && fileSuggestions.length > 0) {
         setFileSelected((s) => (s + 1) % fileSuggestions.length);
         return;
       }
@@ -809,16 +809,12 @@ export function InputBox({
       // --- Dropdown navigation (only while it's open) ---
       // Wrap around at the ends, and slide the scroll window the minimum amount
       // needed to keep the highlighted row visible.
-      if (key.upArrow && suggestions.length > 0) {
-        const next = (safeSelected - 1 + suggestions.length) % suggestions.length;
+      if ((key.upArrow || key.downArrow) && matches.length > 0) {
+        const current = Math.min(selectedRef.current, matches.length - 1);
+        const delta = key.upArrow ? -1 : 1;
+        const next = (current + delta + matches.length) % matches.length;
         setSelected(next);
-        setSuggestOffset((off) => nextOffset(next, off, windowSize));
-        return;
-      }
-      if (key.downArrow && suggestions.length > 0) {
-        const next = (safeSelected + 1) % suggestions.length;
-        setSelected(next);
-        setSuggestOffset((off) => nextOffset(next, off, windowSize));
+        setSuggestOffset((off) => nextOffset(next, off, Math.min(MAX_SUGGESTIONS, matches.length)));
         return;
       }
 
@@ -828,7 +824,7 @@ export function InputBox({
       // first row — otherwise ↑ keeps its multi-line/history duties.
       if (
         key.upArrow &&
-        suggestions.length === 0 &&
+        matches.length === 0 &&
         fileSuggestions.length === 0 &&
         bufferRef.current.length === 0 &&
         onQueuePop
@@ -851,7 +847,7 @@ export function InputBox({
       }
 
       // Single-line buffers use the arrows to browse submitted history.
-      if (key.upArrow && suggestions.length === 0) {
+      if (key.upArrow && matches.length === 0) {
         if (history.length > 0) {
           // If user was editing (not browsing history), save current buffer.
           if (historyIndex === -1 && bufferRef.current.length > 0) {
@@ -865,7 +861,7 @@ export function InputBox({
         }
         return;
       }
-      if (key.downArrow && suggestions.length === 0) {
+      if (key.downArrow && matches.length === 0) {
         if (historyIndex === -1) {
           const { row, col } = offsetToRowCol(bufferRef.current, cursorRef.current);
           if (row < splitLines(bufferRef.current).length - 1) {
@@ -1017,7 +1013,6 @@ export function InputBox({
       if (input && !key.ctrl && !key.meta && !key.escape) {
         setHistoryIndex(-1);
         historyRestoreRef.current = null;
-        setSlashDismissed(null);
         setAtDismissed(null);
         const insertPos = cursorRef.current;
         setBuffer((b) => b.slice(0, insertPos) + input + b.slice(insertPos));
@@ -1133,7 +1128,7 @@ export function InputBox({
     busy && !disabled ? <Text dimColor>{`  ${t("ui.input.queuedHint")}`}</Text> : null;
 
   // One-shot note after a large paste (cleared by the next keypress).
-  const pasteNoteLine = pasteNote ? <Text color="#e0af68">{`  ${pasteNote}`}</Text> : null;
+  const pasteNoteLine = pasteNote ? <Text color={palette.warning}>{`  ${pasteNote}`}</Text> : null;
 
   // The "@" file dropdown — mirrors the slash palette's styling, rows are
   // "@relative/path", with a lavender selection and gray unselected rows.
@@ -1144,7 +1139,7 @@ export function InputBox({
           const sel = i === safeFileSelected;
           return (
             <Text key={path} color={sel ? palette.promptAccent : palette.secondary}>
-              {`${sel ? "❯ " : "  "}@${path}`}
+              {`${sel ? "❯ " : "  "}${formatFileRef(path)}`}
             </Text>
           );
         })}
@@ -1159,11 +1154,15 @@ export function InputBox({
   // spaces under the marker. When the
   // buffer outgrows maxVisible the window keeps the cursor row on screen.
   // B1/B2: in bash/memory mode the buffer's leading "!" / "#" is rendered AS
-  // the prompt marker (official PromptInputModeIndicator: "! " pink, "#" blue)
+  // the prompt marker ("! " pink, "#" lavender)
   // — row 0's payload drops the raw mode char so it isn't shown twice, and
   // the cursor column shifts accordingly.
   const marker = bashMode ? "! " : memoryMode ? "# " : "> ";
-  const markerColor = bashMode ? palette.bashBorder : memoryMode ? "#7aa2f7" : frameColor;
+  const markerColor = bashMode
+    ? palette.bashBorder
+    : memoryMode
+      ? palette.promptAccent
+      : frameColor;
   const promptRows = visibleLines.map((line, i) => {
     const realRow = windowStart + i;
     const rowText = realRow === 0 && (bashMode || memoryMode) ? line.slice(1) : line;
@@ -1186,7 +1185,7 @@ export function InputBox({
     return (
       <Box key={realRow}>
         {realRow === 0 && vimActive ? (
-          <Text color={vimMode === "normal" ? "yellow" : "green"}>
+          <Text color={vimMode === "normal" ? palette.promptAccent : palette.success}>
             {vimMode === "normal" ? "[N] " : "[I] "}
           </Text>
         ) : null}
@@ -1213,7 +1212,7 @@ export function InputBox({
       </>
     ) : null;
 
-  // Full-screen mode omits the bottom rule to keep the real cursor on input.
+  // Full-screen mode uses a single rule above the prompt.
   const topRule = <Text color={frameColor}>{"─".repeat(boxWidth)}</Text>;
   const bottomRule = <Text color={frameColor}>{"─".repeat(boxWidth)}</Text>;
 

@@ -330,12 +330,20 @@ it("resume refreshes the caller goal holder", async () => {
   expect(sessionGoal(session.id)?.objective).toBe("New goal");
   expect(holder.value).toBe("New goal");
 });
-it("resume does not consume the next option", () => {
-  expect(parseCliArgs(["--resume", "--print"])).toMatchObject({
+it("interactive resume does not consume the next option", () => {
+  expect(parseCliArgs(["--resume", "--fork-session"], true)).toMatchObject({
     resume: undefined,
     continue: true,
-    print: true,
+    forkSession: true,
   });
+});
+it("rejects missing resume IDs in print mode and piped sessions", () => {
+  expect(() => parseCliArgs(["--resume", "--print"], true)).toThrow(/--resume requires/);
+  expect(() => parseCliArgs(["-p", "work", "-r"], true)).toThrow(/--resume requires/);
+  expect(() => parseCliArgs(["--resume", "-invalid"], false)).toThrow(/--resume requires/);
+  expect(() => parseCliArgs(["--resume"], false)).toThrow(/--resume requires/);
+  expect(parseCliArgs(["--continue"], false).continue).toBe(true);
+  expect(parseCliArgs(["-p", "work", "-r", "prior"], false).resume).toBe("prior");
 });
 it("malformed MCP shape is diagnosed and isolated before connection", async () => {
   const manager = new MCPManager();

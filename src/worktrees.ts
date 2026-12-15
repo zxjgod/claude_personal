@@ -11,7 +11,14 @@ export interface WorktreeInfo {
   repository: string;
   baseCommit: string;
 }
-const active = new Map<string, WorktreeInfo[]>();
+interface WorktreeFrame {
+  entry: WorktreeInfo;
+  cwd: string;
+}
+const active = new Map<string, WorktreeFrame[]>();
+// A turn can continue after ExitWorktree with a context captured inside the
+// tree. Keep its return directory until the next explicit directory change.
+const returnedTo = new Map<string, string>();
 const registeredRoots = new Set<string>();
 const rootKey = (root: string): string => {
   // Git expands Windows 8.3 aliases (for example RUNNER~1). The JS realpath
@@ -19,8 +26,39 @@ const rootKey = (root: string): string => {
   const resolved = fs.existsSync(root) ? fs.realpathSync.native(root) : path.resolve(root);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 };
+function containsDirectory(root: string, directory: string): boolean {
+  const relative = path.relative(root, directory);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
 export function isRegisteredWorktree(root: string): boolean {
   return registeredRoots.has(rootKey(root));
+}
+export function registeredWorktreeBoundary(directory: string): string | undefined {
+  if (!registeredRoots.size) return;
+  let key = rootKey(directory);
+  while (!registeredRoots.has(key)) {
+    const parent = path.dirname(key);
+    if (parent === key) return;
+    key = parent;
+  }
+  return key;
+}
+
+export function canChangeWorkspace(sessionId: string, directory: string): boolean {
+  const tree = currentWorktree(sessionId);
+  if (!tree) return true;
+  try {
+    return containsDirectory(fs.realpathSync.native(tree.path), fs.realpathSync.native(directory));
+  } catch {
+    return false;
+  }
+}
+
+/** Commit /cd only after the CLI has successfully loaded the new workspace. */
+export function rememberWorkspace(sessionId: string, directory: string): void {
+  const frame = active.get(sessionId)?.at(-1);
+  if (frame) frame.cwd = directory;
+  else returnedTo.delete(sessionId);
 }
 
 export async function worktreeGit(args: string[], cwd: string): Promise<string> {
@@ -42,25 +80,28 @@ export async function worktreeGit(args: string[], cwd: string): Promise<string> 
 }
 
 export function activeWorkspace(sessionId: string, fallback: string): string {
-  const entry = active.get(sessionId)?.at(-1);
-  return entry && fs.existsSync(entry.path) ? entry.path : fallback;
+  return active.get(sessionId)?.at(-1)?.cwd ?? returnedTo.get(sessionId) ?? fallback;
 }
 
 export function pushWorktree(sessionId: string, entry: WorktreeInfo): void {
   const stack = active.get(sessionId) ?? [];
-  stack.push(entry);
+  stack.push({ entry, cwd: entry.path });
   active.set(sessionId, stack);
 }
 export function currentWorktree(sessionId: string): WorktreeInfo | undefined {
-  return active.get(sessionId)?.at(-1);
+  return active.get(sessionId)?.at(-1)?.entry;
 }
 export function popWorktree(sessionId: string): void {
   const stack = active.get(sessionId);
-  stack?.pop();
-  if (!stack?.length) active.delete(sessionId);
+  const frame = stack?.pop();
+  if (frame && !stack?.length) {
+    active.delete(sessionId);
+    returnedTo.set(sessionId, frame.entry.repository);
+  }
 }
 export function resetWorktrees(sessionId: string): void {
   active.delete(sessionId);
+  returnedTo.delete(sessionId);
 }
 
 /**

@@ -17,6 +17,7 @@
 
 import { Box, Static, Text, useInput, usePaste } from "ink";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { canonicalToolKey } from "../tools/utils/official-names.js";
 import { CommandPicker } from "./CommandPicker.js";
 import { EffortPrompt } from "./EffortPrompt.js";
 import { FullScreenApp } from "./FullScreenApp.js";
@@ -33,16 +34,21 @@ import { PlanApproval } from "./PlanApproval.js";
 import { PromptFooter } from "./PromptFooter.js";
 import { promptRequestKey } from "./PromptPanel.js";
 import { ConfirmPrompt, ElicitationPrompt, PermissionPrompt, QuestionPrompt } from "./Prompts.js";
-import { ProviderPicker } from "./ProviderPicker.js";
 import { QueuedMessages } from "./QueuedMessages.js";
 import { RetryLine } from "./RetryLine.js";
 import { RewindPicker } from "./RewindPicker.js";
 import { SessionPicker } from "./SessionPicker.js";
 import { StatusLine } from "./StatusLine.js";
 import { StreamingMarkdown } from "./StreamingMarkdown.js";
+import { SubagentActivity, SubagentPanel } from "./SubagentPanel.js";
 import { isReducedMotion, nextTipId } from "./spinner-core.js";
 import type { StoreState, TranscriptItem, TuiStore } from "./store.js";
 import { CTX_CRITICAL_PCT, CTX_WARN_PCT } from "./store.js";
+import {
+  inlineSubagentGroups,
+  inlineSubagentLimit,
+  recentSubagentSuccess,
+} from "./subagent-state.js";
 import { Toast } from "./Toast.js";
 import { TODO_MAX_ROWS, TodoList } from "./TodoList.js";
 import { TogglePicker } from "./TogglePicker.js";
@@ -100,7 +106,13 @@ function TranscriptRow({ item }: { item: TranscriptItem }) {
           {userMessageLines(item).map((line, i) => (
             <Text key={i} color={line.color} backgroundColor={line.backgroundColor}>
               <Text
-                color={item.bash ? palette.bashBorder : item.memory ? "#7aa2f7" : palette.secondary}
+                color={
+                  item.bash
+                    ? palette.bashBorder
+                    : item.memory
+                      ? palette.promptAccent
+                      : palette.secondary
+                }
               >
                 {line.text.slice(0, 2)}
               </Text>
@@ -200,14 +212,25 @@ function TranscriptRegion({ store }: { store: TuiStore }) {
  * exact is what makes the frame-height invariant hold when everything is
  * visible at once, without wasting space in the common case.
  */
-function selectLiveChromeRows(s: StoreState): number {
+function selectLiveChromeRows(s: StoreState, height: number): number {
   let rows = 0;
   // Status line (shown whenever the loop is busy — spinner phase + live region).
   if (s.busy && s.spinner !== "idle") rows += 1;
   // Todo region: windowed to at most TODO_MAX_ROWS rows.
   if (s.todos.length > 0) rows += Math.min(s.todos.length, TODO_MAX_ROWS);
   // Active tool cards: ≤3 + one overflow row.
-  rows += Math.min(s.activeTools.length, 3) + (s.activeTools.length > 3 ? 1 : 0);
+  const tools = transcriptActiveTools(s.activeTools).length;
+  rows += Math.min(tools, 3) + (tools > 3 ? 1 : 0);
+  if (!s.overlay && !s.showHelp) {
+    const now = Date.now();
+    const agents = inlineSubagentGroups(s.subagents, now).length;
+    const limit = inlineSubagentLimit(height);
+    if (agents > 0) {
+      rows += 1 + Math.min(limit, agents) + (agents > limit ? 1 : 0);
+    } else if (recentSubagentSuccess(s.subagents, now)) {
+      rows += 1;
+    }
+  }
   if (s.toast) rows += 1;
   // P0-4: live retry countdown replaces the status line's slot while active.
   if (s.retryStatus) rows += 1;
@@ -223,7 +246,7 @@ function selectLiveChromeRows(s: StoreState): number {
 const LIVE_FIXED_ROWS = 8;
 
 function useLiveMaxLines(store: TuiStore, termRows: number): number {
-  const chromeRows = useStoreSelector(store, selectLiveChromeRows);
+  const chromeRows = useStoreSelector(store, (s) => selectLiveChromeRows(s, termRows));
   // Pathological case (tiny terminal + everything visible): the floor of 2 can
   // still overflow — the pager (PgUp) is the escape hatch there.
   return Math.max(2, termRows - chromeRows - LIVE_FIXED_ROWS);
@@ -297,7 +320,7 @@ function ThinkingRegion({ store }: { store: TuiStore }) {
  *  Capped at 3 cards + an overflow line so a subagent storm can't push the
  *  live frame past the viewport (same frame-leak invariant as the streams). */
 function ActiveToolsRegion({ store }: { store: TuiStore }) {
-  const activeTools = useStoreField(store, "activeTools");
+  const activeTools = transcriptActiveTools(useStoreField(store, "activeTools"));
   const visible = activeTools.slice(0, 3);
   const hidden = activeTools.length - visible.length;
   return (
@@ -308,6 +331,11 @@ function ActiveToolsRegion({ store }: { store: TuiStore }) {
       {hidden > 0 ? <Text dimColor>{`  ${t("ui.tools.moreRunning", { n: hidden })}`}</Text> : null}
     </>
   );
+}
+
+function transcriptActiveTools(tools: StoreState["activeTools"]) {
+  // Agent invocations already have a live status row in the prompt area.
+  return tools.filter(({ name }) => canonicalToolKey(name) !== "agent");
 }
 
 /** Pinned live todo list, hanging below the status line (mirrors the reference
@@ -477,6 +505,8 @@ function InteractionRegion({
   );
   if (overlay) {
     switch (overlay.kind) {
+      case "subagentPanel":
+        return <SubagentPanel store={store} overlay={overlay} />;
       case "loopMenu":
         return <LoopMenu overlay={overlay} />;
       case "permission":
@@ -487,8 +517,6 @@ function InteractionRegion({
         return <ElicitationPrompt key={promptRequestKey(overlay)} overlay={overlay} />;
       case "sessionPicker":
         return <SessionPicker overlay={overlay} />;
-      case "providerPicker":
-        return <ProviderPicker overlay={overlay} />;
       case "modelPicker":
         return <ModelPicker overlay={overlay} />;
       case "togglePicker":
@@ -556,7 +584,7 @@ function HelpRegion({ store }: { store: TuiStore }) {
 }
 
 // Global-hotkey resolver: defaults + any user overrides from
-// ~/.claude/keybindings.json. Loaded once at startup (not hot-reloaded).
+// .claude/keybindings.json in the startup workspace.
 const globalResolver = createResolver(DEFAULT_BINDINGS, loadUserBindings());
 
 function ModeHotkey({
@@ -611,6 +639,8 @@ function ModeHotkey({
       store.setQueuedInputs(store.getSnapshot().queuedInputs);
     } else if (result.action === "chat:modelPicker") {
       onModelPicker?.();
+    } else if (result.action === "chat:subagentPanel") {
+      void store.openSubagentPanel();
     } else if (result.action === "chat:thinkingToggle") {
       onThinkingToggle?.();
     } else if (result.action === "help:toggle" && !store.getSnapshot().overlay) {
@@ -662,6 +692,7 @@ function ReviewableBody({
   const reviewing = useStoreField(store, "reviewing");
   const showHelp = useStoreField(store, "showHelp");
   const loopMenu = useStoreSelector(store, (state) => state.overlay?.kind === "loopMenu");
+  const subagentPanel = useStoreSelector(store, (state) => state.overlay?.kind === "subagentPanel");
   if (reviewing) {
     return (
       <>
@@ -673,7 +704,7 @@ function ReviewableBody({
   return (
     <>
       <TranscriptRegion store={store} />
-      {loopMenu ? null : showHelp ? (
+      {loopMenu || subagentPanel ? null : showHelp ? (
         <HelpRegion store={store} />
       ) : (
         <>
@@ -779,8 +810,10 @@ export function App({
         onRewind={onRewind}
         onImagePaste={onImagePaste}
         onQueuePop={onQueuePop}
+        onLargePaste={onLargePaste}
       />
       <PromptFooter store={store} />
+      <SubagentActivity store={store} />
     </Box>
   );
 }

@@ -20,60 +20,55 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  MAX_DECODE_EDGE,
+  MAX_DECODE_PIXELS,
+  MAX_IMAGE_INPUT_BYTES,
+  prepareImageInput,
+} from "../image-input.js";
 
-/** Skip absurdly large images (provider caps are ~5 MB anyway). */
-export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export { MAX_IMAGE_BYTES } from "../tools/utils/file.js";
 
 function runBuffer(
   cmd: string,
   args: string[],
-  timeoutMs = 5000,
-): Promise<{ code: number; stdout: Buffer; stderr: Buffer }> {
-  return new Promise((resolve) => {
+  maxBuffer = MAX_IMAGE_INPUT_BYTES,
+): Promise<{ code: number; stdout: Buffer }> {
+  return new Promise((resolve, reject) => {
     try {
       execFile(
         cmd,
         args,
         {
-          timeout: timeoutMs,
-          maxBuffer: 20 * 1024 * 1024,
+          timeout: 5000,
+          maxBuffer,
           windowsHide: true,
           encoding: "buffer", // binary-safe: no utf8 decode of image bytes
         },
-        (error, stdout, stderr) => {
+        (error, stdout) => {
+          if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+            reject(new Error("Clipboard image exceeds the 20 MiB input limit."));
+            return;
+          }
           resolve({
-            code: error ? 1 : 0,
-            stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from([]),
-            stderr: Buffer.isBuffer(stderr) ? stderr : Buffer.from([]),
+            code: error ? Number(error.code) || 1 : 0,
+            stdout,
           });
         },
       );
     } catch {
-      resolve({ code: 1, stdout: Buffer.from([]), stderr: Buffer.from([]) });
+      resolve({ code: 1, stdout: Buffer.alloc(0) });
     }
   });
 }
 
-function runText(cmd: string, args: string[], timeoutMs = 5000): Promise<string> {
-  return new Promise((resolve) => {
-    try {
-      execFile(
-        cmd,
-        args,
-        { timeout: timeoutMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true },
-        (error, stdout) => resolve(error ? "" : String(stdout ?? "")),
-      );
-    } catch {
-      resolve("");
-    }
-  });
-}
-
-async function readWindows(): Promise<string | null> {
-  const tmp = path.join(os.tmpdir(), `ccr-clip-${Date.now()}.png`);
+async function readWindows(): Promise<Buffer | null> {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "ccr-clip-"));
+  const tmp = path.join(dir, "clipboard.png");
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms",
     `$img = [System.Windows.Forms.Clipboard]::GetImage()`,
+    `if ($img -and ($img.Width -gt ${MAX_DECODE_EDGE} -or $img.Height -gt ${MAX_DECODE_EDGE} -or ([long]$img.Width * $img.Height) -gt ${MAX_DECODE_PIXELS})) { exit 2 }`,
     `if ($img) { $img.Save('${tmp.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }`,
     "exit 1",
   ].join("; ");
@@ -84,51 +79,56 @@ async function readWindows(): Promise<string | null> {
     )
       ? path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
       : "powershell";
-  await runText(powershell, ["-NoProfile", "-NonInteractive", "-STA", "-Command", script]);
-  // The script prints nothing; the temp PNG (or its absence) is the result.
   try {
-    const data = fs.readFileSync(tmp);
-    return data.length > 0 ? data.toString("base64") : null;
-  } catch {
-    return null;
+    const result = await runBuffer(powershell, [
+      "-NoProfile",
+      "-NonInteractive",
+      "-STA",
+      "-Command",
+      script,
+    ]);
+    if (result.code === 2)
+      throw new Error("Clipboard image dimensions exceed the safe decoding limit.");
+    if (result.code !== 0) return null;
+    if ((await fs.promises.stat(tmp)).size > MAX_IMAGE_INPUT_BYTES)
+      throw new Error("Clipboard image exceeds the 20 MiB input limit.");
+    return await fs.promises.readFile(tmp);
   } finally {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      /* temp cleanup is best-effort */
-    }
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-async function readDarwin(): Promise<string | null> {
+async function readDarwin(): Promise<Buffer | null> {
   // osascript prints the PNG as «data PNGf<hex...>» — parse the hex payload.
-  const res = await runText("osascript", ["-e", "get the clipboard as «class PNGf»"]);
-  const m = res.match(/«data PNGf([0-9A-Fa-f\s]*)»/);
+  const res = await runBuffer(
+    "osascript",
+    ["-e", "get the clipboard as «class PNGf»"],
+    2 * MAX_IMAGE_INPUT_BYTES + 1024,
+  );
+  if (res.code !== 0) return null;
+  const m = res.stdout.toString("utf8").match(/«data PNGf([0-9A-Fa-f\s]*)»/);
   if (!m?.[1]) return null;
   const hex = m[1].replace(/\s+/g, "");
   if (hex.length === 0) return null;
-  return Buffer.from(hex, "hex").toString("base64");
+  return Buffer.from(hex, "hex");
 }
 
-/** PNG magic: the first two bytes must survive the platform tool. */
-function isPng(buf: Buffer): boolean {
-  return buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50;
-}
-
-async function readLinux(): Promise<string | null> {
+async function readLinux(): Promise<Buffer | null> {
   // X11 (xclip) first, then Wayland (wl-paste). Each silently fails when the
   // other display server owns the session.
   const xclip = await runBuffer("xclip", ["-selection", "clipboard", "-t", "image/png", "-o"]);
-  if (xclip.code === 0 && isPng(xclip.stdout)) return xclip.stdout.toString("base64");
+  if (xclip.code === 0 && xclip.stdout.length) return xclip.stdout;
   const wl = await runBuffer("wl-paste", ["-t", "image/png"]);
-  if (wl.code === 0 && isPng(wl.stdout)) return wl.stdout.toString("base64");
+  if (wl.code === 0 && wl.stdout.length) return wl.stdout;
   return null;
 }
 
 /**
  * Read the clipboard image (as base64 PNG) or null. Never throws.
  */
-export async function readClipboardImageBase64(): Promise<string | null> {
+export async function readClipboardImageBase64(
+  onError?: (message: string) => void,
+): Promise<string | null> {
   try {
     const data =
       process.platform === "win32"
@@ -137,9 +137,10 @@ export async function readClipboardImageBase64(): Promise<string | null> {
           ? await readDarwin()
           : await readLinux();
     if (data === null) return null;
-    if (Buffer.byteLength(data, "base64") > MAX_IMAGE_BYTES) return null;
-    return data;
-  } catch {
+    const image = await prepareImageInput(data, "image/png");
+    return image.source.data ?? null;
+  } catch (error) {
+    onError?.(error instanceof Error ? error.message : String(error));
     return null;
   }
 }

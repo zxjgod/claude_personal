@@ -16,7 +16,7 @@
 // ============================================================
 
 import { createModelCaller } from "./llm-adapter.js";
-import type { ModelConfig } from "./types.js";
+import type { ModelCaller, ModelConfig } from "./types.js";
 
 export function isOutputScanEnabled(): boolean {
   return !process.env.CLAUDE_CODE_DISABLE_SUBAGENT_OUTPUT_SCAN;
@@ -49,13 +49,14 @@ export async function scanSubagentOutput(
   report: string,
   modelConfig: ModelConfig,
   signal?: AbortSignal,
+  modelCaller?: ModelCaller,
 ): Promise<OutputScanResult> {
   if (!isOutputScanEnabled() || !report.trim()) {
     return { blocked: false, status: "clean" };
   }
   try {
     signal?.throwIfAborted();
-    const caller = createModelCaller(modelConfig);
+    const caller = modelCaller ?? createModelCaller(modelConfig);
     const excerpt = report.slice(0, SCAN_CHAR_LIMIT);
     let verdict = "";
     for await (const ev of caller(

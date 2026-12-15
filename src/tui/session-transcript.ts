@@ -29,7 +29,7 @@ interface BaseEntry {
   ts: string;
   /**
    * Sidechain marker (official 2.1.202 parity, 拍板 #22): events emitted by a
-   * SUB-AGENT's own loop, not the main line. Audit folds (/recap, replay)
+   * SUB-AGENT's own loop, not the main line. Audit folds (e.g. replay)
    * skip them; a future Resume subsystem (#19) filters them out of the
    * restored main conversation — exactly like official `"isSidechain":true`.
    */
@@ -91,7 +91,7 @@ export type TranscriptInput = SidechainMarker &
 /** Sidechain marker fields any input variant may carry (拍板 #22). */
 type SidechainMarker = { isSidechain?: boolean; agentName?: string };
 
-/** A folded summary of a transcript, for /recap and debugging. */
+/** A folded summary of a transcript for debugging. */
 export interface TranscriptReplay {
   prompts: number;
   toolCalls: number;
@@ -286,7 +286,7 @@ export class SessionTranscript {
   }
 
   /**
-   * Fold a transcript into a small summary. Useful for /recap and debugging
+   * Fold a transcript into a small summary for debugging
    * without replaying every event.
    */
   replay(sessionId: string): TranscriptReplay {

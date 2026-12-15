@@ -8,7 +8,7 @@
 
 import chalk from "chalk";
 import { bindCheckpointSession } from "./checkpoint.js";
-import { parseCliArgs } from "./cli-args.js";
+import { type CliArgs, parseCliArgs } from "./cli-args.js";
 import { formatCliError } from "./cli-errors.js";
 import { parseSessionName } from "./cli-session-flags.js";
 import { releaseSessionGoal } from "./goal-runtime.js";
@@ -89,6 +89,7 @@ export async function initSession(deps: {
   workspaceRoot: string;
   messages: Message[];
   verbose: boolean;
+  cliArgs?: CliArgs;
   /**
    * Session id resolved by official `--from-pr [value]` in cli.ts, which
    * owns the `gh` round trip. Takes precedence over `--continue`'s "most
@@ -114,35 +115,30 @@ export async function initSession(deps: {
     console.log("Telemetry: enabled (local JSONL, no network egress)");
   }
 
-  // Parse --session from CLI args
-  const cliArgs = parseCliArgs(process.argv);
-  let sessionId = cliArgs.sessionId ?? cliArgs.resume;
-  if (!sessionId) {
-    const sessionArg = process.argv.find((a) => a.startsWith("--session="));
-    sessionId = sessionArg?.split("=")[1];
+  const cliArgs = deps.cliArgs ?? parseCliArgs(process.argv);
+  const destination = cliArgs.sessionId;
+  let source = cliArgs.resume ?? pullRequestSessionId;
+  if (source && cliArgs.continue) throw new Error("Cannot combine --resume and --continue.");
+  if (destination && (source || cliArgs.continue) && !cliArgs.forkSession)
+    throw new Error("Combining --session-id with an existing session requires --fork-session.");
+  if (cliArgs.continue) {
+    // listSessions is ordered by updatedAt. searchSessions prioritizes pins for the picker.
+    source = (await persistence.listSessions())[0]?.sessionId;
+    if (!source) throw new Error("No saved session to continue in this workspace.");
   }
-  if (!sessionId && pullRequestSessionId) {
-    sessionId = pullRequestSessionId;
-  }
-  if (!sessionId && cliArgs.continue) {
-    const recent = await persistence.searchSessions("");
-    sessionId = recent[0]?.sessionId;
-  }
-
-  // Session ids become file names (<id>.json, transcript sidecars, checkpoint
-  // buckets) — an externally supplied id (--session-id/--resume/--session=/
-  // --from-pr metadata, the last being REMOTE-controlled via gh output) must
-  // not contain separators or "..". Reject before any path is built.
-  if (sessionId && !isValidSessionId(sessionId)) {
-    console.error(
-      `Warning: ignoring malformed session id ${JSON.stringify(sessionId.slice(0, 64))} — starting a new session.`,
-    );
-    sessionId = undefined;
+  if (cliArgs.forkSession && !source)
+    throw new Error("--fork-session requires a session to resume or continue.");
+  // These IDs become filenames. The catalog and quarantine backups share
+  // this directory but are never valid destinations for a new session.
+  for (const id of [source, destination]) {
+    if (id === undefined) continue;
+    if (!isValidSessionId(id) || id.toLowerCase() === "catalog" || id.includes(".corrupt-"))
+      throw new Error(`Invalid session id: ${JSON.stringify(id.slice(0, 64))}`);
   }
 
   // If no session specified, list available ones in verbose mode only.
   // Use /sessions during normal use.
-  if (!sessionId && verbose) {
+  if (!source && !destination && verbose) {
     const sessions = await persistence.searchSessions("");
     const incomplete = sessions.filter((s) => s.taskState !== "stopped_by_user");
     if (incomplete.length > 0) {
@@ -159,40 +155,20 @@ export async function initSession(deps: {
     }
   }
 
-  // Generate or resume session
-  if (sessionId) {
-    const existing = await persistence.loadForResume(sessionId);
-    if (existing) {
-      // F5: a session resumed after a long idle starts cheaper — old
-      // compactable tool results are cleared (config-gated, idempotent).
-      const history = cliArgs.noSessionPersistence
-        ? existing.messages
-        : microCompactByTime(existing.messages, Date.parse(existing.updatedAt), {
-            workspaceRoot,
-            sessionId,
-          }).messages;
-      messages.push(...history);
-      if (cliArgs.forkSession) {
-        const sourceId = sessionId;
-        sessionId = persistence.generateId();
-        if (verbose)
-          console.log(`Forked session ${sourceId.slice(0, 8)}... as ${sessionId.slice(0, 8)}...`);
-      }
-      if (verbose) {
-        console.log(
-          `Resumed session ${sessionId.slice(0, 8)}... (${existing.messageCount} messages)`,
-        );
-      }
-    } else {
-      console.log(`Session ${sessionId.slice(0, 8)}... not found. Starting new session.`);
-      sessionId = persistence.generateId();
-    }
-  } else {
-    sessionId = persistence.generateId();
-  }
-  if (verbose) {
-    console.log(`Session: ${sessionId.slice(0, 8)}...`);
-    console.log("");
+  const sessionId =
+    destination ?? (source && !cliArgs.forkSession ? source : persistence.generateId());
+  let history: Message[] = [];
+  if (source) {
+    const existing = await persistence.loadForResume(source);
+    if (!existing || existing.sessionId !== source)
+      throw new Error(`Cannot resume session ${source}: not found or invalid in this workspace.`);
+    // Idle-time compaction only applies to a successfully loaded history.
+    history = cliArgs.noSessionPersistence
+      ? existing.messages
+      : microCompactByTime(existing.messages, Date.parse(existing.updatedAt), {
+          workspaceRoot,
+          sessionId: source,
+        }).messages;
   }
 
   const session = createSessionIdentity(sessionId);
@@ -208,6 +184,15 @@ export async function initSession(deps: {
   // re-stating the same PR is a no-op, and re-stating a DIFFERENT one is the
   // user deliberately re-pointing the session at that PR.
   if (pullRequest) persistence.setSessionPullRequest(sessionId, pullRequest);
+  if (destination)
+    await persistence.createSession(destination, history, !cliArgs.noSessionPersistence);
+  messages.push(...history);
+  if (verbose) {
+    if (source)
+      console.log(`Resumed session ${source.slice(0, 8)}... (${history.length} messages)`);
+    console.log(`Session: ${sessionId.slice(0, 8)}...`);
+    console.log("");
+  }
   // A fork has a fresh ID and binds its own empty runtime storage.
   restoreSessionRuntime(workspaceRoot, sessionId, !cliArgs.noSessionPersistence);
   bindCheckpointSession(session.id, workspaceRoot);

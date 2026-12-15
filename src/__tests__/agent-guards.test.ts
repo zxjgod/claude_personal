@@ -179,18 +179,18 @@ describe("AgentTool fork depth guard", () => {
     // fork-specific rule, so a fork at depth 5 gets the general message.
     const result = await AgentTool.call(
       { prompt: "deep", description: "deep" },
-      forkContext({ subagentDepth: 5 }),
+      forkContext({ subagentDepth: 3 }),
     );
-    expect(result.error).toContain("Subagent nesting limit reached (depth 5 of 5)");
+    expect(result.error).toContain("Subagent nesting limit reached (depth 3 of 3)");
     expect(fake.caller).not.toHaveBeenCalled();
   });
 
-  it("rejects a TYPED sub-agent at the total nesting cap (official S8t=5)", async () => {
+  it("rejects a typed subagent at the default nesting cap", async () => {
     const result = await AgentTool.call(
       { prompt: "typed too deep", subagent_type: "general" },
-      forkContext({ subagentDepth: 5 }),
+      forkContext({ subagentDepth: 3 }),
     );
-    expect(result.error).toContain("Subagent nesting limit reached (depth 5 of 5)");
+    expect(result.error).toContain("Subagent nesting limit reached (depth 3 of 3)");
     expect(fake.caller).not.toHaveBeenCalled();
   });
 

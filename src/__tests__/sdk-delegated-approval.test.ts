@@ -192,10 +192,11 @@ it.skipIf(!pythonAvailable).each(["Agent", "Task"])(
             `Unexpected parent input: ${turn.slice(0, 250)}`,
           ).toBe(true);
           if (!activeResult) {
-            const name = tools.find(
-              (tool) => tool.function.name.toLowerCase() === delegationTool.toLowerCase(),
-            )?.function.name;
-            assert(name, `The parent must be able to invoke ${delegationTool}`);
+            assert(
+              tools.some((tool) => tool.function.name === "Agent"),
+              "The parent must advertise Agent",
+            );
+            assert(!tools.some((tool) => tool.function.name.toLowerCase() === "task"));
             let input: Record<string, string>;
             if (starting) {
               input = {
@@ -208,7 +209,7 @@ it.skipIf(!pythonAvailable).each(["Agent", "Task"])(
             }
             call = {
               id: starting ? "start-agent" : missing ? "without-definition" : "resume-agent",
-              name,
+              name: delegationTool,
               input: { ...input, description: "Read the worker receipt" },
             };
           } else {

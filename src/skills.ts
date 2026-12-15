@@ -21,6 +21,10 @@
 // registers and resolves — `prompt` becomes a trivial getPromptForCommand.
 // ============================================================
 
+import { modelContextWindow } from "./model-metadata.js";
+import { rankSkills } from "./prefetch.js";
+import type { ModelConfig } from "./types.js";
+
 /** Where a skill came from. Governs trust (shell expansion) on its body. */
 export type SkillSource = "builtin" | "disk" | "mcp";
 
@@ -46,6 +50,7 @@ export interface SkillInfo {
   name: string;
   /** One-line description shown in /skills and the Skill tool prompt. */
   description: string;
+  argumentHint?: string;
   /** Optional grouping label for the catalog (e.g. "Research", "Review"). */
   group?: string;
   /**
@@ -55,6 +60,8 @@ export interface SkillInfo {
   whenToUse?: string;
   /** Where the skill came from — governs trust. Defaults to "builtin". */
   source?: SkillSource;
+  /** File defining a disk skill, used to identify conflicting extensions. */
+  sourcePath?: string;
 }
 
 /**
@@ -138,6 +145,7 @@ const BUILTIN_SKILLS: Skill[] = [
   },
   {
     name: "code-review",
+    userInvocable: false,
     description: "Review the current diff for bugs and cleanups at a given effort",
     group: "Review",
     whenToUse: "When you have pending changes and want a correctness + cleanup pass before commit.",
@@ -193,16 +201,37 @@ export function getSkill(name: string): SkillDefinition | undefined {
 export function listSkills(): SkillInfo[] {
   ensureSeeded();
   return [...SKILLS.values()].map(
-    ({ name, description, group, whenToUse, source, disableModelInvocation, userInvocable }) => ({
+    ({
       name,
       description,
+      argumentHint,
       group,
       whenToUse,
       source,
+      sourcePath,
+      disableModelInvocation,
+      userInvocable,
+    }) => ({
+      name,
+      description,
+      ...(argumentHint ? { argumentHint } : {}),
+      group,
+      whenToUse,
+      source,
+      ...(sourcePath ? { sourcePath } : {}),
       disableModelInvocation,
       userInvocable,
     }),
   );
+}
+
+/** A user-only skill remains in the menu. A model-only skill stays out of it. */
+export function listUserSkills(): SkillInfo[] {
+  return listSkills().filter((skill) => skill.userInvocable !== false);
+}
+
+export function listModelSkills(): SkillInfo[] {
+  return listSkills().filter((skill) => !skill.disableModelInvocation);
 }
 
 /**
@@ -232,10 +261,19 @@ export const DEFAULT_SKILL_DISCOVERY_WINDOW = 200_000;
 /** Fraction of the context window the skill catalog may occupy. */
 export const SKILL_DISCOVERY_FRACTION = 0.01;
 
+export function skillDiscoveryWindow(config?: ModelConfig): number {
+  const configured = config?.options?.contextWindow;
+  return typeof configured === "number" && Number.isFinite(configured) && configured > 0
+    ? configured
+    : (modelContextWindow(config?.model) ?? DEFAULT_SKILL_DISCOVERY_WINDOW);
+}
+
 /** One catalog line: name + truncated description (+ whenToUse when it fits). */
 function catalogLine(s: SkillInfo): string {
-  const desc = s.description.length > 100 ? `${s.description.slice(0, 97)}...` : s.description;
-  const when = s.whenToUse ? ` — use when: ${s.whenToUse}` : "";
+  const short = (text: string) =>
+    (text.length > 100 ? `${text.slice(0, 97)}...` : text).replace(/\s+/g, " ");
+  const desc = short(s.description);
+  const when = s.whenToUse ? ` — use when: ${short(s.whenToUse)}` : "";
   return `- ${s.name}: ${desc}${when}`;
 }
 
@@ -244,17 +282,27 @@ function catalogLine(s: SkillInfo): string {
  * fit (cheap fields only — never a body) plus how many skills were omitted.
  * Budget is in characters: window tokens × fraction × ~4 chars/token.
  */
-export function renderSkillCatalog(windowTokens: number = DEFAULT_SKILL_DISCOVERY_WINDOW): {
+export function renderSkillCatalog(
+  windowTokens: number = DEFAULT_SKILL_DISCOVERY_WINDOW,
+  query = "",
+): {
   text: string;
   shown: number;
   omitted: number;
 } {
-  const all = listSkills().filter((skill) => !skill.disableModelInvocation);
+  const all = listModelSkills();
   const budgetChars = Math.floor(windowTokens * SKILL_DISCOVERY_FRACTION * 4);
+  // Keep stable ordering when everything fits. When it does not, reuse the
+  // keyword prefetch ranking inside the same budget, including in headless.
+  let ordered = all;
+  if (query && all.reduce((sum, s) => sum + catalogLine(s).length + 1, 0) > budgetChars) {
+    const preferred = new Set(rankSkills(query, all).map((entry) => entry.skill));
+    ordered = [...preferred, ...all.filter((skill) => !preferred.has(skill))];
+  }
   const lines: string[] = [];
   let used = 0;
   let shown = 0;
-  for (const s of all) {
+  for (const s of ordered) {
     const line = catalogLine(s);
     // +1 for the newline join. Always allow at least one line through.
     const cost = line.length + 1;

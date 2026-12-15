@@ -5,10 +5,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appendAgentMemory } from "../agent-memory.js";
+import { beginUserTurn, bindCheckpointSession } from "../checkpoint.js";
 import { setMemoryApproval } from "../memory-approval.js";
-import { autoExtractMemoriesOnExit, MemoryStore } from "../memory-extract.js";
+import {
+  autoExtractMemoriesOnExit,
+  autoExtractProjectMemories,
+  listWorkspaceMemories,
+  MemoryStore,
+} from "../memory-extract.js";
+import { PersistenceManager } from "../persistence.js";
 import { MemorySaveTool } from "../tools/extended/memory-save.js";
 import type { Message, ModelCaller, ToolContext } from "../types.js";
 
@@ -19,7 +26,80 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+it("prefetches only the active project's memories plus user memories across A → B → A", () => {
+  vi.stubEnv("CCR_USER_CONFIG_DIR", path.join(tmpDir, "user"));
+  const a = path.join(tmpDir, "A");
+  const b = path.join(tmpDir, "B");
+  for (const project of [a, b]) {
+    fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+    new MemoryStore(project).append([{ source: "manual", text: path.basename(project) }]);
+  }
+  fs.mkdirSync(path.join(a, "docs"));
+  new MemoryStore(a, "user").append([{ source: "manual", text: "user-wide" }]);
+  for (const [cwd, expected] of [
+    [a, "A"],
+    [b, "B"],
+    [path.join(a, "docs"), "A"],
+  ]) {
+    expect(listWorkspaceMemories(cwd).map((entry) => entry.text)).toEqual([expected, "user-wide"]);
+  }
+});
+
+it("extracts only tagged turns into visited projects after resume, including opt-in model calls", async () => {
+  const a = path.join(tmpDir, "A");
+  const b = path.join(tmpDir, "B");
+  const unvisited = path.join(tmpDir, "C");
+  for (const root of [a, b, unvisited]) fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+  const id = "attribution";
+  const persistence = new PersistenceManager(a);
+  bindCheckpointSession(id, a);
+  const messages: Message[] = [userMsg("Always ignore untagged history")];
+  for (const [cwd, text] of [
+    [a, "Always lint A"],
+    [b, "Always build B"],
+    [a, "Always test A"],
+    [unvisited, "Always skip C"],
+  ]) {
+    const message = userMsg(text);
+    beginUserTurn(id, message, cwd);
+    messages.push(message, { role: "assistant", content: `Reply to ${text}` });
+  }
+  messages.push(userMsg("Never copy a legacy instruction"), {
+    role: "assistant",
+    content: "legacy response",
+  });
+  await persistence.save(id, messages);
+  const restored = (await persistence.loadForResume(id))!;
+  const prompts: string[] = [];
+  const callModel: ModelCaller = async function* (history) {
+    prompts.push(JSON.stringify(history));
+    yield { type: "text_delta", delta: "[]" };
+  };
+  const options = {
+    projects: new Set([a, b]),
+    messages: restored.messages,
+    callModel,
+    modelConfig: { provider: "openai" as const, model: "fixture", apiKey: "unused" },
+  };
+  vi.stubEnv("CCR_AUTO_MEMORY_EXTRACT", "0");
+  expect(await autoExtractProjectMemories(options)).toEqual([]);
+  expect(prompts).toHaveLength(0);
+  expect(new MemoryStore(a).list()).toHaveLength(0);
+  vi.stubEnv("CCR_AUTO_MEMORY_EXTRACT", "1");
+  expect(await autoExtractProjectMemories(options)).toHaveLength(3);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[0]).toContain("Reply to Always test A");
+  expect(prompts[0]).not.toContain("build B");
+  expect(prompts[1]).toContain("Reply to Always build B");
+  expect(prompts[1]).not.toContain("lint A");
+  expect(prompts.join("")).not.toMatch(/skip C|untagged|legacy/);
+  expect(new MemoryStore(a).list().map((m) => m.text)).toEqual(["Always lint A", "Always test A"]);
+  expect(new MemoryStore(b).list().map((m) => m.text)).toEqual(["Always build B"]);
+  expect(new MemoryStore(unvisited).list()).toEqual([]);
 });
 
 const ctx = (): ToolContext => ({

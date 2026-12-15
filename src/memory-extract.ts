@@ -19,9 +19,14 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { FileChange } from "./change-tracker.js";
-import { memoryProjectRoot } from "./project-memory.js";
+import { memoryProjectId, memoryProjectRoot } from "./project-memory.js";
 import { userConfigRoot } from "./settings.js";
-import type { Message, ModelCaller, ModelConfig } from "./types.js";
+import {
+  isSyntheticUserMessage,
+  type Message,
+  type ModelCaller,
+  type ModelConfig,
+} from "./types.js";
 import { atomicWriteFile, withFileLock } from "./utils/file-lock.js";
 
 export type MemorySource = "heuristic" | "model" | "manual";
@@ -323,6 +328,58 @@ export class MemoryStore {
     atomicWriteFile(path.join(directory, "MEMORY.md"), `# Project memory\n\n${index.join("\n")}\n`);
     return toWrite;
   }
+}
+
+/** A prefetch reads the current checkout and the shared user store together. */
+export function listWorkspaceMemories(workspace: string): ExtractedMemory[] {
+  return [...new MemoryStore(workspace).list(), ...new MemoryStore(workspace, "user").list()];
+}
+
+/** Unknown legacy turns break attribution, including their assistant replies. */
+export function projectMemoryTurns(messages: readonly Message[]): Map<string, Message[]> {
+  const groups = new Map<string, Message[]>();
+  let turn: Message[] | undefined;
+  for (const message of messages) {
+    if (message.role === "user") {
+      if (isSyntheticUserMessage(message)) continue;
+      const id = message.memoryProjectId;
+      turn = id ? (groups.get(id) ?? []) : undefined;
+      if (id && turn) groups.set(id, turn);
+    }
+    if (message.role === "user" || message.role === "assistant") turn?.push(message);
+  }
+  return groups;
+}
+
+/**
+ * Resolve write destinations only from projects visited in this process.
+ * A transcript (including one recovered from disk) cannot supply a path.
+ */
+export async function autoExtractProjectMemories(options: {
+  projects: ReadonlySet<string>;
+  messages: Message[];
+  callModel: ModelCaller;
+  modelConfig: ModelConfig;
+}): Promise<ExtractedMemory[]> {
+  if (process.env.CCR_AUTO_MEMORY_EXTRACT === "0") return [];
+  const groups = projectMemoryTurns(options.messages);
+  const written: ExtractedMemory[] = [];
+  for (const workspaceRoot of options.projects) {
+    const id = memoryProjectId(workspaceRoot);
+    const messages = groups.get(id);
+    if (!messages || !fs.existsSync(workspaceRoot)) continue;
+    groups.delete(id);
+    written.push(
+      ...(await autoExtractMemoriesOnExit({
+        workspaceRoot,
+        messages,
+        useModel: process.env.CCR_AUTO_MEMORY_EXTRACT === "1",
+        callModel: options.callModel,
+        modelConfig: options.modelConfig,
+      })),
+    );
+  }
+  return written;
 }
 
 /**

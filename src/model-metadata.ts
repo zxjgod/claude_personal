@@ -116,7 +116,7 @@ const MODEL_METADATA: readonly ModelMetadata[] = [
     maxOutput: 128_000,
     supportsEffort: true,
     supportsThinking: true,
-    pricing: { input: 3, output: 15 },
+    pricing: { input: 2, output: 10 },
   },
   {
     match: "claude-sonnet-4-6",
@@ -207,6 +207,18 @@ const MODEL_METADATA: readonly ModelMetadata[] = [
   // every longer-context 4.x variant must be listed BEFORE it (first hit
   // wins) — otherwise gpt-4-turbo/4.1/4.5 are judged 8K windows and the
   // derived compaction threshold fires every ~7K tokens.
+  {
+    match: "gpt-4.1-mini",
+    contextWindow: 1_047_576,
+    maxOutput: 32_768,
+    pricing: { input: 0.4, output: 1.6 },
+  },
+  {
+    match: "gpt-4.1-nano",
+    contextWindow: 1_047_576,
+    maxOutput: 32_768,
+    pricing: { input: 0.1, output: 0.4 },
+  },
   {
     match: "gpt-4.1",
     contextWindow: 1_047_576,
@@ -317,5 +329,37 @@ export function isOpenAIReasoningModel(model: string | undefined): boolean {
 
 /** Pricing for a model id, or null if unknown (callers show tokens only). */
 export function modelPricing(model: string | undefined): ModelPricing | null {
-  return lookupModelMetadata(model)?.pricing ?? null;
+  // Pricing-only revisions must not change the model capability gates.
+  const id = model?.toLowerCase().replace(/(claude-\w+-\d)\.(\d)/, "$1-$2");
+  if (id?.includes("claude-")) {
+    if (/claude-(?:fable|mythos)-5-2\b/.test(id)) return { input: 8, output: 40 };
+    if (/claude-opus-5-5\b/.test(id)) return { input: 4, output: 20 };
+    if (/claude-opus-5\b/.test(id)) return { input: 5, output: 25 };
+    // Tiered prompt pricing cannot be represented by the legacy Haiku row.
+    if (/claude-haiku-5-5\b/.test(id)) return null;
+  }
+  return lookupModelMetadata(id)?.pricing ?? null;
+}
+
+/** Multipliers on the model's base input rate. For a gateway without a
+ * documented discount, reserve/estimate the regular input rate once. */
+export function modelCacheRates(provider: string, model: string) {
+  const match = lookupModelMetadata(model)?.match;
+  // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+  if (provider === "anthropic" && match?.startsWith("claude-")) {
+    const id = model.toLowerCase().replaceAll(".", "-");
+    const read = /claude-(?:fable|mythos)-5-[12]\b/.test(id)
+      ? 0.025
+      : /claude-(?:opus|sonnet)-5-5\b/.test(id)
+        ? 0.05
+        : 0.1;
+    return { read, write5m: 1.25, write1h: 2 };
+  }
+  // https://developers.openai.com/api/docs/models/gpt-4o
+  // https://developers.openai.com/api/docs/models/gpt-4.1
+  if (provider === "openai") {
+    if (match === "gpt-4o" || match === "gpt-4o-mini") return { read: 0.5, write5m: 1, write1h: 1 };
+    if (match?.startsWith("gpt-4.1")) return { read: 0.25, write5m: 1, write1h: 1 };
+  }
+  return { read: 1, write5m: 1, write1h: 1 };
 }

@@ -2,6 +2,7 @@
 import chalk from "chalk";
 import type { SessionCatalogEntry, SessionMeta } from "../persistence.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 type SessionRow = SessionMeta | SessionCatalogEntry;
@@ -12,13 +13,15 @@ function isCatalogEntry(s: SessionRow): s is SessionCatalogEntry {
 
 function formatSession(s: SessionRow, currentId: string): string {
   const marker = s.sessionId === currentId ? chalk.green("*") : " ";
-  const pin = isCatalogEntry(s) && s.pinned ? chalk.yellow("📌 ") : "   ";
+  const pin = isCatalogEntry(s) && s.pinned ? terminalColors.warning("📌 ") : "   ";
   const state = sanitizeTerminalText(s.taskState);
   // A `-n, --name` label replaces the truncated id; unnamed sessions keep
   // the id, which is what /resume takes. Both the label and the preview are
   // read back from the session file on disk, so they are sanitized like any
   // other untrusted text before the row is printed.
-  const label = s.name ? chalk.cyan(sanitizeTerminalText(s.name)) : `${s.sessionId.slice(0, 8)}...`;
+  const label = s.name
+    ? terminalColors.highlight(sanitizeTerminalText(s.name))
+    : `${s.sessionId.slice(0, 8)}...`;
   const preview =
     isCatalogEntry(s) && s.preview ? chalk.gray(` — ${sanitizeTerminalText(s.preview)}`) : "";
   return `  ${marker} ${pin}${label} — ${s.messageCount} msgs — ${new Date(s.updatedAt).toLocaleString()} — ${state}${preview}`;
@@ -35,11 +38,13 @@ async function resolveSession(
   const sessions = await ctx.persistence!.listSessions();
   const matches = findSessionByPrefix(sessions, idOrPrefix);
   if (matches.length === 0) {
-    console.log(chalk.yellow(`  Session not found: ${sanitizeTerminalText(idOrPrefix)}`));
+    console.log(terminalColors.warning(`  Session not found: ${sanitizeTerminalText(idOrPrefix)}`));
     return null;
   }
   if (matches.length > 1) {
-    console.log(chalk.yellow(`  Ambiguous session prefix: ${sanitizeTerminalText(idOrPrefix)}`));
+    console.log(
+      terminalColors.warning(`  Ambiguous session prefix: ${sanitizeTerminalText(idOrPrefix)}`),
+    );
     for (const s of matches.slice(0, 10)) console.log(formatSession(s, ctx.sessionId));
     return null;
   }
@@ -53,7 +58,7 @@ async function deleteSession(
 ): Promise<void> {
   const idOrPrefix = args.trim();
   if (!idOrPrefix) {
-    console.log(chalk.yellow("  Usage: /sessions delete <session-prefix-or-id>"));
+    console.log(terminalColors.warning("  Usage: /sessions delete <session-prefix-or-id>"));
     return;
   }
 
@@ -62,7 +67,7 @@ async function deleteSession(
 
   if (!force && match.sessionId === ctx.sessionId) {
     console.log(
-      chalk.yellow(
+      terminalColors.warning(
         "  Refusing to delete the current session. Use /sessions delete <id> --force if you really want to.",
       ),
     );
@@ -72,7 +77,7 @@ async function deleteSession(
   if (!force) {
     if (!ctx.input) {
       console.log(
-        chalk.yellow(
+        terminalColors.warning(
           "  Refusing to delete a session without interactive confirmation. Re-run with --force to delete it.",
         ),
       );
@@ -112,7 +117,9 @@ async function pinSession(
   const idOrPrefix = args.trim();
   if (!idOrPrefix) {
     console.log(
-      chalk.yellow(`  Usage: /sessions ${pinned ? "pin" : "unpin"} <session-prefix-or-id>`),
+      terminalColors.warning(
+        `  Usage: /sessions ${pinned ? "pin" : "unpin"} <session-prefix-or-id>`,
+      ),
     );
     return;
   }
@@ -129,7 +136,7 @@ async function searchSessions(
   ctx: Parameters<SlashCommand["run"]>[1],
 ): Promise<void> {
   if (!query.trim()) {
-    console.log(chalk.yellow("  Usage: /sessions search <keyword>"));
+    console.log(terminalColors.warning("  Usage: /sessions search <keyword>"));
     return;
   }
   const matches = await ctx.persistence!.searchSessions(query);
@@ -148,7 +155,7 @@ export const sessionsCommand: SlashCommand = {
   description: "List, search, pin, or delete saved sessions",
   run: async (args, ctx): Promise<undefined> => {
     if (!ctx.persistence) {
-      console.log(chalk.yellow("  Session persistence is not available."));
+      console.log(terminalColors.warning("  Session persistence is not available."));
       return;
     }
 
@@ -162,7 +169,7 @@ export const sessionsCommand: SlashCommand = {
       return;
     }
     if (/^(delete|rm|remove)$/i.test(trimmed)) {
-      console.log(chalk.yellow("  Usage: /sessions delete <session-prefix-or-id>"));
+      console.log(terminalColors.warning("  Usage: /sessions delete <session-prefix-or-id>"));
       return;
     }
 
@@ -173,7 +180,9 @@ export const sessionsCommand: SlashCommand = {
     }
     if (/^(pin|unpin)$/i.test(trimmed)) {
       console.log(
-        chalk.yellow(`  Usage: /sessions ${trimmed.toLowerCase()} <session-prefix-or-id>`),
+        terminalColors.warning(
+          `  Usage: /sessions ${trimmed.toLowerCase()} <session-prefix-or-id>`,
+        ),
       );
       return;
     }
@@ -184,7 +193,7 @@ export const sessionsCommand: SlashCommand = {
       return;
     }
     if (/^(search|find)$/i.test(trimmed)) {
-      console.log(chalk.yellow("  Usage: /sessions search <keyword>"));
+      console.log(terminalColors.warning("  Usage: /sessions search <keyword>"));
       return;
     }
 

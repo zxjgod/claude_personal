@@ -11,6 +11,7 @@
 import chalk from "chalk";
 import { isMemoryApprovalRequired, persistMemoryApproval } from "../memory-approval.js";
 import { settingsTargetLabel, settingsWriteTarget } from "../settings-target.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const memoryApprovalCommand: SlashCommand = {
@@ -33,14 +34,16 @@ export const memoryApprovalCommand: SlashCommand = {
       }
       const { effective: required, pinnedBy } = result;
       if (pinnedBy) {
-        console.log(chalk.yellow(`  已写入 off，但审批门仍为 on —— ${pinnedBy} 强制开启`));
+        console.log(
+          terminalColors.warning(`  已写入 off，但审批门仍为 on —— ${pinnedBy} 强制开启`),
+        );
         console.log(
           chalk.gray(`  该层的 memory.requireApproval=true 优先级更高；如需关闭请编辑该文件。`),
         );
         return;
       }
       console.log(
-        `  记忆写入审批门已${required ? chalk.green("开启") : chalk.yellow("关闭")}` +
+        `  记忆写入审批门已${required ? chalk.green("开启") : terminalColors.warning("关闭")}` +
           chalk.gray(
             required
               ? "（每次 MemorySave 都需显式批准）"
@@ -62,14 +65,14 @@ export const memoryApprovalCommand: SlashCommand = {
     }
 
     if (value) {
-      console.log(chalk.yellow("  用法: /memory-approval [on|off]"));
+      console.log(terminalColors.warning("  用法: /memory-approval [on|off]"));
       return;
     }
 
     const required = isMemoryApprovalRequired();
     console.log("");
     console.log(
-      `  记忆写入审批门: ${required ? chalk.green("on") : chalk.yellow("off（默认）")}` +
+      `  记忆写入审批门: ${required ? chalk.green("on") : terminalColors.warning("off（默认）")}` +
         chalk.gray("  — MemorySave 持久化跨会话记忆前是否要求显式审批"),
     );
     console.log(

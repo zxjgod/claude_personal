@@ -1,6 +1,24 @@
 import { getSkill } from "../skills.js";
-import type { Tool } from "../types.js";
+import { resolveInWorkspace } from "../tools/utils/path.js";
+import type { Tool, ToolContext } from "../types.js";
 import { t } from "./i18n.js";
+
+/** Preview and remember a grant for the file the executor will actually use. */
+export function approvalInput(
+  input: Record<string, unknown>,
+  context?: Pick<ToolContext, "workspaceRoot" | "allowedDirectories">,
+): Record<string, unknown> {
+  const view = { ...input };
+  if (context && typeof view.filePath === "string" && view.filePath) {
+    const resolved = resolveInWorkspace(
+      view.filePath,
+      context.workspaceRoot,
+      context.allowedDirectories,
+    );
+    if (resolved.ok) view.filePath = resolved.path;
+  }
+  return view;
+}
 
 /** Explain the pending action without invoking a tool or expanding skill templates. */
 export function permissionPresentation(tool: Tool, input: Record<string, unknown>) {

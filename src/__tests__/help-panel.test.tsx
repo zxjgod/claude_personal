@@ -64,6 +64,18 @@ describe("HelpPanel", () => {
     expect(frame).not.toContain("Keyboard shortcuts");
   });
 
+  it("renders custom bindings alongside the shortcut reference", () => {
+    const rows = helpLines(100, "default", [["Ctrl+K", "[Global] chat:cycleMode"]]);
+    expect(rows.some((row) => row.heading && row.description.includes("Custom shortcuts"))).toBe(
+      true,
+    );
+    expect(
+      rows.some(
+        (row) => row.label.includes("Ctrl+K") && row.description.includes("chat:cycleMode"),
+      ),
+    ).toBe(true);
+  });
+
   const pressAndCount = async (key: string): Promise<number> => {
     let closed = 0;
     const { stdin } = render(<HelpPanel currentMode="default" onClose={() => closed++} />);

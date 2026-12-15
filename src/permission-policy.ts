@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { userConfigRoot } from "./settings.js";
-import { canonicalToolKey } from "./tools/utils/official-names.js";
+import { canonicalToolKey, toolMatchesPrefix } from "./tools/utils/official-names.js";
 import { withFileLock } from "./utils/file-lock.js";
 
 export interface PermissionPolicyConfig {
@@ -174,7 +174,7 @@ export function permissionRuleMatches(
   const m = /^([^(]*)\((.*)\)$/s.exec(trimmed);
   const ruleTool = (m ? m[1]! : trimmed).trim();
   if (!m) {
-    if (ruleTool.endsWith("*")) return name.startsWith(canonicalToolName(ruleTool.slice(0, -1)));
+    if (ruleTool.endsWith("*")) return toolMatchesPrefix(name, ruleTool.slice(0, -1));
     return canonicalToolName(ruleTool) === name;
   }
   if (canonicalToolName(ruleTool) !== name) return false;
@@ -337,7 +337,7 @@ function denyRuleHidesTool(rule: string, toolName: string): boolean {
   const m = /^([^(]*)\((.*)\)$/s.exec(trimmed);
   if (!m) {
     // Bare name, optionally with a trailing-star prefix wildcard.
-    if (trimmed.endsWith("*")) return name.startsWith(canonicalToolName(trimmed.slice(0, -1)));
+    if (trimmed.endsWith("*")) return toolMatchesPrefix(name, trimmed.slice(0, -1));
     return canonicalToolName(trimmed) === name;
   }
   if (canonicalToolName(m[1]!) !== name) return false;

@@ -13,7 +13,6 @@
     "Edit"
   ],
   "disallowedTools": [
-    "Task",
     "Workflow"
   ],
   "cases": [

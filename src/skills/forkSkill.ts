@@ -13,7 +13,9 @@
 // ============================================================
 
 import { agentLoop } from "../agent-loop.js";
+import { SHARED_AGENT_LIMIT, WorkerBudget } from "../delegation-budget.js";
 import { createModelCaller } from "../llm-adapter.js";
+import { withModelUsage } from "../model-cost.js";
 import { mergePermissionPolicies } from "../permission-policy.js";
 import { prepareAgentHooks, scopedHooks } from "../scoped-execution.js";
 import type { SkillDefinition } from "../skills.js";
@@ -58,6 +60,14 @@ export async function runForkSkill(
   if (!context.modelConfig) {
     return { content: "", error: "Fork skill requires modelConfig in context." };
   }
+  const agentBudget = context.agentBudget ?? new WorkerBudget();
+  if (agentBudget.exhausted) {
+    return {
+      content: "",
+      error: SHARED_AGENT_LIMIT,
+      metadata: { incomplete: true, budgetExhausted: true },
+    };
+  }
 
   // Pick the sub-agent type the skill named; fall back to general-purpose.
   const type: SubagentType | undefined =
@@ -73,7 +83,10 @@ export async function runForkSkill(
     { ...type, model: skill.model ?? type.model, effort: skill.effort ?? type.effort },
     context.modelConfig,
   );
-  const subCaller = caller ?? createModelCaller(config);
+  let sharedLimit = false;
+  const subCaller = agentBudget.guard(withModelUsage(caller ?? createModelCaller(config)), () => {
+    sharedLimit = true;
+  });
   // Trust-gate the agent type's declared hooks (review fix) — project-scope
   // agent hooks run shell and must pass the same fingerprint gate as project
   // settings hooks; unapproved ones are dropped with a note in the prompt.
@@ -115,20 +128,23 @@ export async function runForkSkill(
       context.sessionId,
       context.workspaceRoot,
     );
-    const childContext = deriveSubContext(context, {
-      askUser: approver,
-      hooks: runner,
-      abortSignal: context.abortSignal,
-      subagentDepth: (context.subagentDepth ?? 0) + 1,
-      // Own skill-activation scope (see ToolContext.skillScopeId).
-      skillScopeId: `fork-skill-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-      permissionMode:
-        context.permissionMode === "plan"
-          ? "plan"
-          : type.permissionMode === "plan" || type.permissionMode === "dontAsk"
-            ? type.permissionMode
-            : context.permissionMode,
-    });
+    const childContext = deriveSubContext(
+      { ...context, agentBudget },
+      {
+        askUser: approver,
+        hooks: runner,
+        abortSignal: context.abortSignal,
+        subagentDepth: (context.subagentDepth ?? 0) + 1,
+        // Own skill-activation scope (see ToolContext.skillScopeId).
+        skillScopeId: `fork-skill-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        permissionMode:
+          context.permissionMode === "plan"
+            ? "plan"
+            : type.permissionMode === "plan" || type.permissionMode === "dontAsk"
+              ? type.permissionMode
+              : context.permissionMode,
+      },
+    );
     childContext.modelConfig = config;
     childContext.permissionPolicy = mergePermissionPolicies(context.permissionPolicy, {
       allow: skill.toolPermissionGrant ? skill.allowedTools : [],
@@ -156,11 +172,16 @@ export async function runForkSkill(
   const duration = Date.now() - startTime;
   const output = extractLastAssistantText(subMessages, continuedResponse);
 
+  if (sharedLimit) errorMessage = SHARED_AGENT_LIMIT;
   if (errorMessage || terminalReason !== "end_turn" || !output) {
     return {
       content: output,
       error: `Fork skill "${skill.name}" incomplete: ${errorMessage || terminalReason || "no terminal event"}${!output ? "; no final report" : ""}`,
-      metadata: { durationMs: duration, incomplete: true },
+      metadata: {
+        durationMs: duration,
+        incomplete: true,
+        ...(sharedLimit ? { budgetExhausted: true } : {}),
+      },
     };
   }
 

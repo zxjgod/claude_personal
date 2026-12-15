@@ -233,8 +233,15 @@ export function getEffort(options?: Record<string, unknown>): EffortLevel {
  * models accept the full gradient; `ultracode` maps to `xhigh` per its
  * definition ("xhigh + workflows" — the workflow part is behavioral).
  */
-export function anthropicEffort(effort: EffortLevel): string {
+export function anthropicEffort(effort: EffortLevel): Exclude<EffortLevel, "ultracode"> {
   return effort === "ultracode" ? "xhigh" : effort;
+}
+
+/** The three wire-level effort tiers supported by Kimi's Messages API. */
+export function kimiMessagesEffort(effort: EffortLevel): "low" | "high" | "max" {
+  if (effort === "low") return "low";
+  if (effort === "medium" || effort === "high") return "high";
+  return "max";
 }
 
 /**

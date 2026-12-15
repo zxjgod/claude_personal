@@ -170,9 +170,8 @@ export const WorkflowTool: Tool = buildTool({
         ...(record.budgetExhausted
           ? {
               incomplete: true,
-              timedOut: true,
+              ...(record.budgetMs !== undefined && { timedOut: true, budgetMs: record.budgetMs }),
               budgetExhausted: true,
-              budgetMs: record.budgetMs,
             }
           : {}),
       },

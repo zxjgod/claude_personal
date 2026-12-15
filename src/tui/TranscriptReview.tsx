@@ -25,6 +25,7 @@ import { openInEditor } from "./open-editor.js";
 import { bottomScrollTop, clampScrollTop, ScrollView } from "./ScrollView.js";
 import type { TuiStore } from "./store.js";
 import { stripAnsi, visualWidth } from "./terminal-width.js";
+import { palette } from "./theme.js";
 import { type TranscriptLine, transcriptToLines } from "./transcript-lines.js";
 import { useStoreSelector } from "./useStoreSelector.js";
 import { useTerminalSize } from "./useTerminalSize.js";
@@ -34,8 +35,6 @@ import { useTerminalSize } from "./useTerminalSize.js";
  *  on top — it wraps under narrow terminals, so a wide terminal must not pay
  *  for the narrow case. */
 const CHROME_ROWS = 5;
-
-const SEARCH_HIGHLIGHT = "yellow";
 
 function selectContent(s: ReturnType<TuiStore["getSnapshot"]>) {
   return {
@@ -246,7 +245,7 @@ export function TranscriptReview({ store }: { store: TuiStore }) {
   const matchSet = useMemo(() => new Set(matches), [matches]);
   const displayLines: TranscriptLine[] =
     matchSet.size > 0
-      ? lines.map((l, i) => (matchSet.has(i) ? { ...l, color: SEARCH_HIGHLIGHT } : l))
+      ? lines.map((l, i) => (matchSet.has(i) ? { ...l, color: palette.promptAccent } : l))
       : lines;
 
   const matchCount = matches.length;
@@ -273,7 +272,7 @@ export function TranscriptReview({ store }: { store: TuiStore }) {
         <ScrollView lines={displayLines} scrollTop={scrollTop} fallbackHeight={viewportHeight} />
       </Box>
       {searching ? (
-        <Text color={SEARCH_HIGHLIGHT}>
+        <Text color={palette.promptAccent}>
           {`${t("ui.viewer.searchPrompt", { q: query })} ${
             query && matchCount > 0
               ? `· (${currentMatch}/${matchCount})`

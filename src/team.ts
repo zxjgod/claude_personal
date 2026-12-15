@@ -18,8 +18,14 @@ import { prepareAgentHooks, scopedHooks } from "./scoped-execution.js";
 // ============================================================
 
 import { agentLoop, WORKER_COMPACT_THRESHOLD } from "./agent-loop.js";
-import { delegationBudgetFromEnv, remainingInvocationBudget } from "./delegation-budget.js";
+import {
+  delegationBudgetFromEnv,
+  remainingInvocationBudget,
+  SHARED_AGENT_LIMIT,
+  WorkerBudget,
+} from "./delegation-budget.js";
 import { createModelCaller } from "./llm-adapter.js";
+import { withModelUsage } from "./model-cost.js";
 import {
   consumeSubagentLoop,
   subagentFinishReason,
@@ -83,6 +89,7 @@ export interface TeamAgent {
 /** Context the team runner needs (threaded from the calling tool's ToolContext). */
 export interface TeamRunContext {
   modelConfig: ModelConfig;
+  agentBudget?: WorkerBudget;
   workspaceRoot: string;
   sessionId: string;
   permissionMode: PermissionMode;
@@ -350,6 +357,9 @@ export function startAgentTurn(
   if (!role) {
     return { output: "", toolCalls: 0, error: `Agent role "${agent.role}" no longer registered` };
   }
+  if (ctx.agentBudget?.exhausted) {
+    return { output: "", toolCalls: 0, error: SHARED_AGENT_LIMIT, budgetExhausted: true };
+  }
   if (remainingInvocationBudget(delegationBudget) <= 0) {
     return {
       output: "",
@@ -446,6 +456,8 @@ async function runStartedTurn(
   storedTurn?: ReturnType<TeamTurnStorage["begin"]>,
 ): Promise<TurnResult> {
   const inherited = new Set(agent.messages);
+  const agentBudget = ctx.agentBudget ?? new WorkerBudget();
+  let sharedLimit = false;
   let budgetExhausted = false;
   let effectiveBudgetMs: number | undefined;
   let workerBudgetTimer: ReturnType<typeof setTimeout> | undefined;
@@ -516,7 +528,10 @@ async function runStartedTurn(
 
   try {
     const config = subagentModelConfig(role, ctx.modelConfig);
-    const caller = createModelCaller(config);
+    const caller = agentBudget.guard(withModelUsage(createModelCaller(config)), () => {
+      sharedLimit = true;
+      budgetExhausted = true;
+    });
     const askUser = ctx.askUser && cancellableApproval(ctx.askUser, scope.signal);
     // Trust-gate the role's declared hooks (review fix: project agent hooks
     // registered with no gate); untrusted+unapproved hooks are dropped with a
@@ -576,22 +591,25 @@ async function runStartedTurn(
             throw error;
           }
         }),
-      toolContext: deriveSubContext(ctx, {
-        jobScopeKey: `team:${agent.id}`,
-        modelConfig: config,
-        askUser: subApprover,
-        abortSignal: scope.signal,
-        hooks: scopedHooks(ctx.hooks, roleHooks.hooksConfig, ctx.sessionId, ctx.workspaceRoot),
-        // Own skill-activation scope: sibling team members must not see each
-        // other's activated skills (see ToolContext.skillScopeId).
-        skillScopeId: `team-${agent.id}-${Date.now().toString(36)}`,
-        permissionMode:
-          ctx.permissionMode === "plan"
-            ? "plan"
-            : role.permissionMode === "plan" || role.permissionMode === "dontAsk"
-              ? role.permissionMode
-              : ctx.permissionMode,
-      }),
+      toolContext: deriveSubContext(
+        { ...ctx, agentBudget },
+        {
+          jobScopeKey: `team:${agent.id}`,
+          modelConfig: config,
+          askUser: subApprover,
+          abortSignal: scope.signal,
+          hooks: scopedHooks(ctx.hooks, roleHooks.hooksConfig, ctx.sessionId, ctx.workspaceRoot),
+          // Own skill-activation scope: sibling team members must not see each
+          // other's activated skills (see ToolContext.skillScopeId).
+          skillScopeId: `team-${agent.id}-${Date.now().toString(36)}`,
+          permissionMode:
+            ctx.permissionMode === "plan"
+              ? "plan"
+              : role.permissionMode === "plan" || role.permissionMode === "dontAsk"
+                ? role.permissionMode
+                : ctx.permissionMode,
+        },
+      ),
       // Also pass restricted askUser at the LoopOptions level
       askUser: subApprover,
     });
@@ -638,6 +656,8 @@ async function runStartedTurn(
   );
   if (checkpointError) {
     error = checkpointError;
+  } else if (sharedLimit) {
+    error = SHARED_AGENT_LIMIT;
   } else if (budgetExhausted) {
     error = `time budget exhausted${effectiveBudgetMs !== undefined ? ` after ${effectiveBudgetMs} ms` : ""}; send a follow-up to continue`;
   } else if (scope.signal.aborted && !error) {
@@ -687,9 +707,8 @@ async function runStartedTurn(
     error,
     ...(budgetExhausted
       ? {
-          timedOut: true,
+          ...(!sharedLimit && { timedOut: true, budgetMs: effectiveBudgetMs }),
           budgetExhausted: true,
-          budgetMs: effectiveBudgetMs,
         }
       : {}),
   };

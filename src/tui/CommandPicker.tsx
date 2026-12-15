@@ -2,7 +2,7 @@
 // CommandPicker — interactive /help command palette overlay (M37)
 // ============================================================
 // A vertically-stacked, arrow-navigable list of every slash command. Opened by
-// `/help` (or `/commands`) + Enter. Selecting one (Enter) resolves the overlay
+// `/help` + Enter. Selecting one (Enter) resolves the overlay
 // with that command's name; run.tsx then dispatches it exactly as if the user
 // had typed "/name". Esc cancels.
 //

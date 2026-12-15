@@ -9,6 +9,9 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import chalk from "chalk";
 import dotenv from "dotenv";
+// Capture a user-selected executable before reading any project .env.
+import "./video-executable.js";
+import { terminalColors } from "./tui/theme.js";
 
 // NOTE: commands.js (the full slash-command graph) is deliberately NOT
 // imported statically here. cli.ts is the slim entry: --version/--help must
@@ -85,16 +88,16 @@ export async function checkOrCreateEnv(): Promise<boolean> {
 
   // .env doesn't exist - show onboarding message
   console.log("");
-  console.log(chalk.bold.cyan("╭────────────────────────────────────────╮"));
+  console.log(terminalColors.highlight.bold("╭────────────────────────────────────────╮"));
   console.log(
-    chalk.bold.cyan("│") +
+    terminalColors.highlight.bold("│") +
       chalk.bold.white("  Claude Code Replica — 首次设置") +
       " ".repeat(14) +
-      chalk.bold.cyan("│"),
+      terminalColors.highlight.bold("│"),
   );
-  console.log(chalk.bold.cyan("╰────────────────────────────────────────╯"));
+  console.log(terminalColors.highlight.bold("╰────────────────────────────────────────╯"));
   console.log("");
-  console.log(chalk.yellow("  ⚠️  未检测到 .env 配置文件"));
+  console.log(terminalColors.warning("  ⚠︎  未检测到 .env 配置文件"));
   console.log("");
 
   // Check if .env.example exists (workspace first, then installation dir)
@@ -115,9 +118,9 @@ export async function checkOrCreateEnv(): Promise<boolean> {
   // For interactive mode, offer to create the file
   if (process.stdin.isTTY) {
     console.log("  请选择操作:");
-    console.log(chalk.cyan("    1.") + " 复制模板并编辑 (推荐)");
-    console.log(chalk.cyan("    2.") + " 仅复制模板，稍后手动编辑");
-    console.log(chalk.cyan("    3.") + " 退出");
+    console.log(terminalColors.highlight("    1.") + " 复制模板并编辑 (推荐)");
+    console.log(terminalColors.highlight("    2.") + " 仅复制模板，稍后手动编辑");
+    console.log(terminalColors.highlight("    3.") + " 退出");
     console.log("");
 
     const readline = await import("node:readline");
@@ -128,7 +131,7 @@ export async function checkOrCreateEnv(): Promise<boolean> {
 
     const promptUser = () =>
       new Promise<string>((resolve) => {
-        rl.question(chalk.cyan("  请输入选项 [1]: "), (answer) => {
+        rl.question(terminalColors.highlight("  请输入选项 [1]: "), (answer) => {
           resolve(answer.trim() || "1");
         });
       });
@@ -156,23 +159,23 @@ export async function checkOrCreateEnv(): Promise<boolean> {
     console.log(chalk.bold("  📝 下一步操作:"));
     console.log(chalk.gray("  ──────────────────────────────────────"));
     console.log("  1. 编辑 .env 文件:");
-    console.log(chalk.cyan(`     code .env`) + chalk.gray(" (或使用您喜欢的编辑器)"));
+    console.log(terminalColors.highlight(`     code .env`) + chalk.gray(" (或使用您喜欢的编辑器)"));
     console.log("");
     console.log("  2. 填写以下必填项:");
-    console.log(chalk.cyan("     LLM_API_KEY=sk-your-api-key-here"));
+    console.log(terminalColors.highlight("     LLM_API_KEY=sk-your-api-key-here"));
     console.log(chalk.gray("     (支持: Anthropic / OpenAI / DeepSeek / Qwen 等)"));
     console.log("");
     console.log("  3. 可选配置:");
-    console.log(chalk.cyan("     LLM_PROVIDER=anthropic  # 或 openai/deepseek/qwen"));
-    console.log(chalk.cyan("     LLM_MODEL=             # 留空使用默认模型"));
+    console.log(terminalColors.highlight("     LLM_PROVIDER=anthropic  # 或 openai/deepseek/qwen"));
+    console.log(terminalColors.highlight("     LLM_MODEL=             # 留空使用默认模型"));
     console.log("");
     console.log(chalk.gray("  ──────────────────────────────────────"));
-    console.log(chalk.cyan("  重新启动 ccr 即可开始使用！\n"));
+    console.log(terminalColors.highlight("  重新启动 ccr 即可开始使用！\n"));
     return false;
   }
 
   console.log(
-    chalk.yellow(
+    terminalColors.warning(
       "  Non-interactive setup will not create .env. Set LLM_API_KEY or configure it interactively.\n",
     ),
   );
@@ -247,10 +250,10 @@ Options:
                               its GitHub integration. Deviation: official falls
                               through to a plain fresh session, in silence, when
                               no session is linked; this CLI reports it
-  --resume <id>              Resume a session (alias for --session)
-  --continue                 Continue the most recent session
-  --fork-session             Fork the resumed session
-  --session-id <id>          Use an explicit session id
+  --resume <id>              Require an existing session (alias for --session)
+  --continue                 Continue the most recently updated session, ignoring pins
+  --fork-session             Fork the resumed session, optionally naming it with --session-id
+  --session-id <id>          Start a new session with an unused id
   -n, --name <name>          Display name for this session (shown in /resume, /sessions)
   --add-dir <path>           Add an additional workspace directory
   --model <model>            Model for this session (overrides LLM_MODEL)

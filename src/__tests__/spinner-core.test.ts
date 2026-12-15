@@ -135,9 +135,8 @@ describe("actionLabel (M23.3 concrete actions)", () => {
     expect(actionLabel("glob", "**/*.ts")).toBe("Searching **/*.ts");
   });
 
-  it("maps webfetch to a host and task to delegating", () => {
+  it("maps webfetch to a host", () => {
     expect(actionLabel("webfetch", "https://example.com/a/b")).toBe("Fetching example.com");
-    expect(actionLabel("task", "")).toBe("Delegating");
   });
 
   it("falls back to a capitalized name for unknown tools", () => {

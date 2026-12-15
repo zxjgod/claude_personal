@@ -29,6 +29,8 @@ export interface UserMessage {
   content: ContentBlock[];
   /** Local persistence metadata; provider adapters send only the content. */
   checkpoint?: { sessionId: string; turn: number };
+  /** Local-only project identity at the time this prompt was submitted. */
+  memoryProjectId?: string;
   /** Local identity of a scheduled firing, including its due slot when recurring. */
   scheduledInputKey?: string;
   /** True for runtime-injected continuation/attachment messages, not human turns. */
@@ -165,7 +167,12 @@ export interface ToolResultArchive {
 // --- Content Blocks ---
 // ============================================================================
 
-export type ContentBlock = TextContent | ImageContent;
+export type ContentBlock = TextContent | ImageContent | AudioContent;
+
+export interface AudioContent {
+  type: "audio";
+  source: { type: "base64"; media_type: "audio/wav" | "audio/mpeg"; data: string };
+}
 
 export interface TextContent {
   type: "text";
@@ -228,6 +235,8 @@ export interface ToolResult {
    * message, since both providers accept images only in user content.
    */
   images?: ImageContent[];
+  /** Embedded recordings, only sent to audio-capable chat endpoints. */
+  audio?: AudioContent[];
 }
 
 /**
@@ -242,6 +251,8 @@ export interface TodoDisplayItem {
 }
 
 export interface ToolResultMetadata {
+  /** ToolSearch hits used to load MCP schemas on the following request. */
+  matchedMcpTools?: string[];
   worktreePath?: string;
   worktreeBranch?: string;
   worktreeRetained?: boolean;
@@ -257,7 +268,10 @@ export interface ToolResultMetadata {
   agentId?: string;
   /** True when the command exceeded its timeout and was force-killed. */
   timedOut?: boolean;
-  /** Cooperative Agent/Task invocation budget metadata, including resume. */
+  /** Workflow checkpoint and outstanding worker receipts after interruption. */
+  checkpointId?: string;
+  unconfirmedWorkers?: Array<{ invocationId: string; location: string }>;
+  /** Shared worker limits and cooperative invocation timeouts, including resume. */
   budgetExhausted?: boolean;
   budgetMs?: number;
   isolationEnforced?: boolean;
@@ -358,6 +372,8 @@ export interface ToolContext extends ToolInteraction {
   /** Delegation path: a worker may manage its own subtree, never siblings/parents. */
   jobScope?: readonly string[];
   permissionMode: PermissionMode;
+  /** A review turn may observe the workspace but must not mutate it. */
+  readOnly?: true;
   /** Optional live permission-mode hooks; TUI uses these for mid-turn Shift+Tab changes. */
   getPermissionMode?: () => PermissionMode;
   setPermissionMode?: (mode: PermissionMode) => void;
@@ -371,6 +387,8 @@ export interface ToolContext extends ToolInteraction {
   modelConfig?: ModelConfig;
   /** Optional sink for nested sub-agent activity (Task tool). */
   onSubAgentProgress?: (event: SubAgentProgress) => void;
+  /** Per-query allowance inherited by delegated workers. */
+  agentBudget?: import("./delegation-budget.js").WorkerBudget;
   // askUser / askUserQuestion / requestPlanApproval are inherited from
   // ToolInteraction above — see that interface for why the human-facing
   // surface is grouped and why a sub-agent must re-derive it.
@@ -390,6 +408,8 @@ export interface ToolContext extends ToolInteraction {
   approvedUserMemoryWrite?: string;
   /** Identifies this delegation invocation in the caller's progress snapshot. */
   toolInvocationId?: string;
+  /** Invocation used the historical Task alias. Never inherited by workers. */
+  legacyTask?: true;
   /**
    * The current turn's AbortSignal (set when the agent loop is created). Tools
    * that spawn long-running subprocesses (Bash, Grep, ...) should observe it
@@ -397,6 +417,10 @@ export interface ToolContext extends ToolInteraction {
    * Absent in tests and sub-agents spawned without an explicit signal.
    */
   abortSignal?: AbortSignal;
+  /** Continues to observe the turn after an individual tool watchdog is disposed. */
+  turnAbortSignal?: AbortSignal;
+  /** Root cancellation also reaches a background child whose launcher already returned. */
+  subagentRootSignal?: AbortSignal;
   /**
    * Fork support (M35, kernel §6 mechanism A). Returns a snapshot copy of the
    * parent loop's current message history so the Task tool can fork the current
@@ -418,6 +442,13 @@ export interface ToolContext extends ToolInteraction {
    * unbounded (each fork inherits the full tool set, including Task itself).
    */
   subagentDepth?: number;
+  /** Interactive sessions can keep working while a delegation runs. */
+  interactiveSubagents?: boolean;
+  subagentExecution?: import("./subagent-scheduler.js").ScheduledSubagent;
+  subagentFork?: true;
+  allowedSubagentTypes?: readonly string[];
+  /** Request snapshot shared by ToolSearch and forks, including deferred MCP tools. */
+  getParentTools?: () => Tool[];
   /**
    * The loop's recoverable stash of tool-result content the context pipeline
    * trimmed or evicted (F2). The RestoreContext tool reads it to hand an
@@ -466,6 +497,9 @@ export function deriveSubContext(
     abortSignal?: AbortSignal;
     /** Nesting depth for fork-in-fork capping. */
     subagentDepth?: number;
+    subagentExecution?: ToolContext["subagentExecution"];
+    subagentFork?: true;
+    allowedSubagentTypes?: readonly string[];
     /** Session id override — a fork may run under `<parent>-agent-<ts>`. */
     sessionId?: string;
     /** Explicit owner of file rewind for a worker in the same checkout. */
@@ -504,6 +538,7 @@ export function deriveSubContext(
     // The caller's approver, never the parent's raw one.
     askUser: overrides.askUser,
     onSubAgentProgress: overrides.onSubAgentProgress,
+    agentBudget: parent.agentBudget,
     hooks: overrides.hooks,
     // Skill scope: a worker gets its own unless the caller pinned one (a
     // fork passes the parent's undefined = root scope).
@@ -514,6 +549,11 @@ export function deriveSubContext(
     // and defeat the fork-in-fork cap.
     abortSignal: overrides.abortSignal,
     subagentDepth: overrides.subagentDepth ?? 0,
+    subagentRootSignal: parent.subagentRootSignal ?? parent.turnAbortSignal ?? parent.abortSignal,
+    interactiveSubagents: parent.interactiveSubagents,
+    subagentExecution: overrides.subagentExecution,
+    subagentFork: overrides.subagentFork,
+    allowedSubagentTypes: overrides.allowedSubagentTypes,
     // Absent: allowedDirectories (a worker must not widen its own reach),
     // getParentMessages / parentSystemPrompt (no fork from a worker),
     // requestPlanApproval / askUserQuestion (the parent's overlays are not
@@ -534,13 +574,39 @@ export interface UserQuestion {
   multiSelect?: boolean;
 }
 
+/** Usage across provider calls in one invocation. Input includes cache reads and writes. */
+export interface SubagentUsage {
+  repeatedReads?: Array<{ path: string; count: number }>;
+  summaries?: number;
+  remainingCalls?: number;
+  remainingTokens?: number;
+  calls: number;
+  unreported: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  /** Sum of call-specific estimates. Omitted if any call was unpriced or unreported. */
+  costUsd?: number;
+}
+
 export interface SubAgentProgress {
   subagentName: string;
-  phase: "started" | "progress" | "tool_use" | "tool_results" | "done";
+  phase: "starting" | "started" | "progress" | "tool_use" | "tool_results" | "done";
   /** Stable identity and lifecycle metadata; resume preserves the same id. */
   agentId?: string;
+  jobId?: string;
+  parentAgentId?: string;
+  name?: string;
+  description?: string;
+  /** Local control for this invocation. Never sent to a model or SDK. */
+  stop?: () => void;
+  report?: string;
   resumed?: boolean;
   elapsedMs?: number;
+  /** Provider-reported tokens processed during this invocation. */
+  tokens?: number;
+  usage?: SubagentUsage;
   budgetMs?: number;
   budgetExhausted?: boolean;
   isolationEnforced?: boolean;
@@ -614,6 +680,8 @@ export interface PermissionClassifier {
 export interface Tool<T extends ToolInput = ToolInput> {
   /** Unique tool name */
   name: string;
+  /** Preserve the actual owner when an MCP server name itself contains "__". */
+  mcpServer?: string;
   /** Human-readable description */
   description: string;
   /** Description for the LLM system prompt */
@@ -699,6 +767,18 @@ export interface Tool<T extends ToolInput = ToolInput> {
 // --- Model Config ---
 // ============================================================================
 
+/** Raw provider input is inclusive on OpenAI-compatible endpoints and split on Anthropic. */
+export interface ProviderUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  cache_creation?: {
+    ephemeral_5m_input_tokens?: number;
+    ephemeral_1h_input_tokens?: number;
+  };
+}
+
 export interface ModelConfig {
   provider: "anthropic" | "openai" | "deepseek" | "qwen" | "moonshot" | "zhipu" | "custom";
   model: string;
@@ -706,6 +786,14 @@ export interface ModelConfig {
   baseURL?: string;
   maxTokens?: number;
   temperature?: number;
+  /** Local session sink inherited by workers. Consumed once at the model boundary. */
+  onModelUsage?: (
+    usage: ProviderUsage,
+    provider: string,
+    model: string,
+    incomplete?: boolean,
+    costUsd?: number | null,
+  ) => void;
   options?: Record<string, unknown>;
   /**
    * Optional fallback model chain (same provider, different model names). When
@@ -731,14 +819,9 @@ export type StreamEvent =
   | { type: "thinking"; delta?: string }
   | {
       type: "done";
-      usage: {
-        input_tokens: number;
-        output_tokens: number;
-        /** Tokens served from the prompt cache (12.3). */
-        cache_read_input_tokens?: number;
-        /** Tokens written to the prompt cache this call (12.3). */
-        cache_creation_input_tokens?: number;
-      };
+      usage: ProviderUsage;
+      /** A loop can override the default rates for its primary model. */
+      costUsd?: number | null;
       finish_reason: string;
       /** Completion is confirmed, but the provider omitted token usage. */
       usageIncomplete?: true;
@@ -797,12 +880,7 @@ export type LoopEvent =
   | {
       type: "usage";
       usageIncomplete?: true;
-      usage: {
-        input_tokens: number;
-        output_tokens: number;
-        cache_read_input_tokens?: number;
-        cache_creation_input_tokens?: number;
-      };
+      usage: ProviderUsage;
     }
   | { type: "error"; error: unknown }
   | {
@@ -985,6 +1063,8 @@ export interface LoopOptions {
    * Returns [] when nothing is pending. Injected by the CLI/TUI.
    */
   drainNotifications?: () => string[];
+  /** A headless turn can await a background report before returning its result. */
+  awaitBackgroundAgent?: () => Promise<void>;
   /**
    * Enable speculative tool prefetch (12.2). On by default (M15.2); callers
    * disable it via --no-speculation / CCR_SPECULATION=0. Only read-only +

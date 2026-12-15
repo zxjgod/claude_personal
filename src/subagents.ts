@@ -7,12 +7,15 @@
 // ============================================================
 
 import { requiredWorktreeTypesFromEnv } from "./delegation-budget.js";
+import { forModel } from "./multimodal.js";
+import { policyDecision } from "./permission-policy.js";
 import { loadProjectInstructions, renderInstructions } from "./project-instructions.js";
 import { getSkill, resolveSkillPrompt } from "./skills.js";
 import { getSubagentSettings } from "./subagent-settings.js";
 import { estimateTokensQuick } from "./token-estimator.js";
-import { canonicalToolKey } from "./tools/utils/official-names.js";
-import type { Message, ModelConfig, Tool } from "./types.js";
+import { ReadTool, ResearchReadTool } from "./tools/core/read.js";
+import { canonicalToolKey, toolMatchesPrefix } from "./tools/utils/official-names.js";
+import type { Message, ModelConfig, Tool, ToolContext } from "./types.js";
 
 export interface SubagentType {
   name: string;
@@ -114,7 +117,9 @@ const REVIEWER_PROMPT = [
   "You are a code-review sub-agent. You read code and report issues.",
   "",
   "Instructions:",
-  "- Read the relevant files and assess correctness, clarity, and risk",
+  "- Start with the assigned diff hunks and read only the surrounding lines and callers needed to verify a finding.",
+  "- Locate symbols with Grep. Start Read at the relevant offset with roughly 40–100 lines; widen the window when a finding needs more context.",
+  "- Stay within your assigned scope. Return when you can cite evidence or explain what remains unchecked.",
   "- Report concrete findings with file references; do not rewrite code",
   "- Prioritize correctness bugs and security issues over style",
   "- Your final response is a structured review summary (no tool calls)",
@@ -168,12 +173,29 @@ const SUBAGENT_TYPES = new Map<string, SubagentType>([
       // write, edit, notebookedit; Artifact/ExitPlanMode don't exist here.
       toolNames: [],
       inheritTools: true,
-      disallowedTools: ["agent", "task", "write", "edit", "notebookedit"],
+      disallowedTools: ["agent", "write", "edit", "notebookedit"],
       systemPrompt: EXPLORER_PROMPT,
+      effort: "low",
       maxTurns: 20,
       source: "built-in",
       // Official Explore skips CLAUDE.md files (and the git status snapshot,
       // which this project does not inject anyway) to keep research cheap.
+      omitClaudeMd: true,
+    },
+  ],
+  [
+    "plan",
+    {
+      name: "plan",
+      description: "Read-only research and implementation planning",
+      whenToUse:
+        "Use for a separate implementation plan when the change needs repository research.",
+      toolNames: ["read", "glob", "grep", "lsp", "lsp_diagnostics", "lsp_completions"],
+      permissionMode: "plan",
+      systemPrompt:
+        "Research the requested change without editing files. Return an implementation plan with affected paths, tradeoffs, and verification steps.",
+      maxTurns: 20,
+      source: "built-in",
       omitClaudeMd: true,
     },
   ],
@@ -186,7 +208,8 @@ const SUBAGENT_TYPES = new Map<string, SubagentType>([
         "When you want an independent review of existing code for correctness bugs, security issues, and clarity, returned as a structured summary.",
       toolNames: ["read", "glob", "grep"],
       systemPrompt: REVIEWER_PROMPT,
-      maxTurns: 30,
+      effort: "low",
+      maxTurns: 12,
       source: "built-in",
     },
   ],
@@ -304,8 +327,7 @@ export type SubagentTypeResolution =
 // Official built-in name aliases (拍板 c=B): official 2.1.202 built-ins are
 // Explore / Plan / general-purpose; we keep our own names primary but accept
 // the official names for the equivalents we ship. Keys are in NORMALIZED form
-// (normalizeSubagentTypeName output). "Plan" has no local analog — omitting
-// it keeps the honest "unknown type" error rather than a wrong mapping.
+// (normalizeSubagentTypeName output). Plan uses its own registered type.
 // Precedence: exact registry hit > alias > normalized scan, so a user-defined
 // agent named "Explore" overrides the alias (official: user agents override
 // built-ins with the same name).
@@ -356,21 +378,119 @@ export function resolveSubagentTools(type: SubagentType, available: Tool[]): Too
   const canonical = canonicalToolKey;
   const byName = new Map(available.map((t) => [canonical(t.name), t]));
   const resolved = new Set<Tool>();
-  for (const name of type.toolNames) {
+  for (const spec of type.toolNames) {
+    const [name = ""] = spec.split("(", 1);
     if (name.endsWith("*")) {
-      const prefix = canonical(name.slice(0, -1));
+      const prefix = name.slice(0, -1);
       for (const tool of available) {
-        if (canonical(tool.name).startsWith(prefix)) resolved.add(tool);
+        if (toolMatchesPrefix(tool.name, prefix)) resolved.add(tool);
       }
       continue;
     }
     const tool = byName.get(canonical(name));
     if (tool) resolved.add(tool);
   }
-  const denied = new Set((type.disallowedTools ?? []).map(canonical));
-  return (type.inheritTools ? available : [...resolved]).filter(
+  const denied = new Set(
+    (type.disallowedTools ?? []).map((name) => canonical(name.split("(", 1)[0] ?? "")),
+  );
+  const allowed = (type.inheritTools ? available : [...resolved]).filter(
     (tool) => !denied.has(canonical(tool.name)),
   );
+  // Specialize only the built-in reader after resolving the role's allowed tools.
+  if (
+    type.source === "built-in" &&
+    (type.name === "code-reviewer" || type.name === "code-explorer")
+  )
+    return allowed.map((tool) => (tool === ReadTool ? ResearchReadTool : tool));
+  return allowed;
+}
+
+export function allowedSubagentTypes(type: SubagentType): readonly string[] | undefined {
+  const allowed: string[] = [];
+  let restricted = false;
+  for (const spec of type.toolNames) {
+    const [name = "", targets] = spec.split("(", 2);
+    if (canonicalToolKey(name) !== "agent") continue;
+    if (targets === undefined) return undefined;
+    restricted = true;
+    allowed.push(
+      ...targets
+        .replace(/\)$/, "")
+        .split(/[,\s]+/)
+        .filter(Boolean),
+    );
+  }
+  return restricted ? allowed : undefined;
+}
+
+export function subagentTypeAllowed(context: ToolContext, name: string): boolean {
+  const normalizeType = (value: string) => {
+    const resolved = resolveSubagentType(value);
+    return normalizeSubagentTypeName(resolved.kind === "found" ? resolved.type.name : value);
+  };
+  if (
+    context.allowedSubagentTypes &&
+    !context.allowedSubagentTypes.some((allowed) => normalizeType(allowed) === normalizeType(name))
+  )
+    return false;
+  const matchingNames = [
+    name,
+    ...Object.keys(SUBAGENT_TYPE_ALIASES).filter(
+      (alias) => normalizeType(alias) === normalizeType(name),
+    ),
+  ];
+  return matchingNames.every(
+    (target) =>
+      policyDecision(context.permissionPolicy, "Agent", { subagent_type: target }) !== "deny",
+  );
+}
+
+const MAIN_CONVERSATION_TOOLS = new Set([
+  "ask_user_question",
+  "enter_plan_mode",
+  "schedule_wakeup",
+  "workflow",
+]);
+const BACKGROUND_AGENT_TOOLS = new Set([
+  "agent",
+  "read",
+  "grep",
+  "glob",
+  "bash",
+  "powershell",
+  "edit",
+  "multi_edit",
+  "write",
+  "notebook_edit",
+  "lsp",
+  "lsp_diagnostics",
+  "lsp_completions",
+  "web_fetch",
+  "web_search",
+  "todo",
+  "enter_worktree",
+  "exit_worktree",
+  "send_message",
+  "task_stop",
+  "job_output",
+  "job_kill",
+  "job_list",
+  "repl",
+  "exit_plan_mode",
+  "mcp_list_resources",
+  "mcp_read_resource",
+]);
+
+export function delegatedTools(
+  tools: Tool[],
+  options: { background?: boolean; permissionMode?: ToolContext["permissionMode"] },
+): Tool[] {
+  return tools.filter((tool) => {
+    const key = canonicalToolKey(tool.name);
+    if (MAIN_CONVERSATION_TOOLS.has(key)) return false;
+    if (key === "exit_plan_mode" && options.permissionMode !== "plan") return false;
+    return !options.background || key.startsWith("mcp__") || BACKGROUND_AGENT_TOOLS.has(key);
+  });
 }
 
 export function subagentModelConfig(
@@ -407,14 +527,14 @@ export function subagentModelConfig(
   // the parent's options.thinking passes through untouched. Forks (type ===
   // undefined) ARE the current agent and keep the parent's thinking as-is.
   const thinkingEnabled = type ? (type.thinking ?? getSubagentSettings().thinking) : true;
+  const selected = model ? forModel(parent, model) : parent;
   const options = {
-    ...parent.options,
+    ...selected.options,
     ...(thinkingEnabled ? {} : { thinking: false }),
     ...(type?.effort ? { effort: type.effort } : {}),
   };
   return {
-    ...parent,
-    ...(model ? { model } : {}),
+    ...selected,
     options,
   };
 }

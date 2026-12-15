@@ -36,7 +36,7 @@ function values(argv: string[], names: string[]): string[] {
     if (!name) continue;
     const inline = a.startsWith(`${name}=`);
     const next = argv[i + 1];
-    if (!inline && (!next || next.startsWith("-"))) {
+    if (!inline && (next === undefined || next.startsWith("-"))) {
       if (name === "--resume" || name === "-r") {
         out.push("");
         continue;
@@ -44,15 +44,30 @@ function values(argv: string[], names: string[]): string[] {
       throw new Error(`${name} requires a value`);
     }
     const v = inline ? a.slice(name.length + 1) : argv[++i];
-    if (v === "" && (name === "--max-turns" || name === "--max-budget-usd"))
+    if (
+      v === "" &&
+      ["--max-turns", "--max-budget-usd", "--session-id", "--session", "--resume", "-r"].includes(
+        name,
+      )
+    )
       throw new Error(`${name} requires a value`);
-    if (v === "" && (name === "--resume" || name === "-r")) out.push("");
     if (v) out.push(v);
   }
   return out;
 }
 
-export function parseCliArgs(argv: string[]): CliArgs {
+export function cliOutputOptions(argv: string[]): Pick<CliArgs, "print" | "outputFormat"> {
+  const output = values(argv, ["--output-format"])[0];
+  return {
+    print: argv.includes("-p") || argv.includes("--print"),
+    outputFormat: output === "json" || output === "stream-json" ? output : "text",
+  };
+}
+
+export function parseCliArgs(
+  argv: string[],
+  hasTty = Boolean(process.stdin.isTTY && process.stdout.isTTY),
+): CliArgs {
   const rawTurns = values(argv, ["--max-turns"])[0];
   const turns =
     rawTurns === undefined
@@ -66,25 +81,29 @@ export function parseCliArgs(argv: string[]): CliArgs {
     (!Number.isInteger(turns) || Number(turns) < 1)
   )
     throw new Error("--max-turns must be a positive integer or unlimited");
-  const output = values(argv, ["--output-format"])[0] as CliArgs["outputFormat"] | undefined;
+  const resume = values(argv, ["--resume", "-r", "--session"]);
+  const sessionIds = values(argv, ["--session-id"]);
+  if (resume.length > 1 || sessionIds.length > 1)
+    throw new Error("Specify each session selector only once.");
   const input = values(argv, ["--input-format"])[0] as CliArgs["inputFormat"] | undefined;
   const printIndex = argv.findIndex((a) => a === "-p" || a === "--print");
+  // An empty shell variable must not redirect an automated run to another session.
+  if (resume[0] === "" && (printIndex >= 0 || !hasTty))
+    throw new Error(
+      "--resume requires a session ID in non-interactive mode. Use --continue for the latest session.",
+    );
   const printValue =
     printIndex >= 0 && argv[printIndex + 1] && !argv[printIndex + 1]!.startsWith("-")
       ? argv[printIndex + 1]
       : undefined;
   return {
-    print: argv.includes("-p") || argv.includes("--print"),
-    outputFormat: output === "json" || output === "stream-json" ? output : "text",
+    ...cliOutputOptions(argv),
     inputFormat: input === "stream-json" ? input : "text",
     prompt: values(argv, ["--prompt"])[0] ?? printValue,
-    resume: values(argv, ["--resume", "-r"])[0] || undefined,
-    continue:
-      argv.includes("--continue") ||
-      argv.includes("-c") ||
-      values(argv, ["--resume", "-r"])[0] === "",
+    resume: resume[0] || undefined,
+    continue: argv.includes("--continue") || argv.includes("-c") || resume[0] === "",
     forkSession: argv.includes("--fork-session"),
-    sessionId: values(argv, ["--session-id"])[0],
+    sessionId: sessionIds[0],
     addDirs: values(argv, ["--add-dir"]),
     appendSystemPrompt: values(argv, ["--append-system-prompt"])[0],
     systemPrompt: values(argv, ["--system-prompt"])[0],

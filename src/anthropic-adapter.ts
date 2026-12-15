@@ -9,7 +9,12 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import { BETA_HEADER, betaHeaderValue } from "./api-betas.js";
-import { anthropicEffort, getEffort, resolveEffortMaxTokens } from "./effort.js";
+import {
+  anthropicEffort,
+  getEffort,
+  kimiMessagesEffort,
+  resolveEffortMaxTokens,
+} from "./effort.js";
 import { IncompleteModelStreamError } from "./model-error-diagnostics.js";
 import {
   DEFAULT_ANTHROPIC_MODEL,
@@ -408,6 +413,7 @@ export const anthropicCaller: ModelCaller = async function* (
   const combinedSignal = combined.signal;
 
   const model = config.model || DEFAULT_ANTHROPIC_MODEL;
+  const effort = getEffort(config.options);
 
   // Phase 1 of cache-break detection: hash the cacheable prefix + tools so the
   // post-call check can attribute a cache miss to the exact cause. Record and
@@ -420,7 +426,7 @@ export const anthropicCaller: ModelCaller = async function* (
       systemPrompt,
       tools,
       model,
-      effort: getEffort(config.options),
+      effort,
     },
     messages,
   );
@@ -437,18 +443,21 @@ export const anthropicCaller: ModelCaller = async function* (
   // 64K, not the 128K raise ceiling) — an explicit LLM_MAX_TOKENS override
   // must never exceed what the model accepts.
   const maxTokens = Math.min(
-    resolveEffortMaxTokens(getEffort(config.options), config.maxTokens),
+    resolveEffortMaxTokens(effort, config.maxTokens),
     modelMaxOutput(model) ?? Number.POSITIVE_INFINITY,
   );
 
   // output_config.effort is a documented 400 on Sonnet 4.5 / Haiku 4.5 —
   // gate on the capability table (Top10 follow-up A5). An explicit
   // options.output_config still wins.
-  const outputConfig =
-    config.options?.output_config ??
-    (modelSupportsEffort(model)
-      ? { effort: anthropicEffort(getEffort(config.options)) }
-      : undefined);
+  let outputConfig = config.options?.output_config as Anthropic.OutputConfig | undefined;
+  if (/^(?:kimi-)?k3\.1-pro(?:-highspeed)?$/i.test(model)) {
+    // Kimi Messages exposes three reasoning tiers. A format override can
+    // coexist with this mapping; an explicit wire-level effort takes priority.
+    outputConfig = { effort: kimiMessagesEffort(effort), ...outputConfig };
+  } else if (!outputConfig && modelSupportsEffort(model)) {
+    outputConfig = { effort: anthropicEffort(effort) };
+  }
 
   const stream = client.messages.stream(
     {
@@ -460,7 +469,7 @@ export const anthropicCaller: ModelCaller = async function* (
       ) as unknown as Anthropic.MessageParam[],
       tools: tools.length > 0 ? formatToolsForAnthropic(tools) : undefined,
       ...(thinking ? { thinking } : {}),
-      ...(outputConfig ? { output_config: outputConfig as Anthropic.OutputConfig } : {}),
+      ...(outputConfig ? { output_config: outputConfig } : {}),
     },
     {
       signal: combinedSignal,
@@ -657,8 +666,16 @@ export const anthropicCaller: ModelCaller = async function* (
     // so /cost can show hit rate and the loop can estimate "live" context size
     // as input + cache_read (the tokens actually occupying the context window).
     const u = final.usage;
-    const cacheRead = u.cache_read_input_tokens ?? 0;
-    const cacheCreation = u.cache_creation_input_tokens ?? 0;
+    const cacheRead = u?.cache_read_input_tokens ?? 0;
+    const cacheCreation =
+      u?.cache_creation_input_tokens ??
+      (u?.cache_creation?.ephemeral_5m_input_tokens ?? 0) +
+        (u?.cache_creation?.ephemeral_1h_input_tokens ?? 0);
+    // A few Anthropic-compatible gateways return an inclusive prompt count.
+    // Never guess from its magnitude. Normalize only on an explicit override.
+    const inclusive =
+      config.options?.cacheInputIncluded ?? process.env.CCR_CACHE_INPUT_INCLUDED === "1";
+    const input = (u?.input_tokens ?? 0) - (inclusive === true ? cacheRead + cacheCreation : 0);
 
     // Phase 2 of cache-break detection: surface a break with its root cause.
     const cacheBreak = checkResponseForCacheBreak(cacheRead, cacheCreation, messages);
@@ -672,11 +689,15 @@ export const anthropicCaller: ModelCaller = async function* (
     yield {
       type: "done",
       usage: {
-        input_tokens: u.input_tokens ?? 0,
-        output_tokens: u.output_tokens ?? 0,
+        input_tokens: Math.max(0, input),
+        output_tokens: u?.output_tokens ?? 0,
         cache_read_input_tokens: cacheRead,
         cache_creation_input_tokens: cacheCreation,
+        ...(u?.cache_creation && { cache_creation: u.cache_creation }),
       },
+      ...((!Number.isSafeInteger(u?.input_tokens) ||
+        input < 0 ||
+        !Number.isSafeInteger(u?.output_tokens)) && { usageIncomplete: true as const }),
       finish_reason: finishReason,
       ...(thinkingBlocks.length > 0 ? { thinking: thinkingBlocks } : {}),
     };

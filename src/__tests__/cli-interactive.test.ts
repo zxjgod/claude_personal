@@ -78,6 +78,30 @@ it("releases raw stdin when a permission menu is cancelled", async () => {
 });
 
 describe("createRawInputReader (TTY)", () => {
+  it.each([
+    [["/mode", "\t", "\r"], "/mode "],
+    [["/MODE", "\x1b[B", "\r"], "/model"],
+    [["/mo", "\x1b[B", "de", "\t", "\r"], "/mode "],
+    [["/bui", "\t", "\r"], "/BuildAPI "],
+    [["/EXIT", "\t", "\r"], "/EXIT"],
+    [["/model --profile", "\t", "\r"], "/model --profile"],
+    [["/mo", "\r"], "/mo"],
+    [["/", "\x1b[B", "\r"], "/clear"],
+  ] as const)("preserves typed input and explicit choices for %j", async (keys, expected) => {
+    const input = new FakeStdin();
+    const { out } = fakeStdout();
+    const commands = [
+      ...COMMANDS,
+      { name: "mode", description: "Change permissions" },
+      { name: "BuildAPI", description: "Custom command" },
+      { name: "exit-report", description: "Custom report" },
+    ];
+    const reader = createRawInputReader({ commands, input: input as any, output: out });
+    const pending = reader.readInput();
+    for (const key of keys) input.key(key);
+    await expect(pending).resolves.toBe(expected);
+  });
+
   it("renders gray slash suggestions with a lavender selected row", async () => {
     const previousLevel = chalk.level;
     chalk.level = 3;
@@ -133,6 +157,19 @@ describe("createRawInputReader (TTY)", () => {
     input.key("\t"); // accept first (clear) → buffer "/clear "
     input.key("\r"); // submit completed buffer
     await expect(promise).resolves.toBe("/clear ");
+  });
+
+  it("reaches commands beyond the ten visible rows with the arrow keys", async () => {
+    const input = new FakeStdin();
+    const { out } = fakeStdout();
+    const commands = Array.from({ length: 12 }, (_, i) => ({
+      name: `command-${i}`,
+      description: "",
+    }));
+    const reader = createRawInputReader({ commands, input: input as any, output: out });
+    const pending = reader.readInput();
+    input.key("/\x1b[A\r");
+    await expect(pending).resolves.toBe("/command-11");
   });
 
   it("Escape keeps suggestions closed until the input content changes", async () => {

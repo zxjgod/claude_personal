@@ -109,7 +109,7 @@ describe("PromptFooter (official hint row)", () => {
 
   it("colors the context percent by threshold", () => {
     expect(ctxColor(0.5)).toBe("#4EBA65"); // green
-    expect(ctxColor(0.8)).toBe("#e0af68"); // amber
+    expect(ctxColor(0.8)).toBe("#d5a0bc"); // rose-purple
     expect(ctxColor(0.95)).toBe("#f7768e"); // red
     expect(ctxRemainingText(0.862)).toContain("14%"); // remaining = 100 - used
     expect(ctxRemainingText(1)).toContain("0%");

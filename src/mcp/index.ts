@@ -25,6 +25,7 @@ import { sanitizeTerminalText } from "../tui/terminal-width.js";
 import type { PermissionResult, Tool, ToolContext, ToolResult } from "../types.js";
 import { ccrPath } from "../workspace-config.js";
 import { FileTokenOAuthProvider, type MCPOAuthConfig } from "./auth.js";
+import { unpackMcpToolResult } from "./tool-result.js";
 
 // --- Timeout helper ---
 //
@@ -672,6 +673,7 @@ export class MCPManager {
 
         return {
           name: toolName,
+          mcpServer: name,
           description: `MCP tool: ${remoteTool.name} (from ${name} server)`,
           promptDescription:
             remoteTool.description || `MCP tool "${remoteTool.name}" from server "${name}"`,
@@ -692,7 +694,7 @@ export class MCPManager {
           // confirmed tool stops prompting.
           requiresApproval: () => true,
 
-          async call(input: Record<string, unknown>): Promise<ToolResult> {
+          async call(input: Record<string, unknown>, context?: ToolContext): Promise<ToolResult> {
             if (!isCurrent()) return { content: "", error: STALE_MCP_TOOL };
             try {
               const result = await withTimeout(
@@ -704,56 +706,7 @@ export class MCPManager {
                 CALL_TOOL_TIMEOUT_MS,
               );
 
-              // Extract text content from result. A remote tool reports failure
-              // with `isError: true` (protocol-level, NOT a thrown error) — the
-              // old code returned that as a plain success, so the model read
-              // "permission denied" / "file not found" text as a completed
-              // action and the TUI rendered it as a normal result. `content` is
-              // also optional in the schema, and `.filter` on undefined threw a
-              // TypeError that masked the real failure.
-              const raw = (result as CallToolResult).content;
-              const blocks = Array.isArray(raw) ? raw : [];
-              // Review fix ("非文本与结构化结果被静默丢弃"): text content joins
-              // as before; non-text blocks (image/audio/resource) become a
-              // descriptive placeholder instead of vanishing into
-              // "(no text output)", and a structuredContent payload rides
-              // along as JSON so the model can actually use it.
-              const parts: string[] = [];
-              for (const block of blocks) {
-                if (block?.type === "text" && typeof block.text === "string") {
-                  parts.push(block.text);
-                  continue;
-                }
-                if (block?.type === "resource") {
-                  const resource = block as { uri?: string; text?: string };
-                  parts.push(resource.text ?? `[resource: ${resource.uri ?? "unknown"}]`);
-                  continue;
-                }
-                if (block && typeof block === "object" && "type" in block) {
-                  const kind = String((block as { type?: unknown }).type);
-                  const mimeType =
-                    typeof (block as { mimeType?: unknown }).mimeType === "string"
-                      ? ` ${(block as { mimeType: string }).mimeType}`
-                      : "";
-                  parts.push(`[non-text content: ${kind}${mimeType}]`);
-                }
-              }
-              const structured = (result as { structuredContent?: unknown }).structuredContent;
-              if (structured !== undefined && structured !== null)
-                parts.push(JSON.stringify(structured, null, 2));
-              const content = parts.join("\n");
-              if ((result as CallToolResult).isError)
-                return {
-                  content,
-                  error: `MCP tool error (${toolName}): ${content || "tool reported an error"}`,
-                };
-              if (!Array.isArray(raw))
-                return {
-                  content: "",
-                  error: `MCP tool error (${toolName}): malformed tool result (content is not an array)`,
-                };
-
-              return { content: content || "(no text output)" };
+              return await unpackMcpToolResult(result as CallToolResult, toolName, context);
             } catch (error) {
               if (
                 error instanceof TimeoutError &&

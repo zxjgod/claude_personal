@@ -52,7 +52,7 @@ export function SessionPicker({
 }: {
   overlay: Extract<Overlay, { kind: "sessionPicker" }>;
 }) {
-  const { sessions } = overlay;
+  const { sessions, title } = overlay;
   const [cursor, setCursor] = useState(0);
   // Index of the first visible row. Kept in state and nudged on each move so
   // the window follows the cursor with minimal scrolling (no jumpy centering).
@@ -94,11 +94,11 @@ export function SessionPicker({
   return (
     <Box flexDirection="column" borderStyle="round" borderColor={accentColor()} paddingX={1}>
       <Text bold color={accentColor()}>
-        Resume a session
+        {title ?? "Resume a session"}
       </Text>
       <Text dimColor>
-        {sessions.length} saved session{sessions.length === 1 ? "" : "s"} — restores history without
-        using tokens
+        {sessions.length} saved session{sessions.length === 1 ? "" : "s"}
+        {title ? "" : " — restores history without using tokens"}
       </Text>
 
       <Box marginTop={1} flexDirection="column">
@@ -120,7 +120,7 @@ export function SessionPicker({
         <Text dimColor>{hiddenBelow > 0 ? `  ↓ ${hiddenBelow} more` : " "}</Text>
       </Box>
 
-      <Text dimColor>{t("ui.picker.sessions")}</Text>
+      <Text dimColor>{t(title ? "ui.prompt.cancelHint" : "ui.picker.sessions")}</Text>
     </Box>
   );
 }

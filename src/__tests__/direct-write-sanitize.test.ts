@@ -2,7 +2,7 @@
 // Tests: round-7 direct-write sanitize sweep
 // ============================================================
 // Sites found by the tool-layer/REPL console.* scan:
-//   1. /share with no path prints the transcript (assistant text is
+//   1. /export --print prints the transcript (assistant text is
 //      model-produced) raw to stdout — must sanitize the PRINT, while the
 //      file-write path keeps the raw export document.
 //   2. formatNotificationLine embeds background-task summaries (model/shell
@@ -19,7 +19,7 @@
 
 import * as fs from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderShareableTranscript, shareCommand } from "../commands/share.js";
+import { exportCommand, renderShareableTranscript } from "../commands/export.js";
 import type { CommandContext } from "../commands/types.js";
 import { warnUnknownSettings } from "../hooks-config.js";
 import { formatNotificationLine } from "../tools/notifications.js";
@@ -41,17 +41,16 @@ function shareCtx(): CommandContext {
   } as unknown as CommandContext;
 }
 
-describe("/share stdout print sanitizes model text", () => {
+describe("/export stdout print sanitizes model text", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("strips control sequences from the printed transcript", () => {
+  it.each(["--print", "--brief --print"])("strips control sequences with %s", (args) => {
     const writes: string[] = [];
-    vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
-      writes.push(String(chunk));
-      return true;
-    }) as never);
-    shareCommand.run("", shareCtx());
-    const out = writes.join("");
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      writes.push(String(line));
+    });
+    exportCommand.run(args, shareCtx());
+    const out = writes.join("\n");
     expect(out).toContain("safe  tail");
     expect(out).not.toContain(ESC);
     expect(out).not.toContain(BEL);

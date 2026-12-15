@@ -3,7 +3,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exportCommand } from "../commands/export.js";
-import { shareCommand } from "../commands/share.js";
 import type { CommandContext } from "../commands/types.js";
 
 let root: string;
@@ -38,29 +37,42 @@ function consoleOutput(): string {
     .join("\n");
 }
 
-describe.each([exportCommand, shareCommand])("$name overwrite protection", (command) => {
+describe.each(["", "--brief "])("/export %soverwrite protection", (format) => {
   it("uses wx by default and allows explicit force with spaced paths", async () => {
     const ctx = makeContext();
     const requested = path.join("folder with spaces", "transcript final.md");
     const target = path.join(root, requested);
 
-    await command.run(requested, ctx);
+    await exportCommand.run(`${format}${requested}`, ctx);
     expect(fs.readFileSync(target, "utf8")).toContain("original content");
 
     setText(ctx, "must not replace this");
-    await command.run(requested, ctx);
+    await exportCommand.run(`${format}${requested}`, ctx);
     expect(fs.readFileSync(target, "utf8")).toContain("original content");
     expect(fs.readFileSync(target, "utf8")).not.toContain("must not replace this");
     expect(consoleOutput()).toContain("--force");
 
     setText(ctx, "prefix force replacement");
-    await command.run(`--force ${requested}`, ctx);
+    await exportCommand.run(`${format}--force ${requested}`, ctx);
     expect(fs.readFileSync(target, "utf8")).toContain("prefix force replacement");
 
     setText(ctx, "trailing force replacement");
-    await command.run(`${requested} --force`, ctx);
+    await exportCommand.run(`${format}${requested} --force`, ctx);
     const final = fs.readFileSync(target, "utf8");
     expect(final).toContain("trailing force replacement");
     expect(final).not.toContain("prefix force replacement");
+  });
+
+  it("treats a selected path after -- as literal and keeps overwrite protection", async () => {
+    const ctx = makeContext();
+    const requested = "report --force.md";
+    const target = path.join(root, requested);
+    fs.writeFileSync(target, "existing file", "utf8");
+
+    await exportCommand.run(`${format}-- ${requested}`, ctx);
+    expect(fs.readFileSync(target, "utf8")).toBe("existing file");
+
+    await exportCommand.run(`${format}--force -- ${requested}`, ctx);
+    expect(fs.readFileSync(target, "utf8")).toContain("original content");
   });
 });

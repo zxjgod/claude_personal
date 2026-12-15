@@ -7,8 +7,7 @@ import type { FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import chalk from "chalk";
 import { z } from "zod";
-import { supportsImageInput } from "../../multimodal.js";
-import { MAX_PDF_BYTES, readPdf } from "../../pdf.js";
+import { mediaTypeForFile, readMediaFile } from "../../media-attachment.js";
 import {
   digestReadBytes,
   markRead,
@@ -17,11 +16,14 @@ import {
 } from "../../read-tracker.js";
 import type { Tool, ToolResult } from "../../types.js";
 import { InputValidator } from "../../utils/input-validator.js";
-import { buildTool } from "../registry.js";
-import { imageMediaType, isBinary, MAX_IMAGE_BYTES } from "../utils/file.js";
+import { type BuildToolConfig, buildTool } from "../registry.js";
+import { isBinary } from "../utils/file.js";
 import { resolveAllowedWorkspaceFile } from "../utils/path.js";
 
 const DEFAULT_TEXT_LINES = 2000;
+const RESEARCH_DEFAULT_LINES = 100;
+const RESEARCH_MAX_LINES = 200;
+const RESEARCH_PAGE_BYTES = 12 * 1024;
 const MAX_LINE_CHARS = 2000;
 const MAX_BUFFERED_TEXT_BYTES = 10 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -105,12 +107,13 @@ interface TextSelection {
   offset: number;
   limit: number;
   column?: number;
+  maxBytes?: number;
 }
 
 /** Keep only requested rows and at most one bounded preview of an unfinished line. */
 async function renderTextWindow(
-  chunks: AsyncIterable<string>,
-  { offset, limit, column }: TextSelection,
+  chunks: AsyncIterable<string> | Iterable<string>,
+  { offset, limit, column, maxBytes = MAX_BUFFERED_TEXT_BYTES }: TextSelection,
 ): Promise<ToolResult> {
   const columnIndex = (column ?? 1) - 1;
   const rows: string[] = [];
@@ -143,7 +146,7 @@ async function renderTextWindow(
     if (column !== undefined) return columnPage(lineNumber, column, linePrefix, length);
     const row = numberedLine(lineNumber, linePrefix, length);
     const rowBytes = Buffer.byteLength(row, "utf8") + 1;
-    if (outputBytes + rowBytes > MAX_BUFFERED_TEXT_BYTES) return result(lineNumber);
+    if (outputBytes + rowBytes > maxBytes) return result(lineNumber);
     rows.push(row);
     outputBytes += rowBytes;
     lineTruncated ||= length > MAX_LINE_CHARS;
@@ -238,19 +241,26 @@ const ReadSchema = z.strictObject({
     .describe('PDF page or range (1-based), e.g. "1" or "2-5"; at most 5 pages, default first 5'),
 });
 
-export const ReadTool: Tool = buildTool({
-  name: "read",
-  description: "Read a file from the local filesystem",
-  promptDescription:
+function readPrompt(window: string): string {
+  return (
     "Read a file from the local filesystem. Returns text content with line numbers (4-space padded). " +
     "Parameters: file_path (required, absolute path to the file; `filePath` " +
     "is also accepted), " +
     "offset (optional, line number to start reading from, 1-based), " +
-    "limit (optional, maximum number of lines to read, default 2000). " +
+    `limit (optional, maximum number of lines to read, ${window}). ` +
     "For part of a long line, set column (1-based UTF-16 column) and use offset for its line number; omit limit or set it to 1. " +
     "Images (PNG/JPG/GIF/WebP) are returned as visual content blocks. " +
+    "Videos (MP4/MOV/WebM/MKV) return sampled frames, not sound or continuous motion. " +
+    "WAV/MP3 recordings require an audio-capable model. Never infer omitted media content. " +
     "PDFs are processed locally into page text and PNG images; pages selects a 1-based page/range (maximum 5 per read, default first 5). " +
-    "Use pages for PDFs and offset/limit for text, including large files. Text-only models receive extracted PDF text without page images.",
+    "Use pages for PDFs and offset/limit for text, including large files. Text-only models receive extracted PDF text without page images."
+  );
+}
+
+const readConfig = {
+  name: "read",
+  description: "Read a file from the local filesystem",
+  promptDescription: readPrompt(`default ${DEFAULT_TEXT_LINES}`),
   schema: ReadSchema,
   isReadOnly: true,
   isConcurrencySafe: true,
@@ -259,7 +269,7 @@ export const ReadTool: Tool = buildTool({
   maxResultSizeChars: Number.POSITIVE_INFINITY,
   getPath: (input) => input.filePath,
 
-  async call(input, context): Promise<ToolResult> {
+  async call(input, context, research = false): Promise<ToolResult> {
     // P1: Validate file path input (boundary enforcement follows below via
     // resolveInWorkspace — InputValidator only checks shape/patterns).
     const pathValidation = InputValidator.validateFilePath(input.filePath);
@@ -291,7 +301,8 @@ export const ReadTool: Tool = buildTool({
         };
       }
 
-      const mediaType = imageMediaType(filePath);
+      if (!stat.isFile()) return { content: "", error: "Read requires a regular file." };
+      const mediaType = mediaTypeForFile(filePath);
       const isPdf = mediaType === "application/pdf";
       const column = input.column;
       if (column !== undefined) {
@@ -306,23 +317,6 @@ export const ReadTool: Tool = buildTool({
         };
       if (isPdf && (input.offset !== undefined || input.limit !== undefined))
         return { content: "", error: 'PDF reads use pages (e.g. "1-5"), not offset/limit.' };
-
-      // Images/PDFs are loaded wholesale into memory below, so the size gate
-      // MUST run before any read: a multi-GB PNG rejected only after
-      // readFileSync would already have OOM'd the process.
-      const maxMediaBytes = isPdf ? MAX_PDF_BYTES : MAX_IMAGE_BYTES;
-      if (mediaType && stat.size > maxMediaBytes) {
-        return {
-          content: "",
-          error: `${isPdf ? "PDF" : "Image"} too large to load: ${input.filePath} (${stat.size} bytes, max ${maxMediaBytes})`,
-          metadata: { fileSize: stat.size },
-        };
-      }
-      if (mediaType && !isPdf && !supportsImageInput(context.modelConfig))
-        return {
-          content: "",
-          error: `The current model (${context.modelConfig?.model}) is configured for text input only. Switch to a vision model to read this image.`,
-        };
 
       // Use the snapshot being returned, including when PDF rendering yields
       // to an external edit. Speculative results promote on delivery only.
@@ -340,7 +334,15 @@ export const ReadTool: Tool = buildTool({
         return {};
       };
       const offset = input.offset ?? 1;
-      const limit = input.limit ?? DEFAULT_TEXT_LINES;
+      const limit = research
+        ? Math.min(input.limit ?? RESEARCH_DEFAULT_LINES, RESEARCH_MAX_LINES)
+        : (input.limit ?? DEFAULT_TEXT_LINES);
+      const selection = {
+        offset,
+        limit,
+        column,
+        maxBytes: research ? RESEARCH_PAGE_BYTES : undefined,
+      };
       const completeTextRead = (result: ToolResult, prefix: Buffer): ToolResult => {
         if (result.error) return result;
         return {
@@ -349,48 +351,35 @@ export const ReadTool: Tool = buildTool({
         };
       };
 
-      if (!mediaType && stat.size > MAX_BUFFERED_TEXT_BYTES) {
+      if (mediaType) {
+        const { result, snapshot } = await readMediaFile(
+          filePath,
+          mediaType,
+          context.modelConfig,
+          context.abortSignal,
+          input.pages,
+        );
+        return {
+          ...result,
+          content: `[Read ${isPdf ? "PDF" : mediaType}: ${input.filePath}]\n${result.content}`,
+          metadata: {
+            ...result.metadata,
+            fileSize: stat.size,
+            ...(snapshot ? recordSnapshot(snapshot) : {}),
+          },
+        };
+      }
+      if (stat.size > MAX_BUFFERED_TEXT_BYTES) {
         const { prefix, result } = await readLargeText(
           filePath,
           stat,
-          { offset, limit, column },
+          selection,
           context.abortSignal,
         );
         return completeTextRead(result, prefix);
       }
 
       const buffer = fs.readFileSync(filePath);
-
-      if (isPdf) {
-        const result = await readPdf(buffer, {
-          pages: input.pages,
-          renderImages: supportsImageInput(context.modelConfig),
-          signal: context.abortSignal,
-        });
-        return {
-          ...result,
-          content: `[Read PDF: ${input.filePath}]\n${result.content}`,
-          metadata: { ...result.metadata, fileSize: stat.size, ...recordSnapshot(buffer) },
-        };
-      }
-
-      // Images return as multimodal content blocks.
-      if (mediaType) {
-        return {
-          content: `[Loaded ${mediaType}: ${input.filePath}]`,
-          metadata: { fileSize: stat.size, ...recordSnapshot(buffer) },
-          images: [
-            {
-              type: "image",
-              source: {
-                type: "base64",
-                media_type: mediaType,
-                data: buffer.toString("base64"),
-              },
-            },
-          ],
-        };
-      }
 
       if (isBinary(buffer)) {
         return completeTextRead(binaryRead(filePath, column), buffer);
@@ -438,6 +427,13 @@ export const ReadTool: Tool = buildTool({
         }
       }
 
+      // Keep page boundaries and continuation offsets identical for buffered and streamed files.
+      if (research) {
+        return completeTextRead(
+          await renderTextWindow([buffer.toString("utf-8")], selection),
+          buffer,
+        );
+      }
       const lines = buffer.toString("utf-8").split("\n");
       if (column !== undefined) {
         const line = lines[offset - 1];
@@ -509,4 +505,14 @@ export const ReadTool: Tool = buildTool({
   async checkPermissions(_input, _context) {
     return { allowed: true }; // Read-only, always allowed
   },
+} satisfies BuildToolConfig<typeof ReadSchema>;
+
+export const ReadTool: Tool = buildTool(readConfig);
+
+export const ResearchReadTool: Tool = buildTool({
+  ...readConfig,
+  promptDescription: readPrompt(
+    `default ${RESEARCH_DEFAULT_LINES}, at most ${RESEARCH_MAX_LINES} lines or ${RESEARCH_PAGE_BYTES / 1024} KiB per text page; use the returned offset for more`,
+  ),
+  call: (input, context) => readConfig.call(input, context, true),
 });

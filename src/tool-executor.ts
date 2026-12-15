@@ -15,6 +15,7 @@ import { instructionAttachment } from "./project-instructions.js";
 import { markRead } from "./read-tracker.js";
 import type { SpeculationCache } from "./speculation.js";
 import type { StreamingToolExecutor } from "./streaming-tool-executor.js";
+import { backgroundTasksDisabled } from "./subagent-scheduler.js";
 import { BashTool } from "./tools/core/bash.js";
 import { PowerShellTool } from "./tools/core/powershell.js";
 import { WriteTool } from "./tools/core/write.js";
@@ -539,6 +540,13 @@ export async function executeSingleTool(
       };
     }
 
+    // Delegated approval can rewrite the inputs after the permission check.
+    if (context.readOnly && !tool.isReadOnly(input)) {
+      const reason = "Review mode permits read-only calls only.";
+      recordAudit("denied", { reason });
+      return { toolName: tool.name, error: reason, formatted: reason, isError: true };
+    }
+
     const startTime = Date.now();
     // 12.2: Serve from the speculation cache if we prefetched this exact call.
     let result: ToolResult;
@@ -559,6 +567,11 @@ export async function executeSingleTool(
       const toolContext = {
         ...context,
         abortSignal,
+        ...(tool.name === "Agent" &&
+          toolCall.function.name.trim().toLowerCase() === "task" && {
+            legacyTask: true as const,
+          }),
+        turnAbortSignal: abortSignal ?? context.abortSignal,
         ...(opts?.deferSpecPromotion &&
           tool.name.toLowerCase() === "read" && { speculative: true }),
       };
@@ -574,7 +587,8 @@ export async function executeSingleTool(
           ? input.timeout
           : undefined;
       const ownsShellDeadline =
-        (tool === BashTool || tool === PowerShellTool) && !input.run_in_background;
+        (tool === BashTool || tool === PowerShellTool) &&
+        (!input.run_in_background || backgroundTasksDisabled());
       const watchdogTimeout =
         inputTimeout !== undefined && ownsShellDeadline
           ? inputTimeout + SHELL_RESULT_GRACE_MS

@@ -234,8 +234,13 @@ describe("read-before-edit gate", () => {
 describe("multimodal Read", () => {
   it("returns an image content block for a PNG", async () => {
     const fp = path.join(tmpDir, "pic.png");
-    // Minimal PNG header bytes + filler.
-    fs.writeFileSync(fp, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]));
+    fs.writeFileSync(
+      fp,
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
 
     const result = await ReadTool.call({ filePath: "pic.png" }, ctx);
     expect(result.error).toBeUndefined();

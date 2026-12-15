@@ -12,6 +12,7 @@ import {
 import { LOOP_PROFILES, loopConfig } from "../loop-settings.js";
 import { cancelAllWakeupJobs, listWakeupJobs } from "../tools/extended/schedule-wakeup.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export function loopStatusLines(scope: LoopScope): string[] {
@@ -27,13 +28,21 @@ export function loopStatusLines(scope: LoopScope): string[] {
     `Reason: ${sanitizeTerminalText(record.reason)}`,
   ];
 }
+
+const LOOP_CONTROLS = new Set(["status", "pause", "pause now", "resume", "stop", "history"]);
+
+export function loopControlAction(args: string): string | undefined {
+  const action = args.trim().toLowerCase().replace(/\s+/g, " ");
+  return LOOP_CONTROLS.has(action) ? action : undefined;
+}
+
 export const loopCommand: SlashCommand = {
   name: "loop",
   description: "Manage verified iterations and scheduled checks (/loop)",
   run: (args, ctx) => {
     const scope = { workspaceRoot: ctx.workspaceRoot, sessionId: ctx.sessionId };
     const trimmed = args.trim();
-    const [action] = trimmed.split(/\s+/);
+    const action = loopControlAction(trimmed);
     if (!trimmed || action === "status") {
       for (const line of loopStatusLines(scope)) console.log(chalk.gray(`  ${line}`));
       console.log(
@@ -59,8 +68,8 @@ export const loopCommand: SlashCommand = {
       console.log(chalk.gray("  Loop stopped. No further iterations will be scheduled."));
       return;
     }
-    if (action === "pause") {
-      pauseLoop(scope, trimmed === "pause now");
+    if (action === "pause" || action === "pause now") {
+      pauseLoop(scope, action === "pause now");
       for (const line of loopStatusLines(scope)) console.log(chalk.gray(`  ${line}`));
       return;
     }
@@ -80,7 +89,7 @@ export const loopCommand: SlashCommand = {
       console.log(chalk.gray(`  ${loopArchive(scope).length} previous loop(s) saved.`));
       return;
     }
-    const task = action === "start" ? trimmed.slice(5).trim() : trimmed;
+    const task = trimmed.replace(/^start(?:\s+|$)/i, "");
     const config = loopConfig(scope.workspaceRoot);
     startLoop(scope, task, config);
     const prompt = takeDueLoop(scope);
@@ -91,7 +100,7 @@ export const loopCommand: SlashCommand = {
     // exists to prevent.
     if (config.completion !== "continuous" && !config.commands.length && !config.files.length)
       console.log(
-        chalk.yellow(
+        terminalColors.warning(
           "  No completion checks configured — add commands/files (menu item 6) so quality is verified objectively, not self-reported.",
         ),
       );

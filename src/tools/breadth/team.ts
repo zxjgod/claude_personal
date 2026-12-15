@@ -9,6 +9,9 @@
 // ============================================================
 
 import { z } from "zod";
+import { checkPermission } from "../../permissions.js";
+import { findLiveSubagent } from "../../subagent-scheduler.js";
+import { listRuns, loadSubagentRunForResume, matchesSubagentOwner } from "../../subagent-store.js";
 import { listSubagentNames } from "../../subagents.js";
 import {
   type AgentStatus,
@@ -24,7 +27,11 @@ import {
   teamTurnHeldElsewhere,
 } from "../../team.js";
 import type { Tool, ToolContext, ToolResult } from "../../types.js";
+import { AgentTool } from "../extended/agent.js";
+import { JobKillTool } from "../extended/jobs.js";
+import { contextJob } from "../job-store.js";
 import { buildTool } from "../registry.js";
+import { resolveTool } from "../utils/official-names.js";
 
 function runCtx(context: ToolContext, notifyResults = false): TeamRunContext | { error: string } {
   if (!context.modelConfig) {
@@ -32,6 +39,7 @@ function runCtx(context: ToolContext, notifyResults = false): TeamRunContext | {
   }
   return {
     modelConfig: context.modelConfig,
+    agentBudget: context.agentBudget,
     workspaceRoot: context.workspaceRoot,
     sessionId: context.sessionId,
     permissionMode: context.permissionMode,
@@ -94,7 +102,7 @@ export const TeamCreateTool: Tool = buildTool({
 // --- 10.2 / 10.4 SendMessage ---
 
 const SendMessageSchema = z.strictObject({
-  agent_id: z.string().describe("Target agent id (from team_create)"),
+  agent_id: z.string().describe("Subagent name or id from Agent, or a team member id"),
   message: z.string().describe("Message / instructions for the agent"),
   background: z
     .boolean()
@@ -104,13 +112,11 @@ const SendMessageSchema = z.strictObject({
 
 export const SendMessageTool: Tool = buildTool({
   name: "send_message",
-  description: "Send a message to a team agent and get its reply",
+  description: "Send a message to a subagent or team member",
   promptDescription:
-    "Send a message to a team member by id; it runs a turn with its accumulated " +
-    "history and returns its reply. Set background:true to run without waiting " +
-    "(fire-and-forget) — then poll with task_get/task_list. Create members first " +
-    "with team_create. At most TEAM_MAX_CONCURRENCY member turns run at once " +
-    "(default 3); further messages queue until a slot frees.",
+    "Send follow-up instructions to an Agent by id or name using to and message. " +
+    "A running agent reads it at its next model boundary. A finished agent resumes its saved conversation and reports via a background notification. " +
+    "For team members, pass their id. Their turns wait for a reply unless background:true.",
   schema: SendMessageSchema,
   isReadOnly: false,
   requiresApproval: false,
@@ -121,6 +127,47 @@ export const SendMessageTool: Tool = buildTool({
     const message = input.message.trim();
     if (!agentId) return { content: "", error: "agent_id is required" };
     if (!message) return { content: "", error: "message is required" };
+
+    const live = findLiveSubagent(context, agentId);
+    if (live) {
+      if (!live.accepting)
+        return {
+          content: "",
+          error: `Agent "${live.id}" is finishing. Wait for it to settle before sending the follow-up.`,
+        };
+      live.messages.push(message);
+      return { content: `Message queued for agent "${live.id}" at its next model boundary.` };
+    }
+
+    const exact = loadSubagentRunForResume(context, agentId);
+    const named = exact
+      ? []
+      : listRuns(context.workspaceRoot, context.sessionId).filter(
+          (run) => run.name === agentId && matchesSubagentOwner(run, context.jobScope),
+        );
+    if (named.length > 1)
+      return {
+        content: "",
+        error: `Agent name "${agentId}" is ambiguous. Use the original agent id.`,
+      };
+    const stored = exact ?? named[0];
+    if (stored) {
+      const tools = context.getParentTools?.();
+      if (tools && !resolveTool(AgentTool.name, tools))
+        return { content: "", error: "This agent cannot start a subagent continuation." };
+      const request = {
+        subagent_type: stored.typeName,
+        resume: stored.agentId,
+        prompt: message,
+        run_in_background: input.background ?? true,
+      };
+      const permission = await checkPermission(AgentTool, request, context, {
+        askUser: context.askUser ?? (async () => false),
+      });
+      if (!permission.allowed)
+        return { content: "", error: permission.reason ?? "Agent resume denied." };
+      return AgentTool.call(request, context);
+    }
 
     const agent = getAgent(context.sessionId, agentId);
     if (!agent) {
@@ -155,9 +202,8 @@ export const SendMessageTool: Tool = buildTool({
           agentId,
           ...(result.budgetExhausted
             ? {
-                timedOut: true,
+                ...(result.timedOut && { timedOut: true, budgetMs: result.budgetMs }),
                 budgetExhausted: true,
-                budgetMs: result.budgetMs,
               }
             : {}),
         },
@@ -234,21 +280,30 @@ export const TaskGetTool: Tool = buildTool({
 });
 
 const TaskStopSchema = z.strictObject({
-  agent_id: z.string().describe("Agent id"),
+  agent_id: z.string().describe("Background task id, subagent id, or team agent id"),
 });
 
 export const TaskStopTool: Tool = buildTool({
   name: "task_stop",
-  description: "Stop a team agent (abort if running)",
+  description: "Stop a background task or team agent",
   promptDescription:
-    "Stop an agent by id. If it's running, its current turn is aborted; the agent " +
-    "is marked stopped. Its history is preserved. For a turn in another process, " +
-    "this requests cancellation and the owning process finishes saving the stop.",
+    "Stop background work by task_id (job id or subagent id), or stop a team member by agent_id. " +
+    "A stopped agent keeps its history.",
   schema: TaskStopSchema,
   isReadOnly: false,
   requiresApproval: false,
   isConcurrencySafe: false,
   async call(input, context): Promise<ToolResult> {
+    const job = contextJob(context, input.agent_id);
+    if (job) {
+      const request = { job_id: job.id, reason: "stopped by TaskStop" };
+      const permission = await checkPermission(JobKillTool, request, context, {
+        askUser: context.askUser ?? (async () => false),
+      });
+      if (!permission.allowed)
+        return { content: "", error: permission.reason ?? "Task stop denied." };
+      return JobKillTool.call(request, context);
+    }
     try {
       if (requestRemoteTeamStop(context.sessionId, input.agent_id))
         return { content: `Stop requested for agent "${input.agent_id}".` };

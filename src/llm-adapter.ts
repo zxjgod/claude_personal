@@ -69,7 +69,7 @@ const PROVIDER_CONFIGS: Record<string, { baseURL: string; defaultModel: string }
   },
 };
 
-/** Exported provider defaults for use by other modules (e.g. /provider command) */
+/** Provider defaults shared with the model command. */
 export const PROVIDER_DEFAULTS = PROVIDER_CONFIGS;
 
 // --- Message Conversion (Internal → OpenAI) ---
@@ -85,6 +85,15 @@ function convertToOpenAIMessage(
         content: msg.content.map((block) => {
           if (block.type === "text") {
             return { type: "text", text: block.text } as const;
+          }
+          if (block.type === "audio") {
+            return {
+              type: "input_audio",
+              input_audio: {
+                data: block.source.data,
+                format: block.source.media_type === "audio/wav" ? "wav" : "mp3",
+              },
+            } as const;
           }
           if (block.type === "image") {
             // PDFs are rendered locally before conversion. Reject other
@@ -273,10 +282,22 @@ async function* openAICompatibleCaller(
         Number.isFinite(chunk.usage.completion_tokens) &&
         chunk.usage.completion_tokens >= 0
       ) {
+        const details = chunk.usage as typeof chunk.usage & {
+          prompt_cache_hit_tokens?: number;
+          cache_read_input_tokens?: number;
+          cache_creation_input_tokens?: number;
+        };
         usage = {
           input_tokens: chunk.usage.prompt_tokens,
           output_tokens: chunk.usage.completion_tokens,
-          cache_read_input_tokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
+          cache_read_input_tokens:
+            details.prompt_tokens_details?.cached_tokens ??
+            details.prompt_cache_hit_tokens ??
+            details.cache_read_input_tokens ??
+            0,
+          ...(details.cache_creation_input_tokens !== undefined && {
+            cache_creation_input_tokens: details.cache_creation_input_tokens,
+          }),
         };
       }
       if (finishReason) {

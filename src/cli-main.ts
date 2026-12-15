@@ -28,14 +28,13 @@ import {
   resolveBgStartup,
   resolveJobIdArg,
 } from "./bg-startup.js";
-import { listChanges } from "./change-tracker.js";
 import { bindCheckpointSession, setCheckpointWorkspaceRootResolver } from "./checkpoint.js";
 import {
   DEFAULT_CLASSIFIER_RULES,
   mergeClassifierRules,
   parseClassifierRules,
 } from "./classifier-rules.js";
-import { parseCliArgs } from "./cli-args.js";
+import { cliOutputOptions, parseCliArgs } from "./cli-args.js";
 import { resolveCliCommand } from "./cli-commands.js";
 import {
   confirmProjectAllowRules,
@@ -80,7 +79,7 @@ import {
 } from "./from-pr.js";
 import { formatGitContext, gatherGitContext } from "./git-context.js";
 import { releaseSessionGoal, sessionGoal } from "./goal-runtime.js";
-import { installHookEventStream, runHeadless } from "./headless.js";
+import { installHookEventStream, runHeadless, sessionErrorFrame } from "./headless.js";
 import { clearHookLifecycleSink } from "./hook-events.js";
 import { HookRegistry } from "./hooks.js";
 import {
@@ -96,17 +95,16 @@ import { confirmProjectLspConfig, disposePluginLanguageServers } from "./languag
 import { createModelCaller } from "./llm-adapter.js";
 import { disposeAllLspClients } from "./lsp.js";
 import { initMemoryApproval } from "./memory-approval.js";
-import { autoExtractMemoriesOnExit, MemoryStore } from "./memory-extract.js";
+import { autoExtractProjectMemories, listWorkspaceMemories } from "./memory-extract.js";
 import { savePersistentAlwaysAllow } from "./permission-policy.js";
 import { PersistenceManager } from "./persistence.js";
 import { pluginDirs, pluginHookSettings } from "./plugins.js";
 import { renderPrefetchAttachment, startPrefetch } from "./prefetch.js";
-import { memoryIndex } from "./project-memory.js";
+import { memoryIndex, memoryProjectRoot } from "./project-memory.js";
 import { resolveFastModelConfig } from "./provider-profiles.js";
 import { normalizeFinishReason } from "./session-memory.js";
 import { saveBackgroundJobRuntime } from "./session-runtime.js";
 import { settingSources } from "./settings.js";
-import { listSkills } from "./skills.js";
 import {
   describeFileResult,
   downloadFileResources,
@@ -114,14 +112,16 @@ import {
   parseFileSpecs,
 } from "./startup-files.js";
 import { getSubagentType, listSubagentNames, type SubagentType } from "./subagents.js";
-import { buildSystemPrompt, renderSystemPrompt } from "./system-prompt.js";
+import { buildSystemPrompt, renderSystemPrompt, renderToolDiscovery } from "./system-prompt.js";
 import { resolveTmuxStartup } from "./tmux.js";
+import { discoverTools } from "./tools/discovery.js";
 import { loadDurableJobs } from "./tools/extended/cron-shared.js";
 import { releaseSessionSchedules } from "./tools/extended/scheduler.js";
 import { killOwnedSessionJobs } from "./tools/job-store.js";
 import { registerNotificationHook, resetNotifications } from "./tools/notifications.js";
 import { createRawInputReader } from "./tui/cli-interactive.js";
 import { detectLanguage } from "./tui/i18n.js";
+import { applyTheme, terminalColors } from "./tui/theme.js";
 import type {
   Message,
   ModelCaller,
@@ -130,6 +130,7 @@ import type {
   PermissionMode,
 } from "./types.js";
 import {
+  activeWorkspace,
   createIsolatedWorktree,
   pushWorktree,
   randomWorktreeName,
@@ -151,7 +152,20 @@ async function main() {
   // Parsed ONCE here and reused: the worktree/agent gates below need
   // `resume`/`continue` before the session exists, and a second parse of the
   // same argv could only ever disagree with the first.
-  const cliArgs = parseCliArgs(process.argv);
+  const failSession = (error: unknown, id?: string) => {
+    process.exitCode = 1;
+    const message = formatCliError(error);
+    const { print, outputFormat } = cliOutputOptions(process.argv);
+    if (print && outputFormat !== "text") {
+      process.stdout.write(`${JSON.stringify(sessionErrorFrame(message, id))}\n`);
+    } else console.error(`Error: ${message}`);
+  };
+  let cliArgs: ReturnType<typeof parseCliArgs>;
+  try {
+    cliArgs = parseCliArgs(process.argv);
+  } catch (error) {
+    return failSession(error);
+  }
   if (cliArgs.print) console.log = (...args: unknown[]) => console.error(...args);
   // P0-1: First-run onboarding - guide user to create .env if missing
   if (!cliArgs.print && !(await checkOrCreateEnv())) {
@@ -176,6 +190,7 @@ async function main() {
 
   // Load configuration
   const modelConfig = loadConfig();
+  applyTheme(String(modelConfig.options?.theme ?? "dark"));
   // loadConfig sets process.exitCode = 1 and returns {} when LLM_API_KEY is
   // missing. Bail out cleanly here instead of limping on with an empty config
   // (which would otherwise fail deep inside the agent loop). Also makes the
@@ -186,7 +201,7 @@ async function main() {
   // does the same, warning per value before the first request.
   {
     const resolution = resolveBetas(parseBetaTokens(process.argv));
-    for (const warning of betaWarnings(resolution)) console.warn(chalk.yellow(warning));
+    for (const warning of betaWarnings(resolution)) console.warn(terminalColors.warning(warning));
     if (resolution.allowed.length > 0) {
       modelConfig.options = { ...modelConfig.options, betas: resolution.allowed };
     }
@@ -293,9 +308,7 @@ async function main() {
     // recorded in a different directory, and --continue would pick whichever
     // session was last active, which is not the one the user is looking at.
     if (cliArgs.resume || cliArgs.continue) {
-      console.error("--worktree cannot be combined with --resume or --continue.");
-      process.exitCode = 1;
-      return;
+      return failSession("--worktree cannot be combined with --resume or --continue.");
     }
     const requested = worktreeFlag.name ?? randomWorktreeName("ccr");
     try {
@@ -317,11 +330,12 @@ async function main() {
   // A3 trust gate: a cloned repo's project allow rules need a one-time
   // fingerprint confirmation BEFORE the policy is assembled (untrusted allow
   // rules are stripped inside getPermissionPolicy).
-  await confirmProjectAllowRules(workspaceRoot);
+  const isInteractive = !cliArgs.print && Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  await confirmProjectAllowRules(workspaceRoot, { interactive: isInteractive });
   if (!process.argv.includes("--safe-mode") && !process.argv.includes("--bare"))
     await confirmProjectLspConfig(
       workspaceRoot,
-      process.stdin.isTTY && process.stdout.isTTY
+      isInteractive
         ? async (description) => {
             console.log(description);
             return (await import("./cli-prompts.js")).askYesNo(
@@ -387,7 +401,7 @@ async function main() {
       try {
         // A throwaway reader: the lookup is read-only and initSession
         // builds its own manager on the same sessions directory.
-        const sessions = await new PersistenceManager(workspaceRoot).listSessions();
+        const sessions = await new PersistenceManager(sessionStorageRoot).listSessions();
         const lookup = await lookupPullRequestSession(ref, workspaceRoot, sessions);
         pullRequest = lookup.ref;
         if (lookup.kind === "resumed") {
@@ -425,13 +439,19 @@ async function main() {
   // --- Persistence / session ---
 
   const messages: Message[] = [];
-  const state = await initSession({
-    workspaceRoot,
-    messages,
-    verbose,
-    pullRequestSessionId,
-    pullRequest,
-  });
+  let state: Awaited<ReturnType<typeof initSession>>;
+  try {
+    state = await initSession({
+      workspaceRoot: sessionStorageRoot,
+      messages,
+      verbose,
+      cliArgs,
+      pullRequestSessionId,
+      pullRequest,
+    });
+  } catch (error) {
+    return failSession(error, cliArgs.resume ?? cliArgs.sessionId ?? pullRequestSessionId);
+  }
   const { persistence, session, telemetry } = state;
   const ownedSessionIds = session.ownedIds ?? new Set([session.id]);
   const persistOwnedBackgroundJobs = () => {
@@ -448,6 +468,8 @@ async function main() {
   // The worktree is pushed onto the session's stack only now that the id
   // exists. Everything below already runs with workspaceRoot = the worktree.
   if (worktreeEntry) pushWorktree(session.id, worktreeEntry);
+  const liveWorkspace = () => activeWorkspace(session.id, workspaceRoot);
+  const memoryProjects = new Set([memoryProjectRoot(workspaceRoot)]);
 
   // --- Official `--file <specs...>` — startup file resources ---
   //
@@ -460,7 +482,7 @@ async function main() {
   const startupFiles: FileResourceResult[] = [];
   {
     const { specs, warnings } = parseFileSpecs(parseFileSpecTokens(process.argv));
-    for (const warning of warnings) console.warn(chalk.yellow(`Warning: ${warning}`));
+    for (const warning of warnings) console.warn(terminalColors.warning(`Warning: ${warning}`));
     if (specs.length > 0) {
       startupFiles.push(
         ...(await downloadFileResources(specs, workspaceRoot, session.id, {
@@ -492,6 +514,11 @@ async function main() {
   // Stable array identity: raw input and Ink keep this catalog while /cd
   // replaces its contents from the same live registry used by /help.
   const commandCatalog: CommandCatalogEntry[] = [];
+  const refreshCommandCatalog = async () => {
+    const { getAvailableCommands } = await import("./commands.js");
+    const commands = getAvailableCommands({ reportConflicts: isInteractive });
+    commandCatalog.splice(0, commandCatalog.length, ...commands);
+  };
 
   // --- Session agent (official `--agents` / `--agent`) ---
   //
@@ -502,7 +529,8 @@ async function main() {
   const sessionInlineAgents: SubagentType[] = [];
   if (inlineAgentsJson !== undefined) {
     const inline = registerInlineAgents(inlineAgentsJson);
-    for (const warning of inline.warnings) console.warn(chalk.yellow(`Warning: ${warning}`));
+    for (const warning of inline.warnings)
+      console.warn(terminalColors.warning(`Warning: ${warning}`));
     if (inline.errors.length > 0) {
       for (const error of inline.errors) console.error(chalk.red(`Error: ${error}`));
       process.exitCode = 1;
@@ -569,11 +597,17 @@ async function main() {
     revision = workspaceExtensionRevision(workspaceRoot),
   ) => {
     reloadWorkspaceExtensions(workspaceRoot, { preserveAgents: sessionInlineAgents, announce });
-    const { getAvailableCommands } = await import("./commands.js");
-    commandCatalog.splice(0, commandCatalog.length, ...getAvailableCommands());
+    await refreshCommandCatalog();
     extensionRevision = revision;
   };
   const refreshWorkspaceExtensions = async () => {
+    // EnterWorktree/ExitWorktree can change cwd during a model turn. Bring
+    // project-scoped settings and extensions up to date before the next input.
+    const current = liveWorkspace();
+    if (current !== workspaceRoot) {
+      if (!(await setWorkspaceRoot(current))) throw new Error(`Workspace unavailable: ${current}`);
+      return;
+    }
     const revision = workspaceExtensionRevision(workspaceRoot);
     if (revision !== extensionRevision) await refreshExtensionCatalog(false, revision);
   };
@@ -595,6 +629,7 @@ async function main() {
       hooks.replacePluginHooks(pluginHooks);
     }
     claudeMdContent = loadClaudeMd(next);
+    memoryProjects.add(memoryProjectRoot(next));
     await refreshExtensionCatalog(true);
     // Review fix ("/cd 后沿用旧工作区权限策略"): every security-relevant
     // derivation must be recomputed for the NEW workspace — otherwise the new
@@ -602,20 +637,19 @@ async function main() {
     // allow rules keep skipping prompts there. The memory-approval gate is
     // equally workspace-scoped (its strict mode can be set per project).
     permissionMode = getPermissionMode(next);
+    await confirmProjectAllowRules(next, { interactive: isInteractive && !tuiActive });
     permissionPolicy = getPermissionPolicy(next);
     initMemoryApproval(next);
-    await confirmProjectAllowRules(next, { interactive: !tuiActive });
     if (previousRoot !== next) {
       await Promise.all([disposePluginLanguageServers(previousRoot), reloadPluginMcp(next)]);
     }
     // Re-gather git context in the background (best-effort; may lag a turn).
+    gitSnapshot = undefined;
     gatherGitContext(next)
       .then((ctx) => {
-        gitSnapshot = ctx ? formatGitContext(ctx) : undefined;
+        if (workspaceRoot === next) gitSnapshot = ctx ? formatGitContext(ctx) : undefined;
       })
-      .catch(() => {
-        gitSnapshot = undefined;
-      });
+      .catch(() => {});
     return true;
   };
 
@@ -628,22 +662,19 @@ async function main() {
   const buildTurnSystemPrompt = (): string => {
     const base = renderSystemPrompt(
       buildSystemPrompt({
-        workspaceRoot,
-        tools: toolRegistry.getEnabledTools(),
+        workspaceRoot: liveWorkspace(),
+        // The same user turn may make several model requests. Defer discovery
+        // until each request knows its active skill policy and ToolSearch hits.
+        tools: [],
+        deferToolIndex: true,
         claudeMdContent,
         model: modelConfig.model,
         outputStyle: outputStyleHolder.value,
         gitStatus: gitSnapshot,
-        // MCP servers connect/disconnect at runtime, so this is recomputed each
-        // turn (see DANGEROUS_uncachedSystemPromptSection in system-prompt.ts).
-        mcpInstructions: mcpManager.describeServersForPrompt(),
         // Only surface an explicit preference when a non-default language is
         // detected; otherwise the output-style's "respond in the user's
         // language" rule already governs.
         languagePreference: detectLanguage() === "zh-CN" ? "Chinese" : undefined,
-        // Withhold denied tools from the AVAILABLE TOOLS index so it matches
-        // the `tools` payload the adapters actually send.
-        permissionPolicy,
         // Official `--agent <name>`: persona prepended to the identity block.
         agentPersona,
         // Official `--brief`: the SendUserMessage channel exists this session
@@ -653,7 +684,7 @@ async function main() {
         startupFiles,
       }),
     );
-    const memory = memoryIndex(workspaceRoot);
+    const memory = memoryIndex(liveWorkspace());
     const withMemory =
       memory && !process.argv.includes("--safe-mode")
         ? `${base}\n\n[PROJECT MEMORY INDEX]\n${memory}`
@@ -669,29 +700,26 @@ async function main() {
 
   // Dispatch by provider at *call* time, not once at startup. createModelCaller
   // binds Anthropic vs OpenAI-compatible by `provider`; resolving it per call
-  // means /provider (and any in-session config mutation) can switch provider
+  // means /model --profile can switch provider
   // families — including to/from Anthropic — without rebuilding the closure.
   // The branch is a cheap function-ref lookup, so per-turn cost is negligible.
   const callModel: ModelCaller = (messages, tools, systemPrompt, cfg, abortSignal) =>
     createModelCaller(cfg)(messages, tools, systemPrompt, cfg, abortSignal);
 
-  // M36: memory + skill prefetch (kernel §9). Kicks off concurrently with the
-  // model stream so the NEXT turn can inject relevant memories/skills as a
-  // <system-reminder> without paying latency. Pure keyword-overlap ranking — no
-  // model call, no I/O beyond the already-loaded lists.
-  const memoryStore = new MemoryStore(workspaceRoot);
+  // Skill discovery now shares one budget with headless and SDK requests.
+  // Keep memory prefetch separate so no second copy of a skill is injected.
   const prefetchMemories = (latestUserText: string): Promise<string | null> =>
     startPrefetch({
       query: latestUserText,
-      memories: () => [...memoryStore.list(), ...new MemoryStore(workspaceRoot, "user").list()],
-      skills: () => listSkills(),
+      memories: () => listWorkspaceMemories(liveWorkspace()),
     }).then(renderPrefetchAttachment);
 
   // M5: optional fast-model side channel (CCR_FAST_MODEL, "provider/model").
-  // Resolved lazily per call so /provider and /model switches mid-session are
+  // Resolved lazily per call so /model switches mid-session are
   // picked up. Null when unset — callers then use the main model.
   const getFastModel = (): { callModel: ModelCaller; modelConfig: ModelConfig } | null => {
     const fastConfig = resolveFastModelConfig(modelConfig);
+    if (fastConfig && modelConfig.onModelUsage) fastConfig.onModelUsage = modelConfig.onModelUsage;
     if (fastConfig && modelConfig.options?.ccrBudget)
       fastConfig.options = { ...fastConfig.options, ccrBudget: modelConfig.options.ccrBudget };
     return fastConfig
@@ -831,7 +859,7 @@ async function main() {
       return session.id;
     },
     get workspaceRoot() {
-      return root ?? workspaceRoot;
+      return root ?? liveWorkspace();
     },
     transcriptRoot: sessionStorageRoot,
   });
@@ -847,7 +875,7 @@ async function main() {
   const confirmHooks = (label: string) => {
     const ask = async (descriptions: string[]): Promise<boolean> => {
       console.log(
-        chalk.yellow(`\n${label} defines hooks that execute shell commands on tool use:`),
+        terminalColors.warning(`\n${label} defines hooks that execute shell commands on tool use:`),
       );
       for (const d of descriptions) console.log(chalk.gray(`   ${d}`));
       return (await import("./cli-prompts.js")).askYesNo("Trust and enable these hooks? [y/N] ");
@@ -942,7 +970,9 @@ async function main() {
           allowedDirectories,
           sessionId: session.id,
           permissionMode,
-          permissionPolicy,
+          get permissionPolicy() {
+            return permissionPolicy;
+          },
           modelConfig,
         },
         hooks,
@@ -973,12 +1003,13 @@ async function main() {
     return;
   }
 
+  // Account for interactive commands, evaluators and fast-model calls too.
+  modelConfig.onModelUsage = state.stats.observer();
+
   // --- Input ---
   // Interactive (raw-mode) input when attached to a TTY: bordered input box,
   // "/" autocomplete, and selectable permission menus. Otherwise fall back to
   // the line-based readline reader (pipes, CI, non-TTY).
-  const isInteractive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-
   let rl: readline.Interface | null = null;
   let askQuestion: (prompt: string, signal?: AbortSignal) => Promise<string | null>;
   let readInput: () => Promise<ReplInput | null>;
@@ -986,8 +1017,7 @@ async function main() {
   /** Scheduler delivery: inject a synthetic user line (idle REPL only). */
   let injectInput: (line: ReplInput) => void;
 
-  const { getAvailableCommands } = await import("./commands.js");
-  commandCatalog.splice(0, commandCatalog.length, ...getAvailableCommands());
+  await refreshCommandCatalog();
 
   if (isInteractive) {
     const reader = createRawInputReader({
@@ -1090,6 +1120,7 @@ async function main() {
       // /cost and /status counters — the shared SessionStats otherwise kept
       // accumulating the previous session's tokens/cost into this one.
       state.stats.reset();
+      modelConfig.onModelUsage = state.stats.observer();
     },
   });
 
@@ -1107,7 +1138,8 @@ async function main() {
     modelConfig,
     callModel,
     fastModelFactory: getFastModel,
-    workspaceRoot,
+    workspaceRoot: liveWorkspace(),
+    allowedDirectories,
     setWorkspaceRoot,
     reloadPlugins,
     rotateSessionId: () => {
@@ -1122,7 +1154,7 @@ async function main() {
       resetNotifications(session.id);
       session.id = persistence.generateId();
       goalHolder.value = "";
-      bindCheckpointSession(session.id, workspaceRoot);
+      bindCheckpointSession(session.id, sessionStorageRoot);
       return session.id;
     },
     sessionId: session.id,
@@ -1142,7 +1174,10 @@ async function main() {
     permissionMode,
     getPermissionMode: permissionModeState.get,
     setPermissionMode: (mode: string) => permissionModeState.set(mode as PermissionMode),
-    systemPrompt: buildTurnSystemPrompt(),
+    systemPrompt: renderToolDiscovery(
+      buildTurnSystemPrompt(),
+      discoverTools(tools, modelConfig, { permissionPolicy, workspaceRoot: liveWorkspace() }),
+    ),
     contextMemoryFiles: claudeMdContent
       ? [{ path: path.join(workspaceRoot, "CLAUDE.md"), content: claudeMdContent }]
       : [],
@@ -1184,6 +1219,19 @@ async function main() {
   const toolCheckpoint = cliArgs.noSessionPersistence
     ? undefined
     : createInteractiveToolCheckpoint({ persistence, session });
+  const extractOnExit = async () => {
+    if (toolCheckpoint?.failure || process.env.CCR_AUTO_MEMORY_EXTRACT === "0") return;
+    const fast = getFastModel();
+    const written = await autoExtractProjectMemories({
+      projects: memoryProjects,
+      messages,
+      callModel: fast?.callModel ?? callModel,
+      modelConfig: fast?.modelConfig ?? modelConfig,
+    });
+    if (written.length > 0) {
+      console.log(`Remembered ${written.length} new memor${written.length === 1 ? "y" : "ies"}.`);
+    }
+  };
   const saveModelContinuation = cliArgs.noSessionPersistence
     ? undefined
     : (snapshot: Message[]) =>
@@ -1217,7 +1265,6 @@ async function main() {
     tuiActive = true;
     await runTui({
       ownedSessionIds,
-      onJobShutdown: persistOwnedBackgroundJobs,
       messages,
       tools,
       callModel,
@@ -1229,7 +1276,7 @@ async function main() {
       buildTurnSystemPrompt,
       refreshWorkspaceExtensions,
       workspaceRoot,
-      getWorkspaceRoot: () => workspaceRoot,
+      getWorkspaceRoot: liveWorkspace,
       sessionId: session.id,
       // Live reader: /resume rewrites session.id in place (cli-session.ts);
       // the captured string above would go stale and split checkpoint buckets
@@ -1285,8 +1332,7 @@ async function main() {
       summarizeToolBatch,
       fastModelFactory: getFastModel,
       assertCurrentHistory: () => persistence.assertCurrentHistory(session.id),
-      // Returns the save PROMISE (review fix "TUI /exit 未等待保存"): the TUI's
-      // exit path awaits it before process.exit instead of racing a 50ms timer.
+      // Explicit exit waits for the final save before unmounting the TUI.
       onSave: (taskState, lastTerminalReason) => {
         if (toolCheckpoint?.failure) return;
         return persistence
@@ -1328,23 +1374,7 @@ async function main() {
     // The TUI may have saved before its normal Ink unmount cleanup ran.
     persistOwnedBackgroundJobs();
 
-    // F1: session-exit auto-extraction. Heuristic pass is offline/cheap and on
-    // by default; the model-assisted pass costs one call and is opt-in via
-    // CCR_AUTO_MEMORY_EXTRACT=1 (=0 disables auto-extraction entirely).
-    if (!toolCheckpoint?.failure && process.env.CCR_AUTO_MEMORY_EXTRACT !== "0") {
-      const fast = getFastModel();
-      const written = await autoExtractMemoriesOnExit({
-        workspaceRoot,
-        messages,
-        changes: listChanges(session.id),
-        useModel: process.env.CCR_AUTO_MEMORY_EXTRACT === "1",
-        callModel: fast?.callModel ?? callModel,
-        modelConfig: fast?.modelConfig ?? modelConfig,
-      });
-      if (written.length > 0) {
-        console.log(`Remembered ${written.length} new memor${written.length === 1 ? "y" : "ies"}.`);
-      }
-    }
+    await extractOnExit();
     return;
   }
 
@@ -1362,7 +1392,7 @@ async function main() {
     modelConfig,
     buildTurnSystemPrompt,
     refreshWorkspaceExtensions,
-    getWorkspaceRoot: () => workspaceRoot,
+    getWorkspaceRoot: liveWorkspace,
     permissionModeState,
     permissionClassifier,
     permissionPolicy,
@@ -1387,21 +1417,7 @@ async function main() {
     getShowTokens: () => uiState.showTokens,
   });
 
-  // F1: same session-exit auto-extraction for the line-based REPL path.
-  if (!toolCheckpoint?.failure && process.env.CCR_AUTO_MEMORY_EXTRACT !== "0") {
-    const fast = getFastModel();
-    const written = await autoExtractMemoriesOnExit({
-      workspaceRoot,
-      messages,
-      changes: listChanges(session.id),
-      useModel: process.env.CCR_AUTO_MEMORY_EXTRACT === "1",
-      callModel: fast?.callModel ?? callModel,
-      modelConfig: fast?.modelConfig ?? modelConfig,
-    });
-    if (written.length > 0) {
-      console.log(`Remembered ${written.length} new memor${written.length === 1 ? "y" : "ies"}.`);
-    }
-  }
+  await extractOnExit();
 }
 
 main().catch(async (error) => {

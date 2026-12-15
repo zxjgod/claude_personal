@@ -658,6 +658,51 @@ it("isolates terminal progress observers from Agent lifecycle cleanup", async ()
   expect(second.metadata?.agentId).toBe(id);
 });
 
+it.each([
+  "completed",
+  "threw",
+  "blocked",
+])("releases a worker that %s before MCP close rejects and reports the first failure", async (outcome) => {
+  vi.stubEnv("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", "1");
+  const closeError = new Error("MCP close failed");
+  const startError = new Error("SubagentStart failed");
+  const progress: SubAgentProgress[] = [];
+  state.delayMcpClose = true;
+  state.mcpCloseStarted = () => {
+    throw closeError;
+  };
+  const pending = AgentTool.call(
+    { prompt: "REPORT_ONLY", subagent_type: "review-worker" },
+    {
+      ...context(),
+      onSubAgentProgress: (event) => progress.push(event),
+      hooks: {
+        runPre: async () => ({}),
+        runPost: async ({ result }) => ({ result }),
+        runEvent: async (event) => {
+          if (event === "SubagentStart") {
+            if (outcome === "threw") throw startError;
+            if (outcome === "blocked") return { block: true, reason: startError.message };
+          }
+          return undefined;
+        },
+      },
+    },
+  );
+  if (outcome === "blocked") expect((await pending).error).toBe(startError.message);
+  else await expect(pending).rejects.toBe(outcome === "threw" ? startError : closeError);
+  const terminal = progress.at(-1);
+  expect(terminal).toMatchObject({ phase: "done", reason: "error" });
+  const id = terminal?.agentId;
+  if (!id) throw new Error("Expected the released worker's id");
+  if (outcome === "completed") expect(loadRun(root, "review-owner", id)?.status).toBe("error");
+
+  state.delayMcpClose = false;
+  const resumed = await AgentTool.call({ prompt: "REPORT_ONLY", resume: id }, context());
+  expect(resumed.error).toBeUndefined();
+  expect(resumed.metadata?.agentId).toBe(id);
+});
+
 it("resumes an isolated Agent after the parent aborts its active model stream", async () => {
   const parent = new AbortController();
   const progress: SubAgentProgress[] = [];

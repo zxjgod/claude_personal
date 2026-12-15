@@ -7,6 +7,7 @@
 // "/vim on" | "/vim off" set explicitly. Outside the TUI it's a no-op note.
 // ============================================================
 import chalk from "chalk";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const vimCommand: SlashCommand = {
@@ -28,11 +29,13 @@ export const vimCommand: SlashCommand = {
 
     ctx.editorMode.value = next;
     if (next === "vim") {
-      console.log(chalk.gray("  Vim mode: ") + chalk.cyan("on"));
+      console.log(chalk.gray("  Vim mode: ") + terminalColors.highlight("on"));
       console.log(chalk.gray("  Esc → normal mode, i/a → insert, h/j/k/l move, x delete."));
     } else {
       console.log(
-        chalk.gray("  Vim mode: ") + chalk.cyan("off") + chalk.gray(" (default line editing)."),
+        chalk.gray("  Vim mode: ") +
+          terminalColors.highlight("off") +
+          chalk.gray(" (default line editing)."),
       );
     }
   },

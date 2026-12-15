@@ -189,7 +189,7 @@ function capitalize(name: string): string {
 /** Get error color based on type */
 function getErrorColor(type: string): string {
   if (type.includes("Permission")) return palette.error;
-  if (type.includes("TypeScript")) return "#f0883e"; // amber
+  if (type.includes("TypeScript")) return palette.warning;
   return palette.error;
 }
 

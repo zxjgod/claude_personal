@@ -3,6 +3,12 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+export function templateArgumentHint(body: string): string | undefined {
+  return /\$(?:\{(?:ARGUMENTS|ARGS)\}|(?:ARGUMENTS|ARGS|[1-9])\b)/.test(body)
+    ? "Arguments"
+    : undefined;
+}
+
 /**
  * Expand only directives present in the template, never in supplied values.
  *

@@ -15,7 +15,7 @@
 // until batch B lands the full dim-message queue UI. (The official client
 // delegates model/ctx to a user /statusline command; per project decision
 // 2026-09-06 we render a built-in minimal version instead — tokens/cost stay
-// on /cost and /tokens.)
+// on /cost.)
 //
 // Narrow terminals drop the right column (then the percent) before wrapping.
 // ============================================================
@@ -47,6 +47,7 @@ function selectFooter(s: StoreState) {
           "planApproval",
           "rewind",
           "loopMenu",
+          "subagentPanel",
         ].includes(s.overlay.kind)
       : false,
   };

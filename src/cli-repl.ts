@@ -5,13 +5,13 @@
 // ============================================================
 
 import chalk from "chalk";
-
 import { agentLoop } from "./agent-loop.js";
 import { beginUserTurn } from "./checkpoint.js";
 import { resolveMaxTurns } from "./cli-config.js";
 import { formatCliError } from "./cli-errors.js";
 import type { ReplInput } from "./cli-input.js";
 import type { InteractiveToolCheckpoint, SessionState } from "./cli-session.js";
+import { isExitInput } from "./commands/names.js";
 import type { CommandContext } from "./commands/types.js";
 import { handleSlashCommand } from "./commands.js";
 import type { HookRegistry } from "./hooks.js";
@@ -25,7 +25,7 @@ import { matchesScheduleScope } from "./tools/extended/schedule-scope.js";
 import { startScheduler } from "./tools/extended/scheduler.js";
 import { killOwnedSessionJobs } from "./tools/job-store.js";
 import { drainNotifications, formatNotificationLine } from "./tools/notifications.js";
-import { expandFileRefs } from "./tools/utils/file-refs.js";
+import { expandPromptRefs } from "./tools/utils/file-refs.js";
 import {
   renderSubAgentActivity,
   renderToolResult,
@@ -36,6 +36,7 @@ import {
 import { Spinner } from "./tui/cli-spinner.js";
 import { SessionTranscript } from "./tui/session-transcript.js";
 import { sanitizeTerminalText } from "./tui/terminal-width.js";
+import { terminalColors } from "./tui/theme.js";
 import type {
   AskUserFn,
   Message,
@@ -87,7 +88,7 @@ export interface ReplDeps {
   makeCommandContext: () => CommandContext;
   isInteractive: boolean;
   quiet: boolean;
-  /** Live reader: /config may change token display while a response is active. */
+  /** Live reader for the token display option. */
   getShowTokens: () => boolean;
 }
 
@@ -305,7 +306,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
         continue;
       }
       if (!userInput.trim()) continue;
-      if (userInput.toLowerCase() === "exit") break;
+      if (isExitInput(userInput)) break;
 
       // Own cancellation from slash preprocessing through the model turn. A
       // local command can therefore be interrupted before a controller would
@@ -316,6 +317,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
       turnInProgress = true;
       process.on("SIGINT", onSigint);
       let expandUserFileRefs = true;
+      let readOnly: true | undefined;
       try {
         await deps.refreshWorkspaceExtensions?.();
         // Local slash commands run before anything is sent to the model.
@@ -325,12 +327,13 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
           const result = await handleSlashCommand(userInput, commandContext);
           if (result.exit) break;
           // M18: a command may return a prompt to inject as a user message and
-          // run through the agent loop (e.g. /review, /recap, /fork). Fall through
+          // run through the agent loop (e.g. /review). Fall through
           // to the normal turn machinery with that prompt replacing the input.
           if (result.handled) {
             if (result.prompt) {
               userInput = result.prompt;
               expandUserFileRefs = false;
+              readOnly = result.readOnly;
             } else {
               continue;
             }
@@ -347,27 +350,27 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
 
         // Expand explicit @file references from literal user input. Generated
         // command prompts must not re-interpret memory/template text as refs.
-        const { attachments, notes } = expandUserFileRefs
-          ? expandFileRefs(userInput, getWorkspaceRoot())
-          : { attachments: [], notes: [] };
+        const { blocks, notes } =
+          expandUserFileRefs && !scheduled
+            ? await expandPromptRefs(userInput, getWorkspaceRoot(), modelConfig, controller.signal)
+            : { blocks: [], notes: [] };
+        controller.signal.throwIfAborted();
         for (const note of notes) console.log(chalk.gray(note));
 
         // M41: background completions that arrived while the REPL was idle ride
         // along with the new user message — the model sees them without having
         // polled, and they don't start a turn on their own.
         const pendingNotes = drainNotifications(session.id);
-        const contentText = [pendingNotes.join("\n\n"), userInput, ...attachments]
-          .filter(Boolean)
-          .join("\n\n");
+        const contentText = [pendingNotes.join("\n\n"), userInput].filter(Boolean).join("\n\n");
 
         // Add user message. P0-3: tagged checkpoint turn boundary so the
         // line-based path's /rewind restores files exactly like the TUI's.
         const userMsg: Message = {
           role: "user",
-          content: [{ type: "text", text: contentText }],
+          content: [{ type: "text", text: contentText }, ...blocks],
           ...(scheduled?.claim ? { scheduledInputKey: scheduled.claim.key } : {}),
         };
-        beginUserTurn(session.id, userMsg);
+        beginUserTurn(session.id, userMsg, getWorkspaceRoot());
         messages.push(userMsg);
         if (scheduled?.claim) {
           try {
@@ -442,9 +445,11 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
             execute: async (ticket, instruction) => {
               let outcome: LoopTurnOutcome = {};
               const turnSystemPrompt = buildTurnSystemPrompt() + instruction;
-              const roundConfig = ticket
-                ? { ...modelConfig, options: { ...modelConfig.options, ccrLoopExecution: ticket } }
-                : modelConfig;
+              const roundConfig = {
+                ...modelConfig,
+                onModelUsage: sessionStats.observer(),
+                ...(ticket && { options: { ...modelConfig.options, ccrLoopExecution: ticket } }),
+              };
               const loop = agentLoop(messages, tools, withLoopBudget(callModel), roundConfig, {
                 requireToolBatchCheckpoint: toolCheckpoint ? "mutating" : undefined,
                 saveToolBatchProgress: toolCheckpoint?.save,
@@ -454,7 +459,9 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                 toolContext: {
                   workspaceRoot: getWorkspaceRoot(),
                   sessionId: session.id,
+                  interactiveSubagents: true,
                   permissionMode: permissionModeState.get(),
+                  readOnly,
                   getPermissionMode: permissionModeState.get,
                   setPermissionMode: permissionModeState.set,
                   modelConfig: roundConfig,
@@ -491,7 +498,6 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
 
               let turnInputTokens = 0;
               let turnOutputTokens = 0;
-              let usageModel = roundConfig.model;
               let streamedChars = 0;
               let thinkingStart = 0;
               let thoughtReported = false;
@@ -572,7 +578,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                     const idleMs = Date.now() - lastActivityTime;
                     if (idleMs > 45000 && !idleWarningShown) {
                       idleWarningShown = true;
-                      console.log(chalk.cyan("\n  💡 模型响应时间较长，请稍候..."));
+                      console.log(terminalColors.highlight("\n  💡 模型响应时间较长，请稍候..."));
                     }
                     break;
                   }
@@ -637,7 +643,9 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                     floatingSave({ taskState: "recovering" });
                     spinner.stop();
                     renderer.flush();
-                    console.log("\n  " + chalk.cyan("⏳") + " " + chalk.gray("正在压缩上下文…"));
+                    console.log(
+                      "\n  " + terminalColors.highlight("⏳") + " " + chalk.gray("正在压缩上下文…"),
+                    );
                     break;
 
                   case "compacted":
@@ -655,12 +663,11 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                   case "model_switched":
                     // Top10 follow-up E5: dedicated event (no longer disguised as a
                     // "compacted" summary) — the fallback chain changed models.
-                    usageModel = event.to;
                     spinner.stop();
                     renderer.flush();
                     console.log(
                       "\n  " +
-                        chalk.yellow("⇄") +
+                        terminalColors.warning("⇄") +
                         " " +
                         chalk.bold("已切换备用模型") +
                         chalk.gray(`: ${event.from} → ${event.to}`),
@@ -670,16 +677,6 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                   case "usage":
                     turnInputTokens += event.usage.input_tokens;
                     turnOutputTokens += event.usage.output_tokens;
-                    sessionStats.addUsage(
-                      event.usage.input_tokens,
-                      event.usage.output_tokens,
-                      {
-                        read: event.usage.cache_read_input_tokens,
-                        creation: event.usage.cache_creation_input_tokens,
-                      },
-                      usageModel,
-                      roundConfig.provider,
-                    );
                     recordTranscript({
                       type: "usage",
                       input: event.usage.input_tokens,

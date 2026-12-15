@@ -35,6 +35,13 @@ function touch(rel: string): void {
 }
 
 describe("completeFiles", () => {
+  it("completes a Unicode path with spaces and ranks path prefixes first", () => {
+    touch("图集/示 意 图.png");
+    touch("a图集.md");
+    expect(completeFiles(root, "图集")).toEqual(["图集/示 意 图.png", "a图集.md"]);
+    expect(completeFiles(root, "示 意")).toEqual(["图集/示 意 图.png"]);
+  });
+
   it("matches by path prefix, case-insensitively", () => {
     touch("src/tui/App.tsx");
     touch("src/util.ts");

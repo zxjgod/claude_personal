@@ -32,6 +32,7 @@ export const DEFAULT_BINDINGS: KeybindingBlock[] = [
       "ctrl+t": "app:toggleTodos",
       "ctrl+l": "app:redraw",
       "meta+p": "chat:modelPicker",
+      "meta+a": "chat:subagentPanel",
       "meta+t": "chat:thinkingToggle",
     },
   },

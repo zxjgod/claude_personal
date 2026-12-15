@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createCanvas } from "@napi-rs/canvas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ReplDeps, runRepl } from "../cli-repl.js";
 import { registerCustomCommand, resetCustomCommands } from "../commands.js";
@@ -36,7 +37,13 @@ function messageText(message: Message | undefined): string {
 describe("line REPL command lifecycle", () => {
   it("cancels local commands, preserves generated-prompt boundaries, and reads live token settings", async () => {
     writeFileSync(join(workspaceRoot, ".env"), "SECRET=do-not-attach");
-    const inputs: Array<string | null> = ["/wait", "/prompt-file", null];
+    const image = await createCanvas(4, 3).encode("png");
+    writeFileSync(join(workspaceRoot, "页面 截图.png"), image);
+    writeFileSync(join(workspaceRoot, "说明.txt"), "Caption loaded from disk.");
+    const literal = '请查看 @"页面 截图.png" 以及 @说明.txt 并总结';
+    const generated = '@.env @"页面 截图.png"';
+    const readMedia = vi.spyOn(await import("../media-attachment.js"), "readMediaAttachment");
+    const inputs: Array<string | null> = ["/wait", literal, "/prompt-file", null];
     const messages: Message[] = [];
     const modelConfig: ReplDeps["modelConfig"] = {
       provider: "openai",
@@ -80,12 +87,13 @@ describe("line REPL command lifecycle", () => {
         // Change the setting after the REPL has started; the response footer
         // must read the live holder rather than its startup snapshot.
         showTokens = true;
-        return { prompt: "@.env" };
+        return { prompt: generated };
       },
     });
-    const seen: string[] = [];
+    const seen: Message[] = [];
     const callModel: ModelCaller = async function* (modelMessages) {
-      seen.push(messageText(modelMessages.at(-1)));
+      const message = modelMessages.at(-1);
+      if (message) seen.push(message);
       yield {
         type: "done",
         usage: { input_tokens: 7, output_tokens: 3 },
@@ -166,10 +174,26 @@ describe("line REPL command lifecycle", () => {
       await repl;
 
       expect(localAborted).toBe(true);
-      expect(seen).toEqual(["@.env"]);
-      expect(seen[0]).not.toContain("do-not-attach");
-      expect(stats.apiCalls).toBe(1);
-      expect(logs.mock.calls.flat().join(" ")).toContain("[tokens: 7 in / 3 out]");
+      expect(seen).toHaveLength(2);
+      const user = seen[0];
+      if (user?.role !== "user") throw new Error("Expected user input at the model boundary");
+      expect(user.content.filter((block) => block.type === "image")).toEqual([
+        {
+          type: "image",
+          source: { type: "base64", media_type: "image/png", data: image.toString("base64") },
+        },
+      ]);
+      expect(messageText(user)).toContain(literal);
+      expect(messageText(user)).toContain("Caption loaded from disk.");
+      expect(messageText(user)).not.toContain("iVBORw0KGgo");
+      expect(seen[1]?.content).toEqual([{ type: "text", text: generated }]);
+      expect(readMedia.mock.calls.filter(([path]) => path.endsWith("页面 截图.png"))).toHaveLength(
+        1,
+      );
+      expect(stats.apiCalls).toBe(2);
+      const output = logs.mock.calls.flat().join(" ");
+      expect(output).toContain("[tokens: 7 in / 3 out]");
+      expect(output).not.toContain("iVBORw0KGgo");
       expect(process.listeners("SIGINT").filter((fn) => !idleListeners.includes(fn))).toEqual([]);
     } finally {
       finishCommand?.();

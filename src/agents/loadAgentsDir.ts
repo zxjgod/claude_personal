@@ -51,6 +51,10 @@ const asString = frontmatterString;
 
 const asList = frontmatterList;
 
+// Split tool names while preserving the comma-separated types in Agent(...).
+const toolList = (value: unknown) =>
+  asString(value)?.match(/[^,\s()]+(?:\([^)]*\))?/g) ?? undefined;
+
 const AGENT_FIELDS = [
   "name",
   "description",
@@ -107,9 +111,9 @@ function agentFromFile(
     name: asString(frontmatter.name) || name,
     description: asString(frontmatter.description) || `Sub-agent "${name}"`,
     whenToUse: asString(frontmatter.whenToUse),
-    toolNames: asList(frontmatter.tools) ?? [],
+    toolNames: toolList(frontmatter.tools) ?? [],
     inheritTools: frontmatter.tools === undefined,
-    disallowedTools: asList(frontmatter.disallowedTools ?? frontmatter["disallowed-tools"]),
+    disallowedTools: toolList(frontmatter.disallowedTools ?? frontmatter["disallowed-tools"]),
     model: asString(frontmatter.model),
     effort: asString(frontmatter.effort),
     // 拍板 #21: per-agent thinking escape hatch (default is OFF globally).

@@ -17,7 +17,7 @@ import {
   prepareCheapLayers,
   TOOL_RESULT_ARCHIVE_MARKER,
 } from "./context-pipeline.js";
-import { armQueryDeadline, QUERY_DEADLINE_REACHED } from "./delegation-budget.js";
+import { armQueryDeadline, QUERY_DEADLINE_REACHED, WorkerBudget } from "./delegation-budget.js";
 import { getEffortStrategy, withEffortInstruction } from "./effort.js";
 import {
   handleModelError,
@@ -28,6 +28,7 @@ import {
 import { evaluateSessionGoal, sessionGoal, suspendGoal } from "./goal-runtime.js";
 import { loopExecution } from "./loop-execution-context.js";
 import { modelContextWindow } from "./model-metadata.js";
+import { forModel, prepareMultimodalMessages } from "./multimodal.js";
 import { policyDecision } from "./permission-policy.js";
 import { foregroundExitCode, recentShellExitCode } from "./query/shell-receipt.js";
 import {
@@ -47,21 +48,24 @@ import {
 } from "./scoped-execution.js";
 import { predictReads, SpeculationCache } from "./speculation.js";
 import { StreamingToolExecutor } from "./streaming-tool-executor.js";
+import { drainSubagentInbox, subagentDepthLimit } from "./subagent-scheduler.js";
 import { annotateSubagentRecovery } from "./subagent-store.js";
-import { DYNAMIC_BOUNDARY } from "./system-prompt.js";
+import { DYNAMIC_BOUNDARY, renderToolDiscovery } from "./system-prompt.js";
 import { estimateTokens, providerPromptTokens } from "./token-estimator.js";
 import {
   backfillMissingToolResults,
   executeSingleTool,
   executeToolCalls,
 } from "./tool-executor.js";
-import { visibleTools } from "./tools/registry.js";
+import { discoverTools } from "./tools/discovery.js";
+import { waitForAgentResult } from "./tools/job-store.js";
 import { startToolSummary } from "./tools/summary.js";
 import { formatToolResultArchives, spillToolResultPreview } from "./tools/truncation.js";
 import { canonicalToolKey, resolveTool } from "./tools/utils/official-names.js";
 import type {
   AskUserFn,
   AssistantMessage,
+  ContentBlock,
   HookRunner,
   LoopEvent,
   LoopOptions,
@@ -158,7 +162,7 @@ interface LoopState {
   /**
    * Token accounting baseline from the last model call (M31, kernel §6).
    */
-  usageBaseline?: { promptTokens: number; messageCount: number };
+  usageBaseline?: { promptTokens: number; prefix: Message[] };
   /**
    * Index into modelConfig.fallbackModels. Monotonically advances as the loop
    * degrades through the fallback chain; 0 = still on the primary model.
@@ -219,8 +223,19 @@ export async function* agentLoop(
     turnOutputBudget = 0,
     drainQueuedInput,
     drainNotifications,
+    awaitBackgroundAgent,
     applyEffortInstruction = true,
   } = options;
+  if ((toolContext?.subagentDepth ?? 0) >= subagentDepthLimit() && !toolContext?.subagentFork)
+    tools = tools.filter((tool) => canonicalToolKey(tool.name) !== "agent");
+  const worker = toolContext?.subagentExecution;
+  const waitForBackground =
+    awaitBackgroundAgent ??
+    (worker && toolContext?.interactiveSubagents
+      ? () => waitForAgentResult(worker.backgroundChildren, abortSignal)
+      : undefined);
+  let parentTools = tools;
+  const loadedMcpTools = new Set<string>();
 
   // Model-aware compaction thresholds (Top10 follow-up #24): the historical
   // 150k/200k constants ignored the real window — a 32k model blew up before
@@ -270,7 +285,7 @@ export async function* agentLoop(
       const root = toolContext?.workspaceRoot ?? process.cwd();
       const active = activeWorkspace(toolContext?.sessionId ?? "default", root);
       if (active !== root)
-        args[2] += `\n\n[ACTIVE WORKSPACE]\nWorking directory: ${active}\nResolve all file and shell operations inside this worktree. Session storage remains at its original location.`;
+        args[2] += `\n\n[ACTIVE WORKSPACE]\nWorking directory: ${active}\nResolve file and shell operations relative to this directory. Session storage remains at its original location.`;
       args[3] = activeSkillModel(skillSession, args[3], skillScope);
       const archiveEntries = collectToolResultArchives(args[0]);
       if (toolResultPreviews || archiveEntries.length)
@@ -305,6 +320,7 @@ export async function* agentLoop(
         if (args[1].some((tool) => tool.name === "workflow"))
           args[0] = annotateWorkflowRecovery(active, toolContext.sessionId, args[0]);
       }
+      args[0] = await prepareMultimodalMessages(args[0], args[3], args[4]);
       yield* callModel(...args);
     } catch (error) {
       yield {
@@ -319,7 +335,8 @@ export async function* agentLoop(
   // boundary 1:1. No-op when the caller passed no sessionId (tests).
   const openTurnBoundary = (msg: Message): void => {
     const sid = toolContext?.sessionId;
-    if (sid) beginUserTurn(sid, msg);
+    if (sid)
+      beginUserTurn(sid, msg, activeWorkspace(sid, toolContext?.workspaceRoot ?? process.cwd()));
   };
 
   // M4: synthetic injections (stop-hook errors, length continuations,
@@ -352,6 +369,7 @@ export async function* agentLoop(
     jobOwnerSessionId: toolContext?.jobOwnerSessionId,
     jobScope: toolContext?.jobScope,
     permissionMode: toolContext?.getPermissionMode?.() ?? toolContext?.permissionMode ?? "default",
+    readOnly: toolContext?.readOnly,
     getPermissionMode: toolContext?.getPermissionMode,
     setPermissionMode: toolContext?.setPermissionMode,
     get modelConfig() {
@@ -361,6 +379,7 @@ export async function* agentLoop(
       if (value) contextModel = value;
     },
     onSubAgentProgress: toolContext?.onSubAgentProgress,
+    agentBudget: toolContext?.agentBudget ?? new WorkerBudget(),
     askUserQuestion: toolContext?.askUserQuestion,
     // Without this passthrough the ExitPlanMode tool sees no approval channel
     // and silently degrades to a non-interactive mode switch — the plan
@@ -380,9 +399,15 @@ export async function* agentLoop(
     },
     askUser: toolContext?.askUser ?? askUser,
     abortSignal,
+    subagentRootSignal: toolContext?.subagentRootSignal ?? abortSignal,
     getParentMessages: () => messages.slice(),
     parentSystemPrompt: effectiveSystemPrompt,
     subagentDepth: toolContext?.subagentDepth,
+    interactiveSubagents: toolContext?.interactiveSubagents,
+    subagentExecution: worker,
+    subagentFork: toolContext?.subagentFork,
+    allowedSubagentTypes: toolContext?.allowedSubagentTypes,
+    getParentTools: () => parentTools,
     collapseStore,
   };
   const compactHistory = () =>
@@ -510,8 +535,9 @@ export async function* agentLoop(
     error,
   });
 
+  const discoveryQuery = latestUserText(messages);
   const prefetchPromise = options.prefetch
-    ? options.prefetch(latestUserText(messages)).catch(() => null)
+    ? options.prefetch(discoveryQuery).catch(() => null)
     : null;
   let prefetchInjected = false;
   let readyToolSummary: string | null = null;
@@ -536,9 +562,38 @@ export async function* agentLoop(
         return terminal("model_error", error);
       }
 
+      injectNotifications(
+        messages,
+        worker && (() => drainSubagentInbox(worker, false)),
+        state,
+        Number.POSITIVE_INFINITY,
+        noTurnBoundary,
+      );
+
       // === STEP 1: Context preparation pipeline (M31, kernel §6) ===
+      // Retain original user messages for checkpoints, rewind and fallback.
+      // The provider, context estimator and budget share cached conversions.
+      let rendered: Message[];
+      try {
+        rendered = await prepareMultimodalMessages(
+          messages,
+          activeSkillModel(skillSession, modelConfig, skillScope),
+          abortSignal,
+        );
+      } catch (error) {
+        if (!abortSignal?.aborted) throw error;
+        yield { type: "aborted", reason: abortSignal.reason };
+        return terminal(isInterrupt(abortSignal) ? "aborted_interrupt" : "aborted_streaming");
+      }
+      const converted = new Map<Message, Message>();
+      rendered.forEach((item, i) => {
+        const source = messages[i];
+        if (source && source !== item) converted.set(source, item);
+      });
+      const modelView = (msgs: Message[]) =>
+        converted.size ? msgs.map((m) => converted.get(m) ?? m) : msgs;
       const estTokens = (msgs: Message[]): number =>
-        estimateContextTokens(msgs, state.usageBaseline);
+        estimateContextTokens(modelView(msgs), state.usageBaseline);
       const collapsed = new Set<ToolResultMessage>();
       const archiveCompactedResults =
         options.archiveCompactedResults !== false &&
@@ -602,12 +657,7 @@ export async function* agentLoop(
             summary: "Context compressed",
             messages: Math.max(0, messagesBefore - messages.length),
           };
-          // (fallthrough keeps the original state/baseline logic below)
-          const newPromptTokens = estimateTokens(messages);
-          state = {
-            ...state,
-            usageBaseline: { promptTokens: newPromptTokens, messageCount: messages.length },
-          };
+          state = { ...state, usageBaseline: undefined };
         } catch (e) {
           // Compaction failure must NOT kill the session or proceed with a
           // half-destroyed history. Keep the original messages and continue: the
@@ -647,16 +697,21 @@ export async function* agentLoop(
       // mid-session.
       // MCP refresh updates the live array in place. Dispatch this response
       // against the definitions it saw, then advertise refreshed tools next time.
-      const requestTools = [...tools];
-      const advertisedTools = visibleTools(requestTools, baseContext.permissionPolicy);
+      const discovery = discoverTools(tools, baseContext.modelConfig ?? modelConfig, {
+        readOnly: baseContext.readOnly,
+        permissionPolicy: baseContext.permissionPolicy,
+        workspaceRoot: activeWorkspace(baseContext.sessionId, baseContext.workspaceRoot),
+        loaded: loadedMcpTools,
+        query: discoveryQuery,
+      });
+      const { requestTools, advertised: advertisedTools } = discovery;
+      parentTools = discovery.visible;
 
       if (prefetchPromise && !prefetchInjected) {
         prefetchInjected = true;
         const attachment = await prefetchPromise;
         if (attachment) {
-          // Append-only: the usage baseline survives — estimateContextTokens
-          // adds whatever was appended past baseline.messageCount, so dropping
-          // the baseline here would just force a full re-estimate for nothing.
+          // One-shot additions are reconciled against the previous request.
           const msg: Message = { role: "system", content: attachment };
           messages.push(msg);
           oneShotAttachments.push(msg);
@@ -680,7 +735,7 @@ export async function* agentLoop(
       const toolAnnouncements: Extract<LoopEvent, { type: "tool_use" }>[] = [];
       const attemptToolCallIds = new Set<string>();
       let usage: { input_tokens: number; output_tokens: number } | null = null;
-      const windowAtCall = messages.length;
+      const windowAtCall = modelView(messages.slice());
       let nextAction: "proceed" | "retry" | "abort" = "proceed";
       // M1: the recovery decision behind a retry, consumed at the retry
       // boundary to decide continuation-vs-regeneration.
@@ -692,7 +747,7 @@ export async function* agentLoop(
         queryDeadlineAt === undefined
           ? undefined
           : Math.max(0, Math.ceil((queryDeadlineAt - Date.now()) / 1000));
-      let requestSystemPrompt = effectiveSystemPrompt;
+      let requestSystemPrompt = renderToolDiscovery(effectiveSystemPrompt, discovery);
       const hasTurnLimit = Number.isFinite(maxTurns);
       const additionalDirectories = baseContext.allowedDirectories;
       const beforeStopReview =
@@ -714,7 +769,11 @@ export async function* agentLoop(
         // Retries reuse turnCount.
         const remaining = Math.ceil(maxTurns - turnCount);
         requestSystemPrompt += "\n\n[MODEL TURN BUDGET]\n";
-        if (remaining === 1) {
+        // Changing the system text invalidates the message prefix on each request.
+        // Typed workers get an exact countdown when they need to wrap up.
+        if (worker && !toolContext?.subagentFork && remaining > 3) {
+          requestSystemPrompt += `This invocation allows up to ${maxTurns} model turns. A countdown starts with 3 turns left.`;
+        } else if (remaining === 1) {
           requestSystemPrompt +=
             "1 model turn remains, including this turn. Report verified progress and any unfinished work. A tool call can still run, with no further model turn to review its result or give a final answer.";
         } else {
@@ -824,7 +883,7 @@ export async function* agentLoop(
                 totalTokens: state.totalTokens + usage.input_tokens + usage.output_tokens,
                 usageBaseline: event.usageIncomplete
                   ? undefined
-                  : { promptTokens, messageCount: windowAtCall },
+                  : { promptTokens, prefix: windowAtCall },
                 budget: recordOutput(state.budget, lastTurnOutput),
                 // Top10 follow-up E4: a SUCCESSFUL call proves the provider is
                 // serving us again — clear the rate-limit/transient budgets so
@@ -1022,8 +1081,12 @@ export async function* agentLoop(
               ) {
                 const next = fallbacks[state.fallbackIndex]!;
                 const prev = modelConfig.model;
-                state = { ...state, fallbackIndex: state.fallbackIndex + 1 };
-                modelConfig = { ...modelConfig, model: next };
+                state = {
+                  ...state,
+                  usageBaseline: undefined,
+                  fallbackIndex: state.fallbackIndex + 1,
+                };
+                modelConfig = forModel(modelConfig, next);
                 // Top10 follow-up E5: keep the shared tool context in sync —
                 // sub-agents (Task/Team) read baseContext.modelConfig at spawn
                 // time and would otherwise keep using the abandoned model.
@@ -1069,9 +1132,7 @@ export async function* agentLoop(
       // dispatch permanently lost the prefetch/summary content (a single 429
       // on the first call was enough; the re-inject guards above keep the
       // surviving attachment from being duplicated). Removal by identity;
-      // system attachments carry no tool-pairing obligations. If messages
-      // shrank below the usage baseline's window, estimateContextTokens falls
-      // back to a full re-estimate — correct, just unoptimized for one turn.
+      // system attachments carry no tool-pairing obligations.
       // compact_and_retry replaces the whole messages array, so this identity
       // removal simply no-ops there; whatever the compaction kept lives on
       // inside the new history.
@@ -1302,6 +1363,25 @@ export async function* agentLoop(
         }
         state = { ...state, budget: decision.state };
 
+        const readyNotifications =
+          state.notificationContinuations < MAX_NOTIFICATION_CONTINUATIONS
+            ? (drainNotifications?.() ?? [])
+            : [];
+        if (
+          waitForBackground &&
+          readyNotifications.length === 0 &&
+          !worker?.notifications.length &&
+          !worker?.messages.length &&
+          turnCount + 1 < maxTurns &&
+          state.notificationContinuations < MAX_NOTIFICATION_CONTINUATIONS
+        ) {
+          await waitForBackground();
+          if (abortSignal?.aborted) {
+            yield { type: "aborted", reason: abortSignal.reason };
+            return terminal(isInterrupt(abortSignal) ? "aborted_interrupt" : "aborted_streaming");
+          }
+        }
+
         // M41: deliver pending background completion notifications before the
         // turn ends. A notification-driven continuation extends the turn (the
         // model can act on the completion right away) but is budgeted — a
@@ -1310,7 +1390,7 @@ export async function* agentLoop(
         if (
           injectNotifications(
             messages,
-            drainNotifications,
+            readyNotifications.length ? () => readyNotifications : drainNotifications,
             state,
             MAX_NOTIFICATION_CONTINUATIONS,
             noTurnBoundary,
@@ -1395,6 +1475,20 @@ export async function* agentLoop(
           };
           return terminal("max_turns");
         }
+        if (
+          turnCount + 1 < maxTurns &&
+          injectNotifications(
+            messages,
+            worker && (() => drainSubagentInbox(worker, true)),
+            state,
+            Number.POSITIVE_INFINITY,
+            noTurnBoundary,
+          )
+        ) {
+          state = { ...state, turnCount: turnCount + 1, transition: { reason: "model_retry" } };
+          continue;
+        }
+        if (worker) worker.accepting = false;
         yield {
           type: "done",
           finishReason: "end_turn",
@@ -1443,7 +1537,7 @@ export async function* agentLoop(
       if (saveProgress) {
         for (const call of toolCalls) {
           const name = canonicalToolKey(call.function.name);
-          if (name === "agent" || name === "task" || name === "workflow")
+          if (name === "agent" || name === "workflow")
             delegationInvocations.set(call, randomUUID());
         }
       }
@@ -1620,19 +1714,24 @@ export async function* agentLoop(
         }
       }
 
-      // Tool results may carry images. Synthetic attachment — no boundary.
-      const images = toolResults.flatMap((r) => r.result?.images ?? []);
-      if (images.length > 0) {
-        const imageMsg: Message = {
-          role: "user",
-          synthetic: true,
-          content: [
-            { type: "text", text: "Attached image(s) from the tool result above:" },
-            ...images,
-          ],
-        };
-        messages.push(imageMsg);
+      // Associate each attachment with its tool call, especially for parallel reads.
+      // One synthetic message keeps the tool-use/result batch contiguous.
+      const media: ContentBlock[] = [];
+      for (const [index, entry] of toolResults.entries()) {
+        if (entry.isError || entry.result?.error) continue;
+        if (canonicalToolKey(entry.toolName) === "tool_search") {
+          for (const name of entry.result?.metadata?.matchedMcpTools ?? [])
+            loadedMcpTools.add(name);
+        }
+        const parts = [...(entry.result?.images ?? []), ...(entry.result?.audio ?? [])];
+        if (!parts.length) continue;
+        const call = toolCalls[index];
+        media.push(
+          { type: "text", text: `Attachments from ${call.function.name} (tool call ${call.id}):` },
+          ...parts,
+        );
       }
+      if (media.length) messages.push({ role: "user", synthetic: true, content: media });
 
       yield { type: "tool_results", results: toolResults };
       await injectQueuedInput(messages, drainQueuedInput, openTurnBoundary);
@@ -1678,11 +1777,17 @@ export async function* agentLoop(
  * Estimate the prepared context's token count (M31).
  */
 function estimateContextTokens(messages: Message[], baseline: LoopState["usageBaseline"]): number {
-  if (baseline && messages.length >= baseline.messageCount) {
-    const appended = messages.slice(baseline.messageCount);
-    return baseline.promptTokens + estimateTokens(appended);
-  }
-  return estimateTokens(messages);
+  if (!baseline) return estimateTokens(messages);
+  // Cheap compaction replaces messages without changing the array length.
+  // Reprice only the changed suffix, retaining provider-reported overhead
+  // (system, tool definitions and the untouched prefix).
+  let common = 0;
+  while (common < baseline.prefix.length && baseline.prefix[common] === messages[common]) common++;
+  const retained = Math.max(
+    0,
+    baseline.promptTokens - estimateTokens(baseline.prefix.slice(common)),
+  );
+  return retained + estimateTokens(messages.slice(common));
 }
 
 // --- Helper Utilities ---

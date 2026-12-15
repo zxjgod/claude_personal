@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { agentLoop } from "../agent-loop.js";
+import { SHARED_AGENT_LIMIT, WorkerBudget } from "../delegation-budget.js";
 import { runForkSkill } from "../skills/forkSkill.js";
 import { consumeSubagentLoop } from "../subagent-outcome.js";
 import { registerSubagentType, setCoreToolsForSubagents } from "../subagents.js";
@@ -11,6 +12,7 @@ import { createAgents, getAgent, resetTeams, runAgentTurn } from "../team.js";
 import { SendMessageTool } from "../tools/breadth/team.js";
 import { AgentTool } from "../tools/extended/agent.js";
 import { TaskTool } from "../tools/extended/task.js";
+import { WorkflowTool } from "../tools/extended/workflow.js";
 import { drainNotifications, resetNotifications } from "../tools/notifications.js";
 import { buildTool } from "../tools/registry.js";
 import type { Message, ModelCaller, ModelConfig, ToolContext, ToolResult } from "../types.js";
@@ -158,6 +160,55 @@ it.each(runners)("%s preserves a genuinely successful report", async (_name, run
   const result = await run(context());
   expect(result.error).toBeUndefined();
   expect(result.content).toContain("verified findings");
+});
+
+it("Team, Workflow and fork skills spend the same allowance and observe each call once", async () => {
+  const ctx = context();
+  ctx.agentBudget = new WorkerBudget({ CCR_AGENT_MAX_CALLS: "3" });
+  const observe = vi.fn();
+  ctx.modelConfig.onModelUsage = observe;
+  const workers = runners.filter(([name]) => ["Team", "Workflow", "Fork Skill"].includes(name));
+  for (const [, run] of workers) {
+    expect((await run(ctx)).content).toContain("verified findings");
+  }
+  expect(ctx.agentBudget.remaining()).toEqual({ remainingCalls: 0 });
+  for (const [, run] of workers) {
+    expect((await run(ctx)).error).toContain(SHARED_AGENT_LIMIT);
+  }
+  expect(observe).toHaveBeenCalledTimes(3);
+});
+
+it.each(
+  runners.filter(([name]) => ["Team", "Fork Skill"].includes(name)),
+)("%s keeps partial findings when its next request exceeds the shared budget", async (_name, run) => {
+  state.mode = "budget";
+  const ctx = context();
+  ctx.agentBudget = new WorkerBudget({ CCR_AGENT_MAX_CALLS: "1" });
+  const result = await run(ctx);
+  expect(result.content).toContain("partial findings");
+  expect(result.error).toContain(SHARED_AGENT_LIMIT);
+  expect(result.metadata).toMatchObject({ incomplete: true, budgetExhausted: true });
+  expect(result.metadata?.timedOut).not.toBe(true);
+});
+
+it("Workflow retains potential tool effects but clears rejected first calls for retry", async () => {
+  const ctx = context();
+  const plan = JSON.stringify({ steps: [{ agent: "Read evidence" }] });
+  ctx.agentBudget = new WorkerBudget({ CCR_AGENT_MAX_TOKENS: "1" });
+  const rejected = await WorkflowTool.call({ plan }, ctx);
+  expect(rejected.content).toContain(SHARED_AGENT_LIMIT);
+  expect(rejected.metadata).toMatchObject({ incomplete: true, budgetExhausted: true });
+  expect(rejected.metadata?.timedOut).not.toBe(true);
+  expect(rejected.metadata?.unconfirmedWorkers).toBeUndefined();
+  state.mode = "budget";
+  ctx.agentBudget = new WorkerBudget({ CCR_AGENT_MAX_CALLS: "1" });
+  const partial = await WorkflowTool.call(
+    { resumeFromRunId: rejected.metadata?.checkpointId },
+    ctx,
+  );
+  expect(partial.content).toContain("partial findings");
+  expect(partial.metadata?.unconfirmedWorkers).toHaveLength(1);
+  expect(partial.metadata?.budgetExhausted).toBe(true);
 });
 
 it.each(runners)("%s returns both halves of a continued worker report", async (_name, run) => {

@@ -37,6 +37,8 @@
 多行编辑可用 Ctrl+J。长状态与历史可以滚动查看。
 命令行接口继续支持 `/loop <task>`、`/loop status`、`/loop pause`、`/loop pause now`、`/loop resume`、`/loop stop`、`/loop history`。
 
+控制指令需要完整匹配。例如 `/loop stop` 会停止循环，`/loop stop flaky builds` 会启动名为 `stop flaky builds` 的任务。如果任务名恰好是控制词，可输入 `/loop start stop` 或在菜单中选择“开始”后填写任务。
+
 ## Scheduling And Verification
 
 Fixed 在当前轮结束后等待配置的 Interval。Adaptive 允许模型通过 ScheduleWakeup 建议更长的等待时间，

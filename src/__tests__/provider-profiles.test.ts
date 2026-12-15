@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createModelCaller } from "../llm-adapter.js";
+import { supportsAudioInput, supportsImageInput } from "../multimodal.js";
 import {
   applyProfile,
   findProfile,
@@ -18,6 +19,37 @@ import {
 import type { ModelConfig } from "../types.js";
 
 let ws: string;
+
+it("scopes input overrides to the selected deployment and retains explicit global preferences", () => {
+  const config = baseConfig({
+    options: { effort: "high", supportsImages: true, supportsAudio: true },
+  });
+  applyProfile(config, {
+    name: "text",
+    provider: "deepseek",
+    apiKey: "test",
+    model: "deepseek-chat",
+  });
+  expect(supportsImageInput(config)).toBe(false);
+  expect(supportsAudioInput(config)).toBe(false);
+  expect(config.options?.effort).toBe("high");
+  writeProfiles(
+    JSON.stringify({
+      profiles: [{ name: "voice", model: "private", supportsAudio: true, supportsImages: false }],
+    }),
+  );
+  const profile = loadProviderProfiles(ws)[0];
+  if (!profile) throw new Error("missing profile");
+  applyProfile(config, profile);
+  expect(supportsImageInput(config)).toBe(false);
+  expect(supportsAudioInput(config)).toBe(true);
+  applyProfile(config, { name: "other", model: "new-model" });
+  expect(supportsAudioInput(config)).toBe(false);
+  expect(supportsImageInput(config)).toBe(true);
+  config.options = { ...config.options, globalSupportsImages: false };
+  applyProfile(config, { name: "vision", model: "gpt-4o", supportsImages: true });
+  expect(supportsImageInput(config)).toBe(false);
+});
 
 beforeEach(() => {
   ws = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-providers-"));

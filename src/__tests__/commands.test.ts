@@ -44,6 +44,16 @@ afterEach(() => {
 });
 
 describe("handleSlashCommand", () => {
+  it("/status lists the workspace and its additional directories", async () => {
+    const ctx = makeCtx([]);
+    ctx.allowedDirectories = ["/shared/library", "/shared/fixtures"];
+    await handleSlashCommand("/status", ctx);
+    const output = vi.mocked(console.log).mock.calls.flat().join("\n");
+    expect(output).toContain(ctx.workspaceRoot);
+    expect(output).toContain("/shared/library");
+    expect(output).toContain("/shared/fixtures");
+  });
+
   it("/cd clears a remembered shell directory only when the workspace change succeeds", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-cd-"));
     const ctx = makeCtx([]);
@@ -128,12 +138,12 @@ describe("handleSlashCommand", () => {
     expect(r.handled).toBe(true);
   });
 
-  it("/tokens on/off toggles token display", async () => {
+  it("/cost tokens on/off toggles token display", async () => {
     const ctx = makeCtx([]);
     ctx.ui = { showTokens: false, verbose: false };
-    await handleSlashCommand("/tokens on", ctx);
+    await handleSlashCommand("/cost tokens on", ctx);
     expect(ctx.ui.showTokens).toBe(true);
-    await handleSlashCommand("/tokens off", ctx);
+    await handleSlashCommand("/cost tokens off", ctx);
     expect(ctx.ui.showTokens).toBe(false);
   });
 
@@ -340,12 +350,20 @@ describe("handleSlashCommand", () => {
     expect(out).toContain("Context Usage");
   });
 
-  it("/config shows runtime config", async () => {
+  it("/status includes the active runtime configuration", async () => {
     const ctx = makeCtx([]);
-    const r = await handleSlashCommand("/config", ctx);
+    Object.assign(ctx.modelConfig, {
+      baseURL: "https://relay.example/v1",
+      maxTokens: 1234,
+      temperature: 0.2,
+    });
+    const r = await handleSlashCommand("/status", ctx);
     expect(r.handled).toBe(true);
     const out = (console.log as any).mock.calls.flat().join("\n");
     expect(out).toContain("gpt-4o");
+    expect(out).toContain("https://relay.example/v1");
+    expect(out).toMatch(/Max tokens:\s+1234/);
+    expect(out).toMatch(/Temperature:\s+0\.2/);
   });
 
   it("/effort with no args shows the slider and default tier", async () => {
@@ -567,7 +585,7 @@ describe("handleSlashCommand", () => {
     });
   });
 
-  // ---- M18 new commands: /branch /fork /review /recap /share /rewind /onboarding ----
+  // ---- Conversation commands: /branch /review /export /rewind ----
 
   describe("/rewind (M18.6)", () => {
     function ctxWith(messages: Message[]): CommandContext {
@@ -679,69 +697,25 @@ describe("handleSlashCommand", () => {
       expect(r.prompt).toContain("mutations to caller-owned objects");
       expect(r.prompt).toContain("Read what the tests actually assert");
     });
-
-    it("/recap returns a prompt referencing the change list", async () => {
-      resetChangeTracker();
-      const ctx = makeCtx([
-        { role: "user", content: [{ type: "text", text: "hi" }] },
-        { role: "assistant", content: "hello", tool_calls: [] },
-      ]);
-      const r = await handleSlashCommand("/recap", ctx);
-      expect(r.handled).toBe(true);
-      expect(r.prompt).toBeTruthy();
-      expect(r.prompt).toContain("no files changed");
-    });
-
-    it("/onboarding injects a prompt only when gaps exist", async () => {
-      // Empty workspace in /tmp has no .env / no CLAUDE.md → gaps → prompt.
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-onboard-"));
-      try {
-        const ctx = makeCtx([]);
-        ctx.workspaceRoot = dir;
-        const r = await handleSlashCommand("/onboarding", ctx);
-        expect(r.handled).toBe(true);
-        expect(r.prompt).toBeTruthy();
-        expect(r.prompt).toContain("onboarding");
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    });
-
-    it("/fork returns a prompt that seeds a sub-agent", async () => {
-      const ctx = makeCtx([
-        { role: "user", content: [{ type: "text", text: "do X" }] },
-        { role: "assistant", content: "ok", tool_calls: [] },
-      ]);
-      const r = await handleSlashCommand("/fork", ctx);
-      expect(r.handled).toBe(true);
-      expect(r.prompt).toContain("task tool");
-      expect(r.prompt).toContain("do X");
-    });
-
-    it("/fork refuses on an empty conversation", async () => {
-      const ctx = makeCtx([]);
-      const r = await handleSlashCommand("/fork", ctx);
-      expect(r.handled).toBe(true);
-      expect(r.prompt).toBeUndefined();
-    });
   });
 
-  describe("/share (M18.5)", () => {
-    it("renders a compact shareable transcript to stdout when no path given", async () => {
+  describe("/export --brief", () => {
+    it("prints a compact transcript when --print is specified", async () => {
       const ctx = makeCtx([
         { role: "user", content: [{ type: "text", text: "hello world" }] },
+        { role: "tool", content: "raw tool output", name: "read", tool_call_id: "read-1" },
         { role: "assistant", content: "hi there", tool_calls: [] },
       ]);
-      const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-      try {
-        await handleSlashCommand("/share", ctx);
-        const out = writeSpy.mock.calls.map((c) => String(c[0])).join("");
-        expect(out).toContain("hello world");
-        expect(out).toContain("hi there");
-        expect(out).toContain("Assistant:");
-      } finally {
-        writeSpy.mockRestore();
-      }
+      await handleSlashCommand("/export --brief --print", ctx);
+      const out = vi.mocked(console.log).mock.calls.flat().join("\n");
+      expect(out).toContain("hello world");
+      expect(out).toContain("hi there");
+      expect(out).toContain("Assistant:");
+      expect(out).not.toContain("raw tool output");
+
+      vi.mocked(console.log).mockClear();
+      await handleSlashCommand("/export --print", ctx);
+      expect(vi.mocked(console.log).mock.calls.flat().join("\n")).toContain("raw tool output");
     });
 
     it("writes a markdown file when a path is given", async () => {
@@ -753,7 +727,7 @@ describe("handleSlashCommand", () => {
         ]);
         ctx.workspaceRoot = dir;
         const target = path.join(dir, "out.md");
-        await handleSlashCommand(`/share ${target}`, ctx);
+        await handleSlashCommand(`/export --brief ${target}`, ctx);
         const content = fs.readFileSync(target, "utf-8");
         expect(content).toContain("ping");
         expect(content).toContain("pong");

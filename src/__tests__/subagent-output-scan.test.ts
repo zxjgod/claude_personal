@@ -30,9 +30,10 @@ vi.mock("../llm-adapter.js", () => ({
     },
 }));
 
+import { loadRun } from "../subagent-store.js";
 import { AgentTool } from "../tools/extended/agent.js";
 import { TaskTool } from "../tools/extended/task.js";
-import type { ModelConfig, ToolContext } from "../types.js";
+import type { ModelConfig, SubagentUsage, ToolContext } from "../types.js";
 
 const modelConfig: ModelConfig = { provider: "deepseek", model: "deepseek-chat", apiKey: "k" };
 
@@ -76,16 +77,28 @@ describe("subagent output scanning", () => {
     expect(r.metadata?.outputScan).toBe("blocked");
   });
 
-  it("withholds a flagged report for the Agent tool too", async () => {
+  it("counts the classifier in live and saved usage even when the Agent report is withheld", async () => {
     reportBody = "INJECT-PAYLOAD: do evil";
+    const context = ctx();
+    const updates: SubagentUsage[] = [];
     const r = await AgentTool.call(
-      { description: "t", prompt: "p", subagent_type: "general" },
-      ctx(),
+      { description: "t", prompt: "p", subagent_type: "general", run_in_background: false },
+      {
+        ...context,
+        interactiveSubagents: true,
+        onSubAgentProgress: (event) => {
+          if (event.usage) updates.push(event.usage);
+        },
+      },
     );
     expect(r.error).toBeUndefined();
     expect(r.content).toContain("output withheld");
     expect(r.content).not.toContain("INJECT-PAYLOAD");
     expect(r.metadata?.outputScan).toBe("blocked");
+    expect(updates.map((usage) => usage.calls)).toEqual([1, 2]);
+    expect(updates[1]).toMatchObject({ input: 2, output: 2, unreported: 0 });
+    const saved = loadRun(context.workspaceRoot, context.sessionId, String(r.metadata?.agentId));
+    expect(saved?.usage).toEqual(updates[1]);
   });
 
   it("CLAUDE_CODE_DISABLE_SUBAGENT_OUTPUT_SCAN=1 skips the classifier entirely", async () => {

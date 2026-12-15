@@ -50,6 +50,20 @@ describe("managed /loop commands", () => {
     expect(currentLoop(ctx)?.status).toBe("waiting");
     expect(listWakeupJobs()).toEqual([]);
   });
+  it.each([
+    ["stop flaky builds", "stop flaky builds"],
+    ["pause now and investigate failures", "pause now and investigate failures"],
+    ["resume testing", "resume testing"],
+    ["status report", "status report"],
+    ["history of recent failures", "history of recent failures"],
+    ["start stop", "stop"],
+  ])("starts the intended task for /loop %s", async (args, objective) => {
+    const wakeup = scheduleWakeup(180, "unrelated", "test", ctx);
+    const result = await loopCommand.run(args, ctx);
+    expect(result?.prompt).toContain(objective);
+    expect(currentLoop(ctx)?.objective).toBe(objective);
+    expect(listWakeupJobs(ctx).map((job) => job.id)).toEqual([wakeup.id]);
+  });
   it("supports status, pause and resume without resetting state", async () => {
     await loopCommand.run("work", ctx);
     await loopCommand.run("pause", ctx);

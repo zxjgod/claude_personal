@@ -7,6 +7,7 @@
 // ============================================================
 
 import chalk from "chalk";
+import { terminalColors } from "../tui/theme.js";
 import type { Message } from "../types.js";
 import { writeClipboardText } from "../utils/clipboard-text.js";
 import type { CommandResult, SlashCommand } from "./types.js";
@@ -40,7 +41,7 @@ export const copyCommand: SlashCommand = {
     const ok = await writeClipboardText(text);
     if (!ok) {
       console.log(
-        chalk.yellow(
+        terminalColors.warning(
           "  Could not reach the system clipboard (needs clip / pbcopy / wl-copy or xclip).",
         ),
       );

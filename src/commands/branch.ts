@@ -10,6 +10,7 @@
 // ============================================================
 import chalk from "chalk";
 import { forkCheckpoints, resetCheckpoints, turnOfMessage } from "../checkpoint.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const branchCommand: SlashCommand = {
@@ -17,11 +18,11 @@ export const branchCommand: SlashCommand = {
   description: "Fork the conversation into a new session at this point",
   run: async (_args, ctx): Promise<undefined> => {
     if (!ctx.persistence) {
-      console.log(chalk.yellow("  Session persistence is not available; cannot branch."));
+      console.log(terminalColors.warning("  Session persistence is not available; cannot branch."));
       return;
     }
     if (ctx.messages.length === 0) {
-      console.log(chalk.yellow("  Nothing to branch — the conversation is empty."));
+      console.log(terminalColors.warning("  Nothing to branch — the conversation is empty."));
       return;
     }
 
@@ -50,7 +51,9 @@ export const branchCommand: SlashCommand = {
     }
 
     console.log(chalk.gray(`  Branched ${ctx.messages.length} messages into a new session.`));
-    console.log(chalk.gray(`  New session: ${chalk.cyan(newId.slice(0, 8) + "...")}`));
+    console.log(
+      chalk.gray(`  New session: ${terminalColors.highlight(newId.slice(0, 8) + "...")}`),
+    );
     console.log(chalk.gray(`  Resume it with: /resume ${newId.slice(0, 8)}`));
     console.log(chalk.gray("  (The current session is unchanged.)"));
   },

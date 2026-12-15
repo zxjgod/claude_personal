@@ -20,47 +20,12 @@
 import { Box, Text, useInput } from "ink";
 import { useRef, useState } from "react";
 import { t } from "./i18n.js";
+import { customShortcutHelp, shortcutHelp } from "./keybindings/help.js";
 import { wrapVisualLines } from "./live-window.js";
-import { EXIT_DOUBLE_PRESS_MS, PERMISSION_MODE_CYCLE } from "./store.js";
+import { PERMISSION_MODE_CYCLE } from "./store.js";
 import { padAligned, visualWidth } from "./terminal-width.js";
 import { palette } from "./theme.js";
 import { useTerminalSize } from "./useTerminalSize.js";
-
-/** Interpolation values for the description — keeps copy that quotes a
- *  constant (the 800ms exit window) tied to the constant itself. */
-type Shortcut = { keys: string; descKey: string; descParams?: Record<string, string | number> };
-
-/** Only shortcuts that are actually wired — see invariant 1 above. */
-const SHORTCUTS: Shortcut[] = [
-  { keys: "Shift+Tab / Alt+M", descKey: "ui.help.shortcut.modeCycle" },
-  { keys: "Esc / Ctrl+C", descKey: "ui.help.shortcut.interrupt" },
-  {
-    keys: "Ctrl+D",
-    descKey: "ui.help.shortcut.exit",
-    descParams: { ms: EXIT_DOUBLE_PRESS_MS },
-  },
-  { keys: "Esc Esc", descKey: "ui.help.shortcut.rewind" },
-  { keys: "Ctrl+O", descKey: "ui.help.shortcut.verbose" },
-  { keys: "Ctrl+R", descKey: "ui.help.shortcut.history" },
-  { keys: "Ctrl+S", descKey: "ui.help.shortcut.stash" },
-  { keys: "Ctrl+G", descKey: "ui.help.shortcut.editor" },
-  { keys: "Ctrl+T", descKey: "ui.help.shortcut.todos" },
-  { keys: "Ctrl+L", descKey: "ui.help.shortcut.clear" },
-  { keys: "Alt+P / Alt+T", descKey: "ui.help.shortcut.model" },
-  { keys: "!", descKey: "ui.help.shortcut.bash" },
-  { keys: "#", descKey: "ui.help.shortcut.memory" },
-  { keys: "Ctrl/Alt+V", descKey: "ui.help.shortcut.image" },
-  { keys: "?", descKey: "ui.help.shortcut.help" },
-  { keys: "/", descKey: "ui.help.shortcut.slash" },
-  { keys: "@path", descKey: "ui.help.shortcut.at" },
-  { keys: "↑ / ↓", descKey: "ui.help.shortcut.arrows" },
-  { keys: "Ctrl+← / Ctrl+→", descKey: "ui.help.shortcut.word" },
-  { keys: "PgUp", descKey: "ui.help.shortcut.pgup" },
-  { keys: "/ n N { }", descKey: "ui.help.shortcut.viewerKeys" },
-  { keys: "v", descKey: "ui.help.shortcut.viewerEditor" },
-  { keys: "PgUp/PgDn · Ctrl+B/F", descKey: "ui.help.shortcut.fsScroll" },
-  { keys: "Ctrl+End / G", descKey: "ui.help.shortcut.fsBottom" },
-];
 
 /** Mode display name (the identifier users pass to /mode) → its description. */
 const MODE_DESC_KEYS: Record<string, string> = {
@@ -70,10 +35,6 @@ const MODE_DESC_KEYS: Record<string, string> = {
   bypassPermissions: "ui.help.mode.bypassPermissions",
 };
 
-/** Widest key label, so the description column starts at the same x on every
- *  row regardless of which shortcuts are currently listed. */
-const KEY_COL = Math.max(...SHORTCUTS.map((s) => visualWidth(s.keys))) + 3;
-
 export interface HelpLine {
   label: string;
   description: string;
@@ -82,8 +43,14 @@ export interface HelpLine {
 }
 
 /** Explicit display rows keep columns aligned and make every wrapped line scrollable. */
-export function helpLines(contentWidth: number, currentMode: string): HelpLine[] {
-  const labelWidth = Math.min(KEY_COL, Math.max(8, Math.floor(contentWidth * 0.45)));
+export function helpLines(
+  contentWidth: number,
+  currentMode: string,
+  overrides: Array<[string, string]> = [],
+): HelpLine[] {
+  const shortcuts = shortcutHelp();
+  const keyCol = Math.max(...[...shortcuts, ...overrides].map(([key]) => visualWidth(key))) + 3;
+  const labelWidth = Math.min(keyCol, Math.max(8, Math.floor(contentWidth * 0.45)));
   const descriptionWidth = Math.max(1, contentWidth - labelWidth - 2);
   const lines: HelpLine[] = [];
   const heading = (key: string) => {
@@ -105,8 +72,14 @@ export function helpLines(contentWidth: number, currentMode: string): HelpLine[]
   };
   const spacer = () => lines.push({ label: "", description: "", color: palette.secondary });
   heading("ui.help.section.shortcuts");
-  for (const shortcut of SHORTCUTS) {
-    row(`  ${shortcut.keys}`, t(shortcut.descKey, shortcut.descParams), palette.promptAccent);
+  for (const [keys, description] of shortcuts) {
+    row(`  ${keys}`, description, palette.promptAccent);
+  }
+  if (overrides.length > 0) {
+    spacer();
+    heading("ui.help.section.custom");
+    for (const [keys, description] of overrides)
+      row(`  ${keys}`, description, palette.promptAccent);
   }
   spacer();
   heading("ui.help.section.modes");
@@ -131,7 +104,8 @@ export function HelpPanel({
 }) {
   const { columns, rows } = useTerminalSize();
   const width = Math.max(16, Math.min(columns - 2, 140));
-  const lines = helpLines(width - 4, currentMode);
+  const [overrides] = useState(customShortcutHelp);
+  const lines = helpLines(width - 4, currentMode, overrides);
   const visibleRows = Math.min(lines.length, Math.max(1, (maxHeight ?? rows - 4) - 6));
   const maxOffset = Math.max(0, lines.length - visibleRows);
   const [offset, setOffset] = useState(0);

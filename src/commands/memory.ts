@@ -7,8 +7,11 @@ import {
   extractMemoriesHeuristic,
   extractMemoriesWithModel,
   MemoryStore,
+  projectMemoryTurns,
 } from "../memory-extract.js";
+import { memoryProjectId } from "../project-memory.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const memoryCommand: SlashCommand = {
@@ -23,7 +26,7 @@ export const memoryCommand: SlashCommand = {
     if (trimmed.toLowerCase().startsWith("add ")) {
       const note = trimmed.slice(4).trim();
       if (!note) {
-        console.log(chalk.yellow("  Usage: /memory add <text>"));
+        console.log(terminalColors.warning("  Usage: /memory add <text>"));
         return;
       }
       try {
@@ -45,7 +48,7 @@ export const memoryCommand: SlashCommand = {
     if (trimmed.toLowerCase().startsWith("save ")) {
       const note = trimmed.slice(5).trim();
       if (!note) {
-        console.log(chalk.yellow("  Usage: /memory save <text>"));
+        console.log(terminalColors.warning("  Usage: /memory save <text>"));
         return;
       }
       const store = new MemoryStore(ctx.workspaceRoot);
@@ -68,12 +71,21 @@ export const memoryCommand: SlashCommand = {
       const useModel = /(^|\s)--model(\s|$)/i.test(trimmed);
       const run = async (): Promise<void> => {
         const store = new MemoryStore(ctx.workspaceRoot);
-        const candidates = extractMemoriesHeuristic(ctx.messages, listChanges(ctx.sessionId));
-        if (useModel) {
+        const groups = projectMemoryTurns(ctx.messages);
+        // An explicit extract still works on an entirely legacy transcript.
+        const messages = groups.size
+          ? (groups.get(memoryProjectId(ctx.workspaceRoot)) ?? [])
+          : ctx.messages;
+        // Tracked change names are relative, without project attribution.
+        const candidates = extractMemoriesHeuristic(
+          messages,
+          groups.size > 1 || !messages.length ? [] : listChanges(ctx.sessionId),
+        );
+        if (useModel && messages.length) {
           const fast = ctx.fastModelFactory?.() ?? null;
           candidates.push(
             ...(await extractMemoriesWithModel(
-              ctx.messages,
+              messages,
               fast?.callModel ?? ctx.callModel,
               fast?.modelConfig ?? ctx.modelConfig,
             )),
@@ -110,7 +122,7 @@ export const memoryCommand: SlashCommand = {
         const tag = m.tags?.length
           ? chalk.gray(` [${m.tags.map(sanitizeTerminalText).join(",")}]`)
           : "";
-        console.log(`    ${chalk.cyan("•")} ${sanitizeTerminalText(m.text)}${tag}`);
+        console.log(`    ${terminalColors.highlight("•")} ${sanitizeTerminalText(m.text)}${tag}`);
       }
       console.log(chalk.gray("  (Use /memory extract to capture more from this session.)"));
     }

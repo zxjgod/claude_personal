@@ -36,6 +36,36 @@ function escFlush(): Promise<void> {
 }
 
 describe("InputBox slash-command submit", () => {
+  it.each([
+    [["/mode", ENTER], "/mode"],
+    [["/MODE", ARROW_DOWN, ENTER], "/model"],
+    [["/mo", ARROW_DOWN, "de", ENTER], "/mode"],
+    [["/bui", ENTER], "/BuildAPI"],
+    [["/exit", ENTER], "/exit"],
+    [["/exit-", ENTER], "/exit-report"],
+    [["/model --profile", "\t", ENTER], "/model --profile"],
+    [["/model @sr", "\t", ENTER], "/model @src/index.ts "],
+  ] as const)("completes the command or file at the prompt for %j", async (keys, expected) => {
+    const catalog = [
+      ...commands,
+      { name: "mode", description: "Change permissions" },
+      { name: "BuildAPI", description: "Custom command" },
+      { name: "exit-report", description: "Custom report" },
+    ];
+    const onSubmit = vi.fn();
+    const { stdin } = render(
+      <InputBox
+        commands={catalog}
+        disabled={false}
+        onSubmit={onSubmit}
+        completeFiles={() => ["src/index.ts"]}
+      />,
+    );
+    await flush();
+    for (const key of keys) stdin.write(key);
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expected));
+  });
+
   it("submits the highlighted command when Enter is pressed after '/'", async () => {
     const onSubmit = vi.fn();
     const { stdin } = render(<InputBox commands={commands} disabled={false} onSubmit={onSubmit} />);
@@ -501,6 +531,28 @@ describe("InputBox line editing shortcuts (M41)", () => {
 // P2-10: "@" file completion — dropdown at the cursor's '@'-word, Tab inserts.
 describe("InputBox @ file completion (P2-10)", () => {
   const files = ["src/tui/App.tsx", "src/util.ts"];
+
+  it("completes a quoted Unicode path with spaces and preserves surrounding text", async () => {
+    const onSubmit = vi.fn();
+    const { stdin, lastFrame, unmount } = render(
+      <InputBox
+        commands={commands}
+        disabled={false}
+        onSubmit={onSubmit}
+        completeFiles={(query) => (query === "设计 图" ? ["图集/设计 图.png"] : [])}
+      />,
+    );
+    try {
+      await flush();
+      stdin.write('查看 @"设计 图');
+      await vi.waitFor(() => expect(lastFrame()).toContain('@"图集/设计 图.png"'));
+      stdin.write("\t");
+      stdin.write(ENTER);
+      await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledWith('查看 @"图集/设计 图.png" '));
+    } finally {
+      unmount();
+    }
+  });
 
   it("opens local file suggestions on @ alone and inserts a selected file with Tab", async () => {
     const onSubmit = vi.fn();

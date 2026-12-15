@@ -26,11 +26,12 @@ vi.mock("../llm-adapter.js", () => ({
     },
 }));
 
+import { agentLoop } from "../agent-loop.js";
 import { formatSystemForAnthropic } from "../anthropic-adapter.js";
 import { DYNAMIC_BOUNDARY } from "../system-prompt.js";
 import { AgentTool } from "../tools/extended/agent.js";
 import { TaskTool } from "../tools/extended/task.js";
-import type { Message, ModelConfig, ToolContext, UserMessage } from "../types.js";
+import type { Message, ModelCaller, ModelConfig, ToolContext, UserMessage } from "../types.js";
 
 const modelConfig: ModelConfig = { provider: "deepseek", model: "deepseek-chat", apiKey: "k" };
 
@@ -53,6 +54,58 @@ function forkCtx(overrides: Partial<ToolContext> = {}): ToolContext {
 
 beforeEach(() => {
   captured.length = 0;
+});
+
+it.each([
+  false,
+  true,
+])("fork gets the completed parent prefix before a mixed tool batch (background %s)", async (background) => {
+  const history: Message[] = [
+    ...PARENT_HISTORY,
+    { role: "user", content: [{ type: "text", text: "check this" }] },
+  ];
+  const prefix = history.slice();
+  let calls = 0;
+  const parent: ModelCaller = async function* () {
+    if (++calls === 1) {
+      yield {
+        type: "tool_use",
+        name: "agent",
+        id: "fork1",
+        input: {
+          subagent_type: "fork",
+          description: "check",
+          prompt: "run independently",
+          run_in_background: background,
+        },
+      };
+      yield { type: "tool_use", name: "unavailable", id: "other", input: {} };
+      yield {
+        type: "done",
+        usage: { input_tokens: 10, output_tokens: 10 },
+        finish_reason: "tool_calls",
+      };
+    } else {
+      yield { type: "text_delta", delta: "parent done" };
+      yield { type: "done", usage: { input_tokens: 12, output_tokens: 5 }, finish_reason: "stop" };
+    }
+  };
+  for await (const event of agentLoop(history, [AgentTool], parent, modelConfig, {
+    systemPrompt: "sys",
+    maxTurns: 3,
+    toolContext: { sessionId: "fork-pair-" + background, permissionMode: "bypassPermissions" },
+  })) {
+    if (event.type === "error") throw event.error;
+  }
+  await vi.waitFor(() => expect(captured.length).toBeGreaterThan(0));
+  expect(captured[0]?.messages).toEqual([
+    ...prefix,
+    { role: "user", content: [{ type: "text", text: "run independently" }] },
+  ]);
+  expect(history.filter((m) => m.role === "tool").map((m) => m.tool_call_id)).toEqual([
+    "fork1",
+    "other",
+  ]);
 });
 
 it.each([

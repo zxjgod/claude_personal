@@ -3,7 +3,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exportCommand } from "../commands/export.js";
-import { shareCommand } from "../commands/share.js";
 import type { CommandContext } from "../commands/types.js";
 import { LspClient } from "../lsp.js";
 import { LspCompletionsTool, LspDiagnosticsTool } from "../tools/breadth/index.js";
@@ -24,23 +23,23 @@ afterEach(() => {
 
 describe("workspace file policy", () => {
   it.each([
-    exportCommand,
-    shareCommand,
-  ])("$name uses the current workspace for relative exports", (command) => {
+    "",
+    "--brief ",
+  ])("/export %suses the current workspace for relative exports", (format) => {
     const context = {
       workspaceRoot: root,
       sessionId: "test",
       messages: [],
       modelConfig: { provider: "openai", model: "test" },
     } as unknown as CommandContext;
-    command.run("reports/output.md", context);
+    exportCommand.run(`${format}reports/output.md`, context);
     expect(fs.readFileSync(path.join(root, "reports/output.md"), "utf8")).toContain("test");
   });
 
   it.each([
-    exportCommand,
-    shareCommand,
-  ])("$name refuses out-of-workspace and protected targets", (command) => {
+    "",
+    "--brief ",
+  ])("/export %srefuses out-of-workspace and protected targets", (format) => {
     const context = {
       workspaceRoot: root,
       sessionId: "test",
@@ -49,7 +48,7 @@ describe("workspace file policy", () => {
     } as unknown as CommandContext;
     const outside = path.join(base, "output.md");
     for (const target of [outside, "../output.md", ".claude/settings.json"]) {
-      command.run(target, context);
+      exportCommand.run(`${format}${target}`, context);
     }
     expect(fs.existsSync(outside)).toBe(false);
     expect(fs.existsSync(path.join(root, ".claude"))).toBe(false);

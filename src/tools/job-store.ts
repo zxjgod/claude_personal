@@ -12,7 +12,7 @@
 
 import { loopExecution } from "../loop-execution-context.js";
 import type { ToolContext } from "../types.js";
-import { pushTaskNotification } from "./notifications.js";
+import { pushTaskNotification, type TaskNotificationInput } from "./notifications.js";
 
 export type JobStatus = "running" | "done" | "killed" | "error";
 
@@ -29,6 +29,8 @@ export interface Job {
   loopId?: string;
   command: string;
   description?: string;
+  agentId?: string;
+  agentName?: string;
   status: JobStatus;
   stdout: string;
   stderr: string;
@@ -97,6 +99,8 @@ export function restoreJobs(sessionId: string, values: unknown[]): void {
           ? entry.scope
           : undefined,
       description: entry.description,
+      agentId: entry.agentId,
+      agentName: entry.agentName,
       status:
         entry.status === "running"
           ? "error"
@@ -165,6 +169,8 @@ export interface NewJob {
   kind: "bash" | "agent";
   command: string;
   description?: string;
+  agentId?: string;
+  agentName?: string;
 }
 
 /** Register a new running job and return it. */
@@ -180,6 +186,8 @@ export function createJob(sessionId: string, entry: NewJob): Job {
     loopId: loopExecution()?.id,
     command: entry.command,
     description: entry.description,
+    agentId: entry.agentId,
+    agentName: entry.agentName,
     status: "running",
     stdout: "",
     stderr: "",
@@ -222,7 +230,10 @@ export function createContextJob(context: JobContext, entry: NewJob): Job {
 }
 export function contextJob(context: JobContext, id: string): Job | undefined {
   const job = getJob(context.jobOwnerSessionId ?? context.sessionId, id);
-  return job && visibleTo(job, context) ? job : undefined;
+  if (job) return visibleTo(job, context) ? job : undefined;
+  return contextJobs(context)
+    .reverse()
+    .find((entry) => entry.agentId === id);
 }
 export function contextJobs(context: JobContext): Job[] {
   return listJobs(context.jobOwnerSessionId ?? context.sessionId).filter((job) =>
@@ -231,7 +242,12 @@ export function contextJobs(context: JobContext): Job[] {
 }
 
 /** Mark a job terminal (exited or killed) and wake any `wait`-ing readers. */
-export function settleJob(job: Job, status: JobStatus, exitCode: number | null): void {
+export function settleJob(
+  job: Job,
+  status: JobStatus,
+  exitCode: number | null,
+  deliver?: (notification: TaskNotificationInput) => boolean,
+): void {
   // Idempotent: `child.on('error')` and `child.on('close')` can both fire for
   // a spawn failure; the first one wins and the second is a no-op.
   if (job.status !== "running") return;
@@ -246,20 +262,38 @@ export function settleJob(job: Job, status: JobStatus, exitCode: number | null):
     .join("\n")
     .slice(-NOTIFICATION_OUTPUT_TAIL)
     .trim();
-  pushTaskNotification(job.sessionId, {
+  const notification: TaskNotificationInput = {
     id: job.id,
     kind: job.kind,
     status,
     summary: job.description || job.command.slice(0, 80),
     outputTail: tail || undefined,
     loopId: job.loopId,
-  });
+    agentId: job.agentId,
+  };
+  if (!deliver?.(notification)) pushTaskNotification(job.sessionId, notification);
 }
 
 /** Wait for actual producer settlement, with a bounded/cancellable read wait.
  * Cancelling this wait does not cancel the background work itself. */
 export function waitForJob(job: Job, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
   if (job.status !== "running") return Promise.resolve(true);
+  return waitForSettlement(job.settled, timeoutMs, signal);
+}
+
+/** Wake on the next completed child so its report can reach the caller promptly. */
+export async function waitForAgentResult(jobs: Iterable<Job>, signal?: AbortSignal): Promise<void> {
+  const running = [...jobs].filter((job) => job.kind === "agent" && job.status === "running");
+  if (running.length) {
+    await waitForSettlement(Promise.race(running.map((job) => job.settled)), Infinity, signal);
+  }
+}
+
+function waitForSettlement(
+  settled: Promise<void>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
     const finish = (settled: boolean) => {
@@ -268,9 +302,11 @@ export function waitForJob(job: Job, timeoutMs: number, signal?: AbortSignal): P
       resolve(settled);
     };
     const onAbort = () => finish(false);
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = Number.isFinite(timeoutMs)
+      ? setTimeout(() => finish(false), timeoutMs)
+      : undefined;
     signal?.addEventListener("abort", onAbort, { once: true });
-    job.settled.then(() => finish(true));
+    void settled.then(() => finish(true));
   });
 }
 

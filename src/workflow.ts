@@ -11,7 +11,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { delegationBudgetFromEnv, remainingInvocationBudget } from "./delegation-budget.js";
+import {
+  delegationBudgetFromEnv,
+  remainingInvocationBudget,
+  SHARED_AGENT_LIMIT,
+  WorkerBudget,
+} from "./delegation-budget.js";
+import { withModelUsage } from "./model-cost.js";
 import { consumeSubagentLoop, subagentTerminalError } from "./subagent-outcome.js";
 import {
   deriveSubContext,
@@ -77,6 +83,15 @@ export const __workerLifecycle = {
   },
 };
 
+class SharedWorkerBudgetError extends WorkflowWorkerBudgetError {
+  constructor(
+    partialReport: string,
+    readonly toolStarted: boolean,
+  ) {
+    super(SHARED_AGENT_LIMIT + (partialReport ? `\nPartial output: ${partialReport}` : ""));
+  }
+}
+
 export async function runWorkerAgent(
   prompt: string,
   context: ToolContext,
@@ -94,7 +109,15 @@ export async function runWorkerAgent(
   const coreTools = await getCoreToolsForSubagents();
   const tools = coreTools.filter((t) => ["read", "glob", "grep", "bash"].includes(t.name));
   const subMessages: Message[] = [{ role: "user", content: [{ type: "text", text: prompt }] }];
-  const subCaller = createModelCaller(context.modelConfig);
+  const agentBudget = context.agentBudget ?? new WorkerBudget();
+  let sharedLimit = false;
+  let toolStarted = false;
+  const subCaller = agentBudget.guard(
+    withModelUsage(createModelCaller(context.modelConfig)),
+    () => {
+      sharedLimit = true;
+    },
+  );
   const approver = createSubAgentApprover(context.askUser);
   let errorMessage: string | undefined;
   let continuedResponse: string | undefined;
@@ -106,16 +129,20 @@ export async function runWorkerAgent(
         systemPrompt: WORKER_PROMPT,
         maxTurns: WORKER_MAX_TURNS,
         autoCompactThreshold: WORKER_COMPACT_THRESHOLD,
-        toolContext: deriveSubContext(context, {
-          askUser: approver,
-          abortSignal,
-          hooks: context.hooks,
-        }),
+        toolContext: deriveSubContext(
+          { ...context, agentBudget },
+          {
+            askUser: approver,
+            abortSignal,
+            hooks: context.hooks,
+          },
+        ),
         askUser: approver,
         abortSignal,
       }),
       (event) => {
         if (event.type === "tool_use") {
+          toolStarted = true;
           context.onSubAgentProgress?.({
             subagentName: "workflow-worker",
             phase: "tool_use",
@@ -140,6 +167,7 @@ export async function runWorkerAgent(
   }
 
   const text = extractLastAssistantText(subMessages, continuedResponse);
+  if (sharedLimit) throw new SharedWorkerBudgetError(text, toolStarted);
   if (errorMessage)
     throw new Error(`worker failed: ${errorMessage}${text ? `\nPartial output: ${text}` : ""}`);
   if (text) return text;
@@ -527,6 +555,7 @@ export async function runWorkflow(
   options: WorkflowOptions = {},
 ): Promise<WorkflowRecord> {
   const agentRunner = options.agentRunner ?? runWorkerAgent;
+  const agentBudget = context.agentBudget ?? new WorkerBudget();
   const delegationBudget = delegationBudgetFromEnv();
   const id =
     workflowIdForInvocation(context.toolInvocationId) ??
@@ -718,6 +747,10 @@ export async function runWorkflow(
             );
             return cached;
           }
+          if (agentBudget.exhausted) {
+            budgetFailure = { workerLocation, workerStarted: false };
+            throw new WorkflowWorkerBudgetError(`worker ${workerLocation}: ${SHARED_AGENT_LIMIT}`);
+          }
           const remainingBudget = remainingInvocationBudget(delegationBudget);
           if (remainingBudget <= 0) {
             budgetFailure = { budgetMs: 0, workerLocation, workerStarted: false };
@@ -776,6 +809,7 @@ export async function runWorkflow(
           };
           workerFinalizers.add(finalize);
           activeWorkerFinalizers.add(finalize);
+          const retryingUnconfirmed = unconfirmed.has(key);
           unconfirmed.set(key, workerLocation);
           saveProgress();
           if (Number.isFinite(remainingBudget)) {
@@ -793,6 +827,7 @@ export async function runWorkflow(
           try {
             const workerContext: ToolContext = {
               ...context,
+              agentBudget,
               onSubAgentProgress: (event) => {
                 if (event.phase === "tool_use" || event.phase === "tool_results") {
                   emitProgress(event.phase, {
@@ -827,6 +862,18 @@ export async function runWorkflow(
             terminalReason = "end_turn";
             return result;
           } catch (error) {
+            if (error instanceof SharedWorkerBudgetError && !workflowScope.aborted) {
+              workerBudgetExhausted = true;
+              terminalReason = "budget_exhausted";
+              budgetFailure = { workerLocation, workerStarted: error.toolStarted };
+              // A reservation rejected before any tool ran has no effects to
+              // reconcile. Never clear an unresolved attempt from a prior run.
+              if (!error.toolStarted && !retryingUnconfirmed) {
+                unconfirmed.delete(key);
+                saveProgress();
+              }
+              throw error;
+            }
             if (workerBudgetExhausted && !workflowScope.aborted) {
               budgetFailure = {
                 budgetMs: effectiveBudgetMs,

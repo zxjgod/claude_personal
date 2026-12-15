@@ -20,7 +20,8 @@
 // compacts a bit earlier; safe.
 // ============================================================
 
-import type { ContentBlock, Message } from "./types.js";
+import { estimateUsageCost, usageBreakdown } from "./model-cost.js";
+import type { ContentBlock, Message, ProviderUsage, SubagentUsage } from "./types.js";
 
 /**
  * CJK + fullwidth code points: CJK radicals/symbols/kana/ideographs
@@ -184,6 +185,13 @@ function isStructuredData(content: string): boolean {
  * Uses different ratios based on content type detection.
  */
 function estimateBlockTokens(block: ContentBlock, sourceFile?: string): number {
+  if (block.type === "audio") {
+    // Estimate duration from PCM byte rate or a 128 kbps MP3. Never tokenize base64.
+    const { data, media_type } = block.source;
+    const header = Buffer.from(data.slice(0, 48), "base64");
+    const rate = media_type === "audio/wav" && header.length >= 32 ? header.readUInt32LE(28) : 0;
+    return Math.max(1, Math.ceil((Buffer.byteLength(data, "base64") * 10) / (rate || 16000)));
+  }
   if (block.type === "image") {
     // Pixel-based estimate (Top10 follow-up A8): the API bills images at
     // ~(w×h)/750 tokens. The old `85 + base64len*4/750` mixed ENCODED SIZE
@@ -312,13 +320,7 @@ export function estimateTokensQuick(text: string): number {
 // helpers are the SINGLE source of truth for the mapping; both the engine
 // (agent-loop baseline) and the TUI (status-bar gauge) consume them.
 
-/** Usage as reported on an adapter's `done` stream event. */
-export interface ProviderUsage {
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_input_tokens?: number;
-  cache_creation_input_tokens?: number;
-}
+export type { ProviderUsage };
 
 /**
  * Prompt-side context occupancy of one model call — the compaction BASELINE
@@ -333,10 +335,7 @@ export interface ProviderUsage {
  *   tokens — summing cache fields again would double-count.
  */
 export function providerPromptTokens(u: ProviderUsage, provider: string): number {
-  if (provider === "anthropic") {
-    return u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
-  }
-  return u.input_tokens;
+  return usageBreakdown(u, provider).prompt;
 }
 
 /**
@@ -345,4 +344,32 @@ export function providerPromptTokens(u: ProviderUsage, provider: string): number
  */
 export function estimateContextUsed(u: ProviderUsage, provider: string): number {
   return providerPromptTokens(u, provider) + u.output_tokens;
+}
+
+export function addSubagentUsage(
+  total: SubagentUsage,
+  provider: string,
+  report?: ProviderUsage,
+  model?: string,
+  reportedCost?: number | null,
+): SubagentUsage {
+  const calls = total.calls + 1;
+  const { costUsd, ...counts } = total;
+  const split = report && usageBreakdown(report, provider);
+  if (!report || !split?.valid) return { ...counts, calls, unreported: total.unreported + 1 };
+  const charge =
+    total.calls > 0 && costUsd === undefined
+      ? null
+      : reportedCost === undefined && model
+        ? estimateUsageCost(report, provider, model)
+        : (reportedCost ?? null);
+  return {
+    ...counts,
+    ...(charge !== null && { costUsd: (costUsd ?? 0) + charge }),
+    calls,
+    input: total.input + split.prompt,
+    output: total.output + report.output_tokens,
+    cacheRead: total.cacheRead + split.read,
+    cacheWrite: total.cacheWrite + split.write,
+  };
 }

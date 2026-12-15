@@ -24,9 +24,15 @@
 import { z } from "zod";
 import { activateSkill } from "../../scoped-execution.js";
 import { runForkSkill } from "../../skills/forkSkill.js";
-import { getSkill, listSkills, resolveSkillPrompt } from "../../skills.js";
+import {
+  getSkill,
+  renderSkillCatalog,
+  resolveSkillPrompt,
+  skillDiscoveryWindow,
+} from "../../skills.js";
 import type { Tool, ToolResult } from "../../types.js";
 import {
+  activeWorkspace,
   createIsolatedWorktree,
   currentWorktree,
   openExistingWorktree,
@@ -110,14 +116,14 @@ export const ExitWorktreeTool: Tool = buildTool({
           : undefined;
       popWorktree(context.sessionId);
       const enclosing = currentWorktree(context.sessionId);
-      if (enclosing) setCwd(context.sessionId, enclosing.path);
+      if (enclosing) setCwd(context.sessionId, activeWorkspace(context.sessionId, enclosing.path));
       else clearCwd(context.sessionId);
       await context.hooks?.runEvent?.("WorktreeRemove", {
         worktree_path: entry.path,
         removed: input.action === "remove",
       });
       return {
-        content: `Exited worktree: ${entry.path}\n${removalWarning ?? (input.action === "remove" ? "Worktree and branch deleted." : "Kept on disk with files and branch.")}`,
+        content: `Exited worktree: ${entry.path}\n${removalWarning ?? (input.action === "remove" ? "Worktree and branch deleted." : "Kept on disk with files and branch.")}\nWorking directory: ${activeWorkspace(context.sessionId, entry.repository)}`,
       };
     } catch (error) {
       return { content: "", error: String(error) };
@@ -159,12 +165,10 @@ export const SkillTool: Tool = buildTool({
     }
     const skill = getSkill(name);
     if (!skill) {
-      const available = listSkills()
-        .map((s) => `  - ${s.name}: ${s.description}`)
-        .join("\n");
+      const available = renderSkillCatalog(skillDiscoveryWindow(context.modelConfig));
       return {
         content: "",
-        error: `Unknown skill "${name}". Available skills:\n${available}`,
+        error: `Unknown skill "${name}". Available skills:\n${available.text}`,
       };
     }
     if (skill.disableModelInvocation)

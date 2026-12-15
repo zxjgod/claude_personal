@@ -2,15 +2,16 @@
 // Tests: ScrollView windowing + full-screen layout (M25.2)
 // ============================================================
 
+import chalk from "chalk";
 import { render } from "ink-testing-library";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { App } from "../tui/App.js";
 import { BLACK_CIRCLE } from "../tui/figures.js";
 import { setLanguage, t } from "../tui/i18n.js";
 import { bottomScrollTop, clampScrollTop, ScrollView, visibleWindow } from "../tui/ScrollView.js";
 import type { TranscriptItem } from "../tui/store.js";
 import { TuiStore } from "../tui/store.js";
-import { terminalColumns, visualWidth } from "../tui/terminal-width.js";
+import { stripAnsi, terminalColumns, visualWidth } from "../tui/terminal-width.js";
 import { transcriptToLines } from "../tui/transcript-lines.js";
 
 // Pin the UI language so literal-string assertions hold on zh-locale machines.
@@ -188,23 +189,41 @@ describe("full-screen App scrolling (M25.2 fix)", () => {
     expect(frame).not.toContain("line 0"); // oldest scrolled off
   });
 
-  it("renders the input prompt as the LAST line (cursor must not drift below it)", async () => {
+  it("keeps the editing cursor in the prompt when subagent rows appear below the footer", async () => {
     const store = bigStore();
-    const { lastFrame } = render(
-      <App
-        store={store}
-        commands={[{ name: "help", description: "h" }]}
-        onSubmit={() => {}}
-        fullscreen
-      />,
-    );
-    await flush();
-    const rows = lastFrame()!.split("\n");
-    // The terminal parks the real cursor at the end of the final rendered row,
-    // so the prompt ("❯ …" under the rounded top border) must be that row —
-    // otherwise the cursor blinks one line too low (the original bug).
-    const last = rows[rows.length - 1]!;
-    expect(last.trimStart().startsWith(">")).toBe(true);
+    store.setSubagentSession("scroll-view");
+    const colorLevel = chalk.level;
+    chalk.level = 1;
+    const view = render(<App store={store} commands={[]} onSubmit={() => {}} fullscreen />);
+    try {
+      view.stdin.write("ac");
+      view.stdin.write("\x1b[D");
+      await vi.waitFor(() => expect(view.lastFrame()).toContain("a" + chalk.inverse("c")));
+      store.reportSubagent("scroll-view", {
+        agentId: "worker",
+        subagentName: "general",
+        description: "Review the tests",
+        phase: "started",
+      });
+      view.stdin.write("b");
+      await vi.waitFor(() => {
+        const frame = view.lastFrame() ?? "";
+        const rows = frame.split("\n");
+        const promptRow = rows.findIndex((row) => stripAnsi(row).trimStart() === "> abc");
+        expect(promptRow).toBeGreaterThanOrEqual(0);
+        expect(rows[promptRow]).toContain("ab" + chalk.inverse("c"));
+        const footerRow = rows.findIndex((row) =>
+          stripAnsi(row).includes(t("ui.footer.shortcuts")),
+        );
+        expect(footerRow).toBeGreaterThan(promptRow);
+        expect(rows.findIndex((row) => row.includes("Review the tests"))).toBeGreaterThan(
+          footerRow,
+        );
+      });
+    } finally {
+      view.unmount();
+      chalk.level = colorLevel;
+    }
   });
 
   it("PgUp scrolls up to reveal earlier lines; PgDn returns toward bottom", async () => {

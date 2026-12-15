@@ -11,6 +11,7 @@ import { ReadTool } from "../src/tools/core/read.ts";
 import { WriteTool } from "../src/tools/core/write.ts";
 import { AgentTool } from "../src/tools/extended/agent.ts";
 import { writeEvaluation } from "./evaluation.mjs";
+import { evaluationUsage } from "./evaluation-usage.mjs";
 
 dotenv.config();
 const repeat = Number(process.argv[2] ?? 2);
@@ -122,8 +123,7 @@ for (let attempt = 1; attempt <= repeat; attempt++) {
     passed: !error,
     ...(error && { error }),
     duration_ms: Date.now() - started,
-    cost_usd: null,
-    usage: null,
+    ...evaluationUsage(progress, result),
     result,
     progress,
     patch,

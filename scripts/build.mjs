@@ -75,6 +75,8 @@ await build({
     js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);",
   },
   external: [
+    // Resolve the platform-specific native binary from the installed dependency.
+    "@napi-rs/canvas",
     // Locates its rg binary relative to its own package dir — bundling the
     // shim breaks the path. Loaded via dynamic import in tools/core/grep.ts.
     "@vscode/ripgrep",

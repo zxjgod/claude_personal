@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import type { ContentBlock, PermissionMode } from "./types.js";
+import type { ContentBlock, PermissionMode, ProviderUsage, SubagentUsage } from "./types.js";
 import { terminateOwnedProcess } from "./utils/owned-process.js";
 import type { WorkflowRecoveryStatus } from "./workflow.js";
 
@@ -99,6 +99,15 @@ export interface SDKMessage {
     [field: string]: unknown;
   };
   usage_incomplete?: true;
+  /** Per-input provider totals on results, per-worker totals on subagent_progress. */
+  usage?: ProviderUsage | SubagentUsage;
+  /** Normalized cumulative input for this result, including cached tokens once. */
+  prompt_tokens?: number;
+  /** Session estimate through this result. Null when pricing or usage is missing. */
+  total_cost_usd?: number | null;
+  /** An unlisted cache rate used the model's regular input rate. */
+  cache_estimated_at_input_rate?: true;
+  budget_remaining_usd?: number;
   /** The turn ran but its final session snapshot could not be saved. */
   session_save_failed?: true;
   /** Published checkpoints for unresolved Workflow calls, on a resumed init frame. */
@@ -115,7 +124,15 @@ export interface Query extends AsyncGenerator<SDKMessage> {
 
 const CONTROL_TIMEOUT_MS = 60_000;
 
-export type SDKPrompt = string | ContentBlock[];
+export type SDKPrompt =
+  | string
+  | Array<
+      | ContentBlock
+      | {
+          type: "document";
+          source: { type: "base64"; media_type: "application/pdf"; data: string };
+        }
+    >;
 
 /** Programmatic local CLI interface. API keys and provider endpoints are supplied via env. */
 export function query(input: {
@@ -262,9 +279,14 @@ export function query(input: {
     for (const [flag, value] of [
       ["--max-turns", options.maxTurns],
       ["--max-budget-usd", options.maxBudgetUsd],
-      ["--resume", options.resume],
     ] as const)
       if (value !== undefined) argv.push(flag, String(value));
+    if (options.resume !== undefined) {
+      // Keep a malformed value from turning into an independent CLI flag.
+      if (!options.resume || options.resume.startsWith("-"))
+        argv.push(`--resume=${options.resume}`);
+      else argv.push("--resume", options.resume);
+    }
     if (options.jsonSchema) argv.push("--json-schema", JSON.stringify(options.jsonSchema));
     if (options.includePartialMessages) argv.push("--include-partial-messages");
     if (options.includeHookEvents) argv.push("--include-hook-events");
@@ -510,7 +532,10 @@ export function query(input: {
           message.type === "result" && Array.isArray(message.errors)
             ? message.errors.map(String)
             : undefined,
-        usage: message.type === "result" ? message.usage : undefined,
+        usage:
+          message.type === "result" || message.subtype === "subagent_progress"
+            ? message.usage
+            : undefined,
         cost_usd: message.type === "result" ? (message.total_cost_usd ?? null) : undefined,
         text_delta:
           streamEvent?.type === "content_block_delta" &&

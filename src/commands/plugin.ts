@@ -15,6 +15,7 @@ import {
   writeMarketplace,
 } from "../plugins.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const pluginCommand: SlashCommand = {
@@ -39,7 +40,7 @@ export const pluginCommand: SlashCommand = {
           : chalk.gray("  No workspace plugins installed."),
       );
       for (const error of checkPluginDependencies(ctx.workspaceRoot))
-        console.log(chalk.yellow(`  Dependency warning: ${sanitizeTerminalText(error)}`));
+        console.log(terminalColors.warning(`  Dependency warning: ${sanitizeTerminalText(error)}`));
       return;
     }
     try {
@@ -115,7 +116,7 @@ export const pluginCommand: SlashCommand = {
         console.log(chalk.green(`  Removed plugin ${sanitizeTerminalText(value)}.`));
       } else
         console.log(
-          chalk.yellow(
+          terminalColors.warning(
             "  Usage: /plugin list | marketplace [add <url>|remove] | install <name|dir|url> | enable <name> | disable <name> | remove <name> | reload",
           ),
         );

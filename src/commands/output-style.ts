@@ -9,6 +9,7 @@
 import chalk from "chalk";
 import { getOutputStyle, listOutputStyles } from "../output-style.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const outputStyleCommand: SlashCommand = {
@@ -21,7 +22,7 @@ export const outputStyleCommand: SlashCommand = {
 
     if (target) {
       if (!getOutputStyle(target)) {
-        console.log(chalk.yellow(`  Unknown output style: ${target}`));
+        console.log(terminalColors.warning(`  Unknown output style: ${target}`));
         console.log(
           chalk.gray(`  Available: ${styles.map((s) => sanitizeTerminalText(s.name)).join(", ")}`),
         );
@@ -32,7 +33,7 @@ export const outputStyleCommand: SlashCommand = {
         console.log(chalk.green(`  ✓ Output style set to "${target}"`));
         console.log(chalk.gray("  Takes effect from the next turn."));
       } else {
-        console.log(chalk.yellow("  Output style is not writable in this session."));
+        console.log(terminalColors.warning("  Output style is not writable in this session."));
       }
       return;
     }
@@ -44,7 +45,7 @@ export const outputStyleCommand: SlashCommand = {
       // description are file content.
       const marker = s.name === active ? chalk.green("●") : " ";
       console.log(
-        `    ${marker} ${chalk.cyan(sanitizeTerminalText(s.name).padEnd(14))} ${chalk.gray(sanitizeTerminalText(s.description))}`,
+        `    ${marker} ${terminalColors.highlight(sanitizeTerminalText(s.name).padEnd(14))} ${chalk.gray(sanitizeTerminalText(s.description))}`,
       );
     }
     console.log("");

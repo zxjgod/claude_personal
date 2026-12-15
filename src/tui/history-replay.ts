@@ -67,7 +67,7 @@ export function messagesToTranscript(messages: Message[]): ReplayItem[] {
       case "user": {
         if (isSyntheticUserMessage(m)) break;
         const text = m.content
-          .map((b) => (b.type === "text" ? b.text : "[image]"))
+          .map((b) => (b.type === "text" ? b.text : `[${b.type}]`))
           .join("")
           .trim();
         if (text) items.push({ kind: "user", text: displayLoopInput(text) } as ReplayItem);

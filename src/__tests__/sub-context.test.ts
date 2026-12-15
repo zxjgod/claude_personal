@@ -37,6 +37,7 @@ function richParent(): ToolContext {
     hooks: { runPre: async () => ({}), runPost: async () => ({}) } as never,
     abortSignal: new AbortController().signal,
     getParentMessages: () => [],
+    getParentTools: () => [],
     parentSystemPrompt: "PARENT PROMPT",
     subagentDepth: 0,
     collapseStore: undefined as never,
@@ -60,6 +61,7 @@ describe("deriveSubContext", () => {
     // sub-agent spawn an unbounded fork chain.
     const child = deriveSubContext(richParent());
     expect(child.getParentMessages).toBeUndefined();
+    expect(child.getParentTools).toBeUndefined();
     expect(child.parentSystemPrompt).toBeUndefined();
   });
 
@@ -124,9 +126,12 @@ describe("deriveSubContext", () => {
     expect(Object.keys(child).sort()).toEqual(
       [
         "abortSignal",
+        "agentBudget",
+        "allowedSubagentTypes",
         "askUser",
         "checkpointSessionId",
         "hooks",
+        "interactiveSubagents",
         "jobOwnerSessionId",
         "jobScope",
         "modelConfig",
@@ -136,6 +141,9 @@ describe("deriveSubContext", () => {
         "sessionId",
         "skillScopeId",
         "subagentDepth",
+        "subagentExecution",
+        "subagentFork",
+        "subagentRootSignal",
         "workspaceRoot",
       ].sort(),
     );
@@ -177,9 +185,12 @@ describe("deriveSubContext", () => {
   });
 
   it("uses the worker's own abort signal, not the parent's", () => {
+    const parent = richParent();
     const workerSignal = new AbortController().signal;
-    const child = deriveSubContext(richParent(), { abortSignal: workerSignal });
+    const child = deriveSubContext(parent, { abortSignal: workerSignal });
     expect(child.abortSignal).toBe(workerSignal);
+    expect(child.subagentRootSignal).toBe(parent.abortSignal);
+    expect(deriveSubContext(child).subagentRootSignal).toBe(parent.abortSignal);
     // With no override it does not silently reuse the parent's signal.
     expect(deriveSubContext(richParent()).abortSignal).toBeUndefined();
   });

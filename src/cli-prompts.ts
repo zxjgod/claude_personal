@@ -16,6 +16,7 @@ import {
 } from "./permission-policy.js";
 import { promptPermissionMenu, promptSelectMenu } from "./tui/cli-interactive.js";
 import { renderPermissionPrompt } from "./tui/cli-renderer.js";
+import { approvalInput } from "./tui/permission-presentation.js";
 import { sanitizeTerminalText } from "./tui/terminal-width.js";
 import type { AskUserFn, UserQuestion } from "./types.js";
 
@@ -86,10 +87,12 @@ export function createUserPrompters(deps: {
   const askUserImpl: AskUserFn = async (tool, input, riskHint, requestContext) => {
     const signal = requestContext?.signal ?? requestContext?.toolContext?.abortSignal;
     if (signal?.aborted) return false;
+    const workspaceRoot =
+      requestContext?.toolContext?.workspaceRoot ?? process.env.WORKSPACE_ROOT ?? process.cwd();
+    input = approvalInput(input, requestContext?.toolContext);
     const key = permissionKey(tool.name, input, requestContext?.approvalFingerprint);
     // Already approved as "always" for this tool+target this session.
     if (alwaysAllow.has(key)) return true;
-    input = { ...input };
     delete input.__approvalFingerprint;
 
     if (isInteractive) {
@@ -113,7 +116,7 @@ export function createUserPrompters(deps: {
         // declared-but-never-written operation type).
         void logPermissionChange({
           change: `always-allow: ${key}`,
-          workspaceRoot: process.env.WORKSPACE_ROOT || process.cwd(),
+          workspaceRoot,
         }).catch(() => {});
         // P2-2: Show confirmation feedback for "always allow"
         const target = detail || tool.name;
@@ -135,7 +138,7 @@ export function createUserPrompters(deps: {
       if (isPersistentAlwaysAllowKey(key)) savePersistentAlwaysAllow(alwaysAllow);
       void logPermissionChange({
         change: `always-allow: ${key}`,
-        workspaceRoot: process.env.WORKSPACE_ROOT || process.cwd(),
+        workspaceRoot,
       }).catch(() => {});
       // P2-2: Show confirmation feedback for "always allow"
       const target =

@@ -146,7 +146,7 @@ await import(${JSON.stringify(pathToFileURL(cli).href)});
     const child = run(
       entry,
       ...(surface === "headless" ? [...print, "--input-format", "stream-json"] : ["--no-tui"]),
-      "--session-id",
+      "--resume",
       sessionId,
       "--permission-mode",
       "bypassPermissions",

@@ -5,12 +5,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { expandFileRefs } from "../tools/utils/file-refs.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readMediaAttachment } from "../media-attachment.js";
+import { expandFileRefs, expandPromptRefs } from "../tools/utils/file-refs.js";
+import type { ContentBlock } from "../types.js";
+
+vi.mock("../media-attachment.js", () => ({ readMediaAttachment: vi.fn() }));
 
 let workspace: string;
 
 beforeEach(() => {
+  vi.mocked(readMediaAttachment).mockReset().mockResolvedValue(undefined);
   workspace = fs.mkdtempSync(path.join(os.tmpdir(), "fileref-"));
   fs.writeFileSync(path.join(workspace, "hello.txt"), "hello world");
   fs.mkdirSync(path.join(workspace, "src"));
@@ -22,6 +27,25 @@ afterEach(() => {
 });
 
 describe("expandFileRefs", () => {
+  it("supports Unicode and quoted paths and deduplicates canonical references", () => {
+    fs.writeFileSync(path.join(workspace, "中文.md"), "正文");
+    fs.writeFileSync(path.join(workspace, "文 件.md"), "空格");
+    const input = `读 @中文.md @"文 件.md" @'./文 件.md' @./中文.md`;
+    const result = expandFileRefs(input, workspace);
+    expect(result.text).toBe(input);
+    expect(result.attachments).toHaveLength(2);
+    expect(result.attachments[0]).toContain("正文");
+    expect(result.attachments[1]).toContain("空格");
+  });
+
+  it("rejects binary data including invalid UTF-8 with no NUL bytes", () => {
+    fs.writeFileSync(path.join(workspace, "bad.dat"), Buffer.from([0xff, 0xef, 0xff]));
+    fs.writeFileSync(path.join(workspace, "blob"), Buffer.from([65, 0, 66]));
+    const result = expandFileRefs("@bad.dat @blob", workspace);
+    expect(result.attachments).toEqual([]);
+    expect(result.notes).toHaveLength(2);
+  });
+
   it("attaches a referenced file's contents", () => {
     const r = expandFileRefs("look at @hello.txt please", workspace);
     expect(r.attachments).toHaveLength(1);
@@ -100,6 +124,74 @@ describe("expandFileRefs", () => {
   it("does not treat an email address as a ref", () => {
     const r = expandFileRefs("ping me at user@example.com", workspace);
     expect(r.attachments).toHaveLength(0);
+  });
+});
+
+describe("expandPromptRefs", () => {
+  it("keeps user text separate and labels media in prompt order", async () => {
+    const image: ContentBlock = {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: "eA==" },
+    };
+    fs.writeFileSync(path.join(workspace, "示 意.png"), "x");
+    vi.mocked(readMediaAttachment).mockImplementation(async (file) =>
+      file.endsWith(".png") ? [image] : undefined,
+    );
+    const signal = new AbortController().signal;
+    const input = 'read @hello.txt @"示 意.png" @"./示 意.png" @../outside.dat';
+    const result = await expandPromptRefs(input, workspace, undefined, signal);
+    expect(result.text).toBe(input);
+    expect(result.blocks).toEqual([
+      { type: "text", text: expect.stringContaining("hello world") },
+      { type: "text", text: expect.stringContaining('@"示 意.png"') },
+      image,
+    ]);
+    expect(readMediaAttachment).toHaveBeenCalledTimes(2);
+    expect(readMediaAttachment).toHaveBeenCalledWith(
+      fs.realpathSync.native(path.join(workspace, "示 意.png")),
+      undefined,
+      signal,
+    );
+    expect(result.notes.some((note) => note.includes("outside the workspace"))).toBe(true);
+  });
+
+  it("keeps failed media out of text and propagates cancellation", async () => {
+    vi.mocked(readMediaAttachment).mockRejectedValueOnce(new Error("Invalid media"));
+    const failed = await expandPromptRefs("@hello.txt", workspace);
+    expect(failed.blocks).toEqual([]);
+    expect(failed.notes[0]).toContain("Invalid media");
+    const scope = new AbortController();
+    vi.mocked(readMediaAttachment).mockImplementationOnce(async () => {
+      scope.abort(new Error("cancelled"));
+      return [];
+    });
+    await expect(
+      expandPromptRefs("@hello.txt", workspace, undefined, scope.signal),
+    ).rejects.toThrow("cancelled");
+  });
+
+  it("caps the number of files and combined text size", async () => {
+    const refs: string[] = [];
+    for (let i = 0; i < 17; i++) {
+      const name = `part-${i}.txt`;
+      fs.writeFileSync(path.join(workspace, name), "x".repeat(90_000));
+      refs.push(`@${name}`);
+    }
+    const result = await expandPromptRefs(refs.join(" "), workspace);
+    expect(result.blocks).toHaveLength(4);
+    expect(readMediaAttachment).toHaveBeenCalledTimes(16);
+    expect(result.notes.join("\n")).toMatch(/combined attachment budget/);
+    expect(result.notes.join("\n")).toMatch(/16 referenced files/);
+  });
+
+  it("sums decoded media bytes and discards the label of an over-budget attachment", async () => {
+    const data = Buffer.alloc(11 * 1024 * 1024).toString("base64");
+    vi.mocked(readMediaAttachment).mockResolvedValue([
+      { type: "image", source: { type: "base64", media_type: "image/png", data } },
+    ]);
+    const result = await expandPromptRefs("@hello.txt @src/a.ts", workspace);
+    expect(result.blocks).toHaveLength(2);
+    expect(result.notes[1]).toMatch(/combined attachment budget/);
   });
 });
 

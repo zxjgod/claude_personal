@@ -10,6 +10,7 @@ import {
   trimToUtf8Boundary,
 } from "../native-sandbox.js";
 import { loadSandboxPolicy, requiresNativeSandbox, sandboxViolation } from "../sandbox-policy.js";
+import { advertisedShellTools, BashTool } from "../tools/core/bash.js";
 
 describe("trimToUtf8Boundary", () => {
   // '中' is E4 B8 AD (3 bytes); a capped read that cuts it in half must drop
@@ -87,6 +88,23 @@ describe("degraded-isolation warnings", () => {
 });
 
 describe("sandbox policy", () => {
+  it("offers only foreground execution under native sandbox without changing the global Bash tool", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-shell-schema-"));
+    try {
+      fs.mkdirSync(path.join(root, ".claude"));
+      fs.writeFileSync(
+        path.join(root, ".claude", "sandbox.json"),
+        '{"enabled":true,"native":true}',
+      );
+      const [visible] = advertisedShellTools([BashTool], root);
+      expect(visible?.inputSchema.properties).not.toHaveProperty("run_in_background");
+      expect(visible?.promptDescription).toContain("foreground");
+      expect(visible?.promptDescription).not.toContain("run_in_background");
+      expect(BashTool.inputSchema.properties).toHaveProperty("run_in_background");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("loads workspace policy and detects violations", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sandbox-"));
     fs.mkdirSync(path.join(root, ".claude"), { recursive: true });

@@ -40,7 +40,6 @@ import {
   TaskListTool,
   TaskUpdateTool,
 } from "./extended/structured-task-tools.js";
-import { TaskTool } from "./extended/task.js";
 import { TodoTool } from "./extended/todo.js";
 import { WebFetchTool } from "./extended/web-fetch.js";
 import { WebSearchTool } from "./extended/web-search.js";
@@ -60,8 +59,7 @@ export const CORE_TOOLS: Tool[] = [
   WebSearchTool,
   ReplTool,
   WorkflowTool,
-  TaskTool,
-  AgentTool, // Enhanced sub-agent spawning with isolation support
+  AgentTool,
   JobOutputTool,
   JobKillTool,
   JobListTool,

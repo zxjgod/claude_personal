@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import chalk from "chalk";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 /**
@@ -86,7 +87,9 @@ export const initCommand: SlashCommand = {
     const claudeMdPath = path.join(ctx.workspaceRoot, "CLAUDE.md");
     const force = args.trim().toLowerCase() === "force";
     if (fs.existsSync(claudeMdPath) && !force) {
-      console.log(chalk.yellow("  CLAUDE.md already exists. Use /init force to overwrite."));
+      console.log(
+        terminalColors.warning("  CLAUDE.md already exists. Use /init force to overwrite."),
+      );
       return;
     }
     const scaffold = buildClaudeMdScaffold(ctx.workspaceRoot);

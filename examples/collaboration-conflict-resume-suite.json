@@ -9,7 +9,7 @@
   "agentPostReserveMs": 30000,
   "agentProgressIntervalMs": 10000,
   "allowedTools": ["Agent", "Read", "Edit", "Write", "Glob", "Grep"],
-  "disallowedTools": ["Task", "Workflow", "Team"],
+  "disallowedTools": ["Workflow", "Team"],
   "cases": [
     {
       "name": "resume-overlapping-agent-patches",

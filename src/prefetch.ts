@@ -193,9 +193,10 @@ export function rankSkills(query: string, skills: SkillInfo[], limit = 3): Ranke
   const q = keywords(query);
   if (q.size === 0) return [];
   return skills
+    .filter((skill) => !skill.disableModelInvocation)
     .map((skill) => ({
       skill,
-      score: overlap(q, keywords(`${skill.name} ${skill.description}`)),
+      score: overlap(q, keywords(`${skill.name} ${skill.description} ${skill.whenToUse ?? ""}`)),
     }))
     .filter((r) => r.score > 0)
     .sort((a, b) => b.score - a.score)
@@ -244,7 +245,7 @@ export function renderPrefetchAttachment(result: PrefetchResult): string | null 
 export interface PrefetchSources {
   query: string;
   memories: () => ExtractedMemory[];
-  skills: () => SkillInfo[];
+  skills?: () => SkillInfo[];
   limit?: number;
 }
 
@@ -260,7 +261,7 @@ export function startPrefetch(sources: PrefetchSources): Promise<PrefetchResult>
       memories = [];
     }
     try {
-      skills = rankSkills(sources.query, sources.skills(), sources.limit);
+      if (sources.skills) skills = rankSkills(sources.query, sources.skills(), sources.limit);
     } catch {
       skills = [];
     }

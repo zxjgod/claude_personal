@@ -1,5 +1,5 @@
 // ============================================================
-// Keybindings — load user overrides from ~/.claude/keybindings.json
+// Keybindings — load overrides from the startup workspace's .claude directory
 // ============================================================
 
 import * as fs from "node:fs";
@@ -42,7 +42,7 @@ export function parseBindingsFile(raw: string): KeybindingBlock[] | null {
 }
 
 /**
- * Load user keybinding blocks from `~/.claude/keybindings.json`. Best-effort:
+ * Load keybinding blocks from `.claude/keybindings.json`. Best-effort:
  * a missing/malformed file (or one whose blocks all fail the shape check)
  * returns null and the caller falls back to defaults. NEVER throws.
  */

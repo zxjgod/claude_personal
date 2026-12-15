@@ -117,13 +117,13 @@ describe("createCliInputReader", () => {
   it("drains multiple queued pipe lines across separate readInput calls", async () => {
     const rl = new FakeReadline();
     const reader = createCliInputReader(rl as any);
-    rl.line("/tokens");
-    rl.line("/tokens on");
+    rl.line("/cost");
+    rl.line("/cost tokens on");
     rl.line("exit");
     rl.close();
 
-    await expect(reader.readInput()).resolves.toBe("/tokens");
-    await expect(reader.readInput()).resolves.toBe("/tokens on");
+    await expect(reader.readInput()).resolves.toBe("/cost");
+    await expect(reader.readInput()).resolves.toBe("/cost tokens on");
     await expect(reader.readInput()).resolves.toBe("exit");
     await expect(reader.readInput()).resolves.toBeNull();
   });

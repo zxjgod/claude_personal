@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import chalk from "chalk";
 import { resolveGitExecutable } from "../git-context.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -41,11 +42,17 @@ export const doctorCommand: SlashCommand = {
 
     console.log("");
     console.log(chalk.bold("  Doctor:"));
-    console.log(`    Node:        ${chalk.cyan(process.version)}`);
-    console.log(`    Provider:    ${chalk.cyan(sanitizeTerminalText(ctx.modelConfig.provider))}`);
-    console.log(`    Model:       ${chalk.cyan(sanitizeTerminalText(ctx.modelConfig.model))}`);
+    console.log(`    Node:        ${terminalColors.highlight(process.version)}`);
+    console.log(
+      `    Provider:    ${terminalColors.highlight(sanitizeTerminalText(ctx.modelConfig.provider))}`,
+    );
+    console.log(
+      `    Model:       ${terminalColors.highlight(sanitizeTerminalText(ctx.modelConfig.model))}`,
+    );
     console.log(`    API key:     ${hasKey ? chalk.green("set") : chalk.red("missing")}`);
-    console.log(`    .env:        ${envExists ? chalk.green("present") : chalk.yellow("missing")}`);
+    console.log(
+      `    .env:        ${envExists ? chalk.green("present") : terminalColors.warning("missing")}`,
+    );
     console.log(
       `    Workspace:   ${workspaceExists ? chalk.green(sanitizeTerminalText(ctx.workspaceRoot)) : chalk.red(sanitizeTerminalText(ctx.workspaceRoot))}`,
     );
@@ -53,18 +60,18 @@ export const doctorCommand: SlashCommand = {
       `    package.json:${packageJson ? chalk.green(" present") : chalk.red(" missing")}`,
     );
     console.log(
-      `    dist/cli.js: ${distCli ? chalk.green("built") : chalk.yellow("not built (run npm run build)")}`,
+      `    dist/cli.js: ${distCli ? chalk.green("built") : terminalColors.warning("not built (run npm run build)")}`,
     );
 
     // --- Git & worktree (18.9) ---
     const gitVersion = await git(["--version"], ctx.workspaceRoot);
     if (!gitVersion) {
-      console.log(`    Git:         ${chalk.yellow("not found on PATH")}`);
+      console.log(`    Git:         ${terminalColors.warning("not found on PATH")}`);
     } else {
       const inside = await git(["rev-parse", "--is-inside-work-tree"], ctx.workspaceRoot);
       if (inside !== "true") {
         console.log(
-          `    Git:         ${chalk.cyan(gitVersion.replace("git version ", ""))} ${chalk.gray("(workspace is not a repo)")}`,
+          `    Git:         ${terminalColors.highlight(gitVersion.replace("git version ", ""))} ${chalk.gray("(workspace is not a repo)")}`,
         );
       } else {
         const branch =
@@ -74,12 +81,12 @@ export const doctorCommand: SlashCommand = {
         const worktrees = (await git(["worktree", "list"], ctx.workspaceRoot)) || "";
         const wtCount = worktrees.split("\n").filter(Boolean).length;
         console.log(
-          `    Git:         ${chalk.green(gitVersion.replace("git version ", ""))} on ${chalk.cyan(branch)}`,
+          `    Git:         ${chalk.green(gitVersion.replace("git version ", ""))} on ${terminalColors.highlight(branch)}`,
         );
         console.log(
-          `    Working tree:${dirtyCount === 0 ? chalk.green(" clean") : chalk.yellow(` ${dirtyCount} uncommitted`)}`,
+          `    Working tree:${dirtyCount === 0 ? chalk.green(" clean") : terminalColors.warning(` ${dirtyCount} uncommitted`)}`,
         );
-        console.log(`    Worktrees:   ${chalk.cyan(String(wtCount))}`);
+        console.log(`    Worktrees:   ${terminalColors.highlight(String(wtCount))}`);
       }
     }
 
@@ -104,7 +111,7 @@ export const doctorCommand: SlashCommand = {
       if (stat) {
         const s = stat(ctx.workspaceRoot);
         const freeGb = (s.bavail * s.bsize) / 1024 ** 3;
-        const color = freeGb < 1 ? chalk.red : freeGb < 5 ? chalk.yellow : chalk.green;
+        const color = freeGb < 1 ? chalk.red : freeGb < 5 ? terminalColors.warning : chalk.green;
         console.log(`    Disk free:   ${color(`${freeGb.toFixed(1)} GB`)}`);
       }
     } catch {

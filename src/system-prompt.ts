@@ -20,6 +20,7 @@
 
 import { outputStylePrompt } from "./output-style.js";
 import type { PermissionPolicy } from "./permission-policy.js";
+import type { discoverTools } from "./tools/discovery.js";
 import { visibleTools } from "./tools/registry.js";
 import type { Tool } from "./types.js";
 
@@ -216,17 +217,19 @@ function computeEnvInfo(workspaceRoot: string, model?: string): string {
     "# Environment",
     `- Working directory: ${workspaceRoot}`,
     `- Platform: ${process.platform}`,
-    `- Shell: ${process.env.SHELL || process.env.ComSpec || "unknown"}`,
+    `- Shell used by Bash tool: ${process.platform === "win32" ? "cmd.exe" : "/bin/bash"}`,
     `- OS: ${process.platform} ${process.env.OS || ""}`.trimEnd(),
   ];
   if (model) lines.push(`- Model: ${model}`);
   if (process.platform === "win32") {
-    lines.push("- On Windows, prefer Unix shell syntax where the shell is bash.");
+    lines.push(
+      "- Use cmd.exe syntax and double-quoted Windows paths in Bash. Use the PowerShell tool for PowerShell syntax.",
+    );
   }
   lines.push(
     "",
-    "Note: Prefer absolute paths over relative paths. The shell's cwd may reset",
-    "between Bash calls, so do not rely on a persisted cwd — pass absolute paths.",
+    "Shell commands start in the workspace unless a standalone cd changed the session directory.",
+    "Run repository commands directly when already in the repository. Prefer separate calls for independent commands.",
   );
   return lines.join("\n");
 }
@@ -248,6 +251,8 @@ function buildDateReminder(): string {
 export interface SystemPromptOptions {
   workspaceRoot: string;
   tools: Tool[];
+  /** CLI turns fill the index from the exact snapshot used for each model call. */
+  deferToolIndex?: boolean;
   /** Content of CLAUDE.md from workspace root */
   claudeMdContent?: string;
   /** Git status info */
@@ -367,6 +372,34 @@ export const DYNAMIC_BOUNDARY =
   "--- SYSTEM PROMPT DYNAMIC BOUNDARY ---\n" +
   "Everything below this line is session/user-specific and cannot be cached.";
 
+// A CLI prompt can acquire a goal, style, instructions or an output schema
+// before entering the loop. Keep a slot instead of parsing that arbitrary text
+// or rebuilding unrelated sections in the middle of an exchange.
+const TOOL_INDEX_SLOT = "\u0000ccr:tool-index\u0000";
+
+function cachedToolIndex(tools: Tool[], policy?: PermissionPolicy): string {
+  const toolsKey = `tools:${toolSetFingerprint(tools, policy)}`;
+  for (const key of [...sectionCache.keys()]) {
+    if (key.startsWith("tools:") && key !== toolsKey) sectionCache.delete(key);
+  }
+  return systemPromptSection(toolsKey, () => buildToolDescriptionsSection(tools, policy));
+}
+
+export function renderToolDiscovery(
+  prompt: string,
+  discovery: ReturnType<typeof discoverTools>,
+): string {
+  if (process.env.CLAUDE_CODE_SIMPLE === "1") return prompt;
+  const base = prompt.replace(TOOL_INDEX_SLOT, () => cachedToolIndex(discovery.advertised));
+  const blocks = [base];
+  if (discovery.skillCatalog.text)
+    blocks.push(
+      `[AVAILABLE SKILLS]\nInvoke with the Skill tool by name.\n${discovery.skillCatalog.text}`,
+    );
+  if (discovery.mcpInstructions) blocks.push(`[MCP SERVERS]\n${discovery.mcpInstructions}`);
+  return renderSystemPrompt(blocks);
+}
+
 /**
  * Build the system prompt as an ORDERED ARRAY of blocks (kernel §4). Static
  * blocks come first (cacheable prefix), then the boundary, then the dynamic
@@ -393,10 +426,6 @@ export function buildSystemPrompt(options: SystemPromptOptions): string[] {
   // provider prompt cache. Stale `tools:*` keys are evicted first so MCP churn
   // cannot accumulate dead entries; with the content sorted inside the section,
   // a pure reorder keeps the same fingerprint and stays cached.
-  const toolsKey = `tools:${toolSetFingerprint(options.tools, options.permissionPolicy)}`;
-  for (const key of [...sectionCache.keys()]) {
-    if (key.startsWith("tools:") && key !== toolsKey) sectionCache.delete(key);
-  }
   // Keyed by agent name so switching personas (a /agents switch, or a second
   // --agent build in one process during tests) recomputes only this block
   // instead of invalidating the whole static prefix.
@@ -411,9 +440,9 @@ export function buildSystemPrompt(options: SystemPromptOptions): string[] {
     systemPromptSection("tool_usage", buildToolUsageSection),
     systemPromptSection(`output_style:${outputStyle}`, () => buildOutputStyleSection(outputStyle)),
     systemPromptSection("destructive_actions", buildDestructiveActionsSection),
-    systemPromptSection(toolsKey, () =>
-      buildToolDescriptionsSection(options.tools, options.permissionPolicy),
-    ),
+    options.deferToolIndex
+      ? TOOL_INDEX_SLOT
+      : cachedToolIndex(options.tools, options.permissionPolicy),
   ];
   // `--brief` is a per-process flag, so this block is part of the stable
   // prefix: a session that enables it pays the section once, and a session that

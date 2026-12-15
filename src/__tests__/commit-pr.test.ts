@@ -6,6 +6,7 @@ import type { SlashCommand } from "../commands/types.js";
 import { gatherDiffSummary } from "../git-context.js";
 
 const execution = vi.hoisted(() => vi.fn());
+const baseCommit = "a".repeat(40);
 vi.mock("node:child_process", async (original) => {
   const module = await original<typeof import("node:child_process")>();
   Object.defineProperty(execution, promisify.custom, {
@@ -36,7 +37,11 @@ function mockGit(fixture: GitFixture = {}) {
   } = fixture;
   execution.mockImplementation(async (_command: string, args: string[]) => {
     if (args[0] === "rev-parse" && args[1] === "--is-inside-work-tree") return { stdout: "true\n" };
+    if (args[0] === "rev-parse" && args[1] === "--verify")
+      return { stdout: upstream ? `${baseCommit}\n` : "" };
     if (args[0] === "rev-parse") return { stdout: "main\n" };
+    if (args[0] === "config") return { stdout: "origin\n" };
+    if (args[0] === "symbolic-ref") return { stdout: "refs/remotes/origin/main\n" };
     if (args[0] === "status") {
       if (failure === "head-status") throw new Error("injected status failure");
       return { stdout: status };
@@ -100,7 +105,7 @@ describe("git diff summary failures", () => {
     expect(summary?.branchCommits).toEqual([]);
 
     const text = await run(prCommand);
-    expect(text).toContain("No upstream tracking branch or no commits ahead of it.");
+    expect(text).toContain("No default base branch found locally.");
     expect(text).not.toContain("Git read failed");
   });
 });
@@ -137,7 +142,7 @@ describe("independent draft truncation markers", () => {
     });
 
     const text = await run(prCommand);
-    expect(text).toContain("upstream file list truncated");
+    expect(text).toContain("PR file list truncated");
     expect(text).not.toContain("HEAD file list truncated");
     expect(text).not.toContain("branch commit list truncated");
   });

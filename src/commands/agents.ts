@@ -28,6 +28,7 @@ import {
 import { listRuns } from "../subagent-store.js";
 import { getSubagentType, listSubagentNames } from "../subagents.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 function showSettings(): void {
@@ -39,7 +40,7 @@ function showSettings(): void {
       chalk.gray("  — 子代理 extended thinking"),
   );
   console.log(
-    `    sidechain:   ${s.sidechainMode === "audit" ? chalk.green("audit (默认)") : chalk.yellow("report")}` +
+    `    sidechain:   ${s.sidechainMode === "audit" ? chalk.green("audit (默认)") : terminalColors.warning("report")}` +
       chalk.gray("  — audit=全量审计 / report=仅最终报告回流"),
   );
   console.log(chalk.gray("    切换: /agents thinking on|off · /agents sidechain audit|report"));
@@ -72,7 +73,7 @@ export const agentsCommand: SlashCommand = {
 
     if (sub === "thinking") {
       if (value !== "on" && value !== "off") {
-        console.log(chalk.yellow("  用法: /agents thinking on|off"));
+        console.log(terminalColors.warning("  用法: /agents thinking on|off"));
         return;
       }
       if (!persistOrReport(ctx.workspaceRoot, { thinking: value === "on" })) return;
@@ -88,13 +89,13 @@ export const agentsCommand: SlashCommand = {
 
     if (sub === "sidechain") {
       if (value !== "audit" && value !== "report") {
-        console.log(chalk.yellow("  用法: /agents sidechain audit|report"));
+        console.log(terminalColors.warning("  用法: /agents sidechain audit|report"));
         return;
       }
       if (!persistOrReport(ctx.workspaceRoot, { sidechainMode: value })) return;
       const next = getSubagentSettings();
       console.log(
-        `  sidechain 模式已切换为 ${chalk.cyan(next.sidechainMode)}` +
+        `  sidechain 模式已切换为 ${terminalColors.highlight(next.sidechainMode)}` +
           chalk.gray(
             next.sidechainMode === "audit"
               ? "（全量：工具调用细节 + 最终报告 —— 审计/调试/Resume 数据源）"
@@ -118,9 +119,9 @@ export const agentsCommand: SlashCommand = {
         s === "completed"
           ? chalk.green(s)
           : s === "interrupted"
-            ? chalk.yellow(s)
+            ? terminalColors.warning(s)
             : s === "running"
-              ? chalk.cyan(s)
+              ? terminalColors.highlight(s)
               : chalk.red(s);
       for (const run of runs) {
         // typeName / description / report / status are model-authored or read
@@ -129,7 +130,7 @@ export const agentsCommand: SlashCommand = {
         // resume key is taken from the command line, not from this row).
         console.log("");
         console.log(
-          `    ${chalk.cyan(sanitizeTerminalText(run.agentId))}  ${sanitizeTerminalText(run.typeName)}  ${statusColor(sanitizeTerminalText(run.status))}  ` +
+          `    ${terminalColors.highlight(sanitizeTerminalText(run.agentId))}  ${run.name ? `@${sanitizeTerminalText(run.name)}  ` : ""}${sanitizeTerminalText(run.typeName)}  ${statusColor(sanitizeTerminalText(run.status))}  ` +
             chalk.gray(run.updatedAt.slice(0, 19).replace("T", " ")),
         );
         console.log(chalk.gray(`      任务: ${sanitizeTerminalText(run.description)}`));
@@ -143,7 +144,9 @@ export const agentsCommand: SlashCommand = {
 
     if (sub && sub !== "list") {
       console.log(
-        chalk.yellow(`  未知子命令 "${sub}"。可用: thinking | sidechain | history | list`),
+        terminalColors.warning(
+          `  未知子命令 "${sub}"。可用: thinking | sidechain | history | list`,
+        ),
       );
       return;
     }
@@ -165,12 +168,14 @@ export const agentsCommand: SlashCommand = {
         // (.claude/agents/*.md frontmatter, or a definition file) — file
         // content, so it is sanitized like the /agents history rows.
         console.log(
-          `    ${chalk.cyan(sanitizeTerminalText(name))} — ${sanitizeTerminalText(type.description)}`,
+          `    ${terminalColors.highlight(sanitizeTerminalText(name))} — ${sanitizeTerminalText(type.description)}`,
         );
         console.log(
           chalk.gray(`      tools: ${type.toolNames.map(sanitizeTerminalText).join(", ")}`),
         );
         if (type.maxTurns) console.log(chalk.gray(`      max turns: ${type.maxTurns}`));
+        if (type.effort)
+          console.log(chalk.gray(`      effort: ${sanitizeTerminalText(type.effort)}`));
         if (type.thinking !== undefined)
           console.log(chalk.gray(`      thinking: ${type.thinking} (frontmatter 覆盖)`));
       }

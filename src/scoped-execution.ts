@@ -8,6 +8,7 @@ import {
   registerHooksFromConfig,
   trustHooksConfig,
 } from "./hooks-config.js";
+import { forModel } from "./multimodal.js";
 import { mergePermissionPolicies, type PermissionPolicy } from "./permission-policy.js";
 import type { SkillDefinition } from "./skills.js";
 import type { AskUserFn, HookRunner, ModelConfig } from "./types.js";
@@ -119,11 +120,11 @@ export function activeSkillModel(
 ): ModelConfig {
   const skill = activeSkill(sessionId, scopeId);
   if (!skill) return parent;
-  return {
-    ...parent,
-    ...(skill.model && skill.model !== "inherit" ? { model: skill.model } : {}),
-    ...(skill.effort ? { options: { ...parent.options, effort: skill.effort } } : {}),
-  };
+  const selected =
+    skill.model && skill.model !== "inherit" ? forModel(parent, skill.model) : parent;
+  return skill.effort
+    ? { ...selected, options: { ...selected.options, effort: skill.effort } }
+    : selected;
 }
 
 /**

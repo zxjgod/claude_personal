@@ -67,6 +67,37 @@ describe("gatherGitContext", () => {
 });
 
 describe("gatherDiffSummary", () => {
+  it("compares a pushed feature branch to the remote default or an explicit PR base", async () => {
+    if (!hasGit) return;
+    fs.writeFileSync(path.join(repo, "base.txt"), "base");
+    git(["add", "base.txt"], repo);
+    git(["commit", "-m", "base"], repo);
+    git(["remote", "add", "origin", "."], repo);
+    git(["update-ref", "refs/remotes/origin/trunk", "HEAD"], repo);
+    git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"], repo);
+    git(["switch", "-c", "feature"], repo);
+    fs.writeFileSync(path.join(repo, "feature.txt"), "feature");
+    git(["add", "feature.txt"], repo);
+    git(["commit", "-m", "feature change"], repo);
+    git(["update-ref", "refs/remotes/origin/feature", "HEAD"], repo);
+    git(["branch", "--set-upstream-to=origin/feature"], repo);
+
+    expect(await gatherDiffSummary(repo, { prBase: "" })).toMatchObject({
+      errors: [],
+      comparisonBase: "origin/trunk",
+      upstreamFiles: [{ path: "feature.txt", status: "A" }],
+      branchCommits: ["feature change"],
+    });
+    expect(await gatherDiffSummary(repo, { prBase: "origin/feature" })).toMatchObject({
+      errors: [],
+      comparisonBase: "origin/feature",
+      upstreamFiles: [],
+    });
+    expect(await gatherDiffSummary(repo, { prBase: "missing" })).toMatchObject({
+      errors: ["pr-base"],
+    });
+  });
+
   it("treats a missing upstream as a legitimate empty result", async () => {
     if (!hasGit) return;
     fs.writeFileSync(path.join(repo, "a.txt"), "hello");

@@ -42,7 +42,7 @@ import { userConfigRoot } from "../settings.js";
 import { registerSkill, type SkillContext, type SkillDefinition } from "../skills.js";
 import { warnUnknownDiskFields } from "../utils/config-diagnostics.js";
 import { loadDiskEntries, skillDiskLayout } from "../utils/disk-loader.js";
-import { expandDiskTemplate } from "../utils/disk-template.js";
+import { expandDiskTemplate, templateArgumentHint } from "../utils/disk-template.js";
 import {
   frontmatterList,
   frontmatterString,
@@ -80,6 +80,7 @@ const SKILL_FIELDS = [
   "effort",
   "hooks",
   "allowed-tools",
+  "argument-hint",
   "allowedTools",
   "disallowed-tools",
   "disallowedTools",
@@ -115,8 +116,9 @@ function defFromFile(
   const effort =
     rawEffort && /^(low|medium|high|xhigh|max)$/.test(rawEffort) ? rawEffort : undefined;
   return {
-    name: asString(fm.name) || name,
+    name: asString(fm.name)?.trim() || name,
     description: asString(fm.description) || `Disk skill "${name}"`,
+    argumentHint: asString(fm["argument-hint"]) || templateArgumentHint(parsed.body),
     group: asString(fm.group),
     whenToUse: asString(fm.whenToUse),
     source: "disk",
@@ -165,7 +167,10 @@ export function loadSkillsDir(
     parse: (entry) => {
       const parsed = parseFrontmatter(entry.raw);
       warnUnknownDiskFields(entry.file, parsed.frontmatter, SKILL_FIELDS);
-      return defFromFile(entry.name, parsed, true, path.resolve(entry.root) === userRoot);
+      return {
+        ...defFromFile(entry.name, parsed, true, path.resolve(entry.root) === userRoot),
+        sourcePath: entry.file,
+      };
     },
     register: (skill) =>
       registerSkill(

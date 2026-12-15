@@ -98,12 +98,13 @@ export function loadConfig(): ModelConfig {
     config.options = { ...config.options, theme: settings.theme };
   }
 
-  const imageInputOverride = process.env.LLM_SUPPORTS_IMAGES ?? "";
-  if (/^(true|false|1|0)$/i.test(imageInputOverride)) {
-    config.options = {
-      ...(config.options ?? {}),
-      supportsImages: /^(true|1)$/i.test(imageInputOverride),
-    };
+  for (const [option, value] of [
+    ["globalSupportsImages", process.env.LLM_SUPPORTS_IMAGES],
+    ["globalSupportsAudio", process.env.LLM_SUPPORTS_AUDIO],
+  ] as const) {
+    if (value && /^(true|false|1|0)$/i.test(value)) {
+      config.options = { ...config.options, [option]: /^(true|1)$/i.test(value) };
+    }
   }
 
   // Fallback model chain (same provider). Precedence: official

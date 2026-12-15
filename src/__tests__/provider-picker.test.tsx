@@ -1,10 +1,12 @@
 import { render } from "ink-testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { providerCommand } from "../commands/provider.js";
+import { modelCommand } from "../commands/model.js";
 import type { CommandContext } from "../commands/types.js";
 import { applyProfile, loadProviderProfiles, type ProviderProfile } from "../provider-profiles.js";
 import { promptSelectMenu } from "../tui/cli-interactive.js";
-import { ProviderPicker } from "../tui/ProviderPicker.js";
+import { ModelPicker } from "../tui/ModelPicker.js";
+import { runModelPicker } from "../tui/model-picker-flow.js";
+import { TuiStore } from "../tui/store.js";
 
 vi.mock("../provider-profiles.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../provider-profiles.js")>();
@@ -49,7 +51,7 @@ afterEach(() => {
 });
 
 describe("provider picker display and identity", () => {
-  it("raw /provider selects by the original value, not the sanitized label", async () => {
+  it("raw /model --profile selects by the original value", async () => {
     const profile: ProviderProfile = {
       name: RAW_NAME,
       provider: "openai",
@@ -65,7 +67,7 @@ describe("provider picker display and identity", () => {
     const ctx = makeContext();
     const restoreTTY = forceStdinTTY();
     try {
-      await providerCommand.run("", ctx);
+      await modelCommand.run("--profile", ctx);
     } finally {
       restoreTTY();
     }
@@ -75,19 +77,45 @@ describe("provider picker display and identity", () => {
     expect(applyProfile).toHaveBeenCalledWith(ctx.modelConfig, profile);
   });
 
-  it("Ink ProviderPicker sanitizes the rendered name but resolves the raw name", async () => {
-    const resolve = vi.fn();
-    const overlay = {
-      kind: "providerPicker" as const,
-      profiles: [{ name: RAW_NAME, label: "openai/gpt-4o", current: true }],
-      resolve,
+  it("resolves a saved profile by unique prefix without changing ordinary model ID input", async () => {
+    const profile: ProviderProfile = {
+      name: "relay-prod",
+      provider: "openai",
+      model: "gpt-4o",
+      apiKey: "profile-key",
     };
-    const { lastFrame, stdin, unmount } = render(<ProviderPicker overlay={overlay} />);
-    await flush();
-    expect(lastFrame()).toContain("relay");
-    expect(lastFrame()).not.toContain("\x1b[31m");
-    stdin.write("\r");
-    expect(resolve).toHaveBeenCalledWith(RAW_NAME);
-    unmount();
+    vi.mocked(loadProviderProfiles).mockReturnValue([profile]);
+    const ctx = makeContext();
+    await modelCommand.run("--profile relay", ctx);
+    expect(applyProfile).toHaveBeenCalledWith(ctx.modelConfig, profile);
+    await modelCommand.run("local-model", ctx);
+    expect(ctx.modelConfig.model).toBe("local-model");
+  });
+
+  it("Ink's model picker sanitizes the name and applies the original profile", async () => {
+    const profile: ProviderProfile = {
+      name: RAW_NAME,
+      provider: "openai",
+      model: "gpt-4o",
+      apiKey: "profile-key",
+    };
+    vi.mocked(loadProviderProfiles).mockReturnValue([profile]);
+    const ctx = makeContext();
+    const store = new TuiStore("openai/gpt-4o");
+    const pending = runModelPicker(store, ctx.modelConfig, ctx.workspaceRoot);
+    const overlay = store.getSnapshot().overlay;
+    if (overlay?.kind !== "modelPicker") throw new Error("Model picker did not open");
+    const { lastFrame, stdin, unmount } = render(<ModelPicker overlay={overlay} />);
+    try {
+      await flush();
+      expect(lastFrame()).toContain("relay");
+      expect(lastFrame()).not.toContain("\x1b[31m");
+      stdin.write("\u001b[B\r");
+      await pending;
+      expect(applyProfile).toHaveBeenLastCalledWith(ctx.modelConfig, profile);
+    } finally {
+      unmount();
+      store.cancelOverlays();
+    }
   });
 });

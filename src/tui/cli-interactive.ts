@@ -15,6 +15,7 @@
 import { addAbortListener } from "node:events";
 import chalk from "chalk";
 import type { ReplInput } from "../cli-input.js";
+import { matchSlashCommands } from "../commands/names.js";
 import { formatCommandMenuRow } from "./command-menu-layout.js";
 import { t } from "./i18n.js";
 import {
@@ -23,7 +24,7 @@ import {
   truncateVisual,
   visualWidth,
 } from "./terminal-width.js";
-import { palette } from "./theme.js";
+import { palette, terminalColors } from "./theme.js";
 
 export interface CommandInfo {
   name: string;
@@ -262,12 +263,6 @@ interface WidgetState {
   selected: number;
 }
 
-function filterCommands(buffer: string, commands: CommandInfo[]): CommandInfo[] {
-  if (!buffer.startsWith("/")) return [];
-  const query = buffer.slice(1).split(/\s+/)[0]!.toLowerCase();
-  return commands.filter((c) => c.name.toLowerCase().startsWith(query)).slice(0, MAX_SUGGESTIONS);
-}
-
 export function createRawInputReader(opts: {
   commands: CommandInfo[];
   input?: NodeJS.ReadStream;
@@ -292,7 +287,9 @@ export function createRawInputReader(opts: {
 
     // Dropdown for slash commands.
     if (state.suggestions.length > 0) {
-      for (let i = 0; i < state.suggestions.length; i++) {
+      const start = Math.max(0, state.selected - MAX_SUGGESTIONS + 1);
+      const end = Math.min(start + MAX_SUGGESTIONS, state.suggestions.length);
+      for (let i = start; i < end; i++) {
         const s = state.suggestions[i]!;
         const selected = i === state.selected;
         const color = chalk.hex(selected ? palette.commandSelected : palette.secondary);
@@ -341,6 +338,7 @@ export function createRawInputReader(opts: {
       const region = new Region(output);
       const state: WidgetState = { buffer: "", cursor: 0, suggestions: [], selected: 0 };
       let suggestionsDismissed = false;
+      let selectionMoved = false;
       let suggestionBuffer = state.buffer;
 
       const repaint = () => {
@@ -349,8 +347,12 @@ export function createRawInputReader(opts: {
         if (state.buffer !== suggestionBuffer) {
           suggestionBuffer = state.buffer;
           suggestionsDismissed = false;
+          selectionMoved = false;
+          state.selected = 0;
         }
-        state.suggestions = suggestionsDismissed ? [] : filterCommands(state.buffer, opts.commands);
+        state.suggestions = suggestionsDismissed
+          ? []
+          : matchSlashCommands(state.buffer, opts.commands);
         if (state.selected >= state.suggestions.length) state.selected = 0;
         const { lines, cursorRow, cursorCol } = renderWidget(state);
         region.paint(lines);
@@ -382,8 +384,11 @@ export function createRawInputReader(opts: {
       const handleKey = (key: Key): void => {
         switch (key.name) {
           case "enter": {
-            // Enter always submits. Use Tab to accept a completion.
-            cleanup(state.buffer);
+            // Keep a typed prefix verbatim unless the user chose a suggestion.
+            const chosen = state.suggestions[state.selected];
+            cleanup(
+              chosen && (selectionMoved || state.buffer === "/") ? `/${chosen.name}` : state.buffer,
+            );
             return;
           }
           case "c":
@@ -426,6 +431,7 @@ export function createRawInputReader(opts: {
             return;
           case "up":
             if (state.suggestions.length > 0) {
+              selectionMoved = true;
               state.selected =
                 (state.selected - 1 + state.suggestions.length) % state.suggestions.length;
               repaint();
@@ -433,6 +439,7 @@ export function createRawInputReader(opts: {
             return;
           case "down":
             if (state.suggestions.length > 0) {
+              selectionMoved = true;
               state.selected = (state.selected + 1) % state.suggestions.length;
               repaint();
             }
@@ -609,7 +616,7 @@ export function promptPermissionMenu(opts: {
       const top = chalk.dim("┌" + "─".repeat(width - 2) + "┐");
       const bottom = chalk.dim("└" + "─".repeat(width - 2) + "┘");
       const lines: string[] = [top];
-      lines.push(boxLine(chalk.bold.cyan(t("ui.permission.title")), width));
+      lines.push(boxLine(terminalColors.highlight.bold(t("ui.permission.title")), width));
       lines.push(boxLine("", width));
 
       if (header) {
@@ -626,7 +633,7 @@ export function promptPermissionMenu(opts: {
       if (riskHint) {
         lines.push(boxLine("", width));
         // P1-4: Better formatting for risk hints
-        lines.push(boxLine("  " + chalk.yellow("⚠️ " + riskHint), width));
+        lines.push(boxLine("  " + terminalColors.warning("⚠︎ " + riskHint), width));
       }
 
       lines.push(bottom);
@@ -634,10 +641,10 @@ export function promptPermissionMenu(opts: {
       lines.push(chalk.gray(`  ${t("ui.permission.chooseAction")}`));
 
       options.forEach((opt, i) => {
-        const marker = i === selected ? chalk.cyan("❯ ") : "  ";
+        const marker = i === selected ? terminalColors.highlight("❯ ") : "  ";
         const label = `[${i + 1}] ${opt.label}`;
         const desc = chalk.dim(` — ${opt.desc}`);
-        lines.push(`${marker}${i === selected ? chalk.cyan(label) : label}${desc}`);
+        lines.push(`${marker}${i === selected ? terminalColors.highlight(label) : label}${desc}`);
       });
 
       lines.push("");
@@ -737,7 +744,7 @@ export function promptSelectMenu(opts: {
       const top = chalk.dim("┌" + "─".repeat(width - 2) + "┐");
       const bottom = chalk.dim("└" + "─".repeat(width - 2) + "┘");
       const lines: string[] = [top];
-      lines.push(boxLine(chalk.bold.cyan(header), width));
+      lines.push(boxLine(terminalColors.highlight.bold(header), width));
       lines.push(boxLine("", width));
       for (const ql of wrapPlain(question, width - 4)) {
         lines.push(boxLine(ql, width));
@@ -745,10 +752,10 @@ export function promptSelectMenu(opts: {
       lines.push(bottom);
       lines.push("");
       options.forEach((opt, i) => {
-        const pointer = i === cursor ? chalk.cyan("❯ ") : "  ";
+        const pointer = i === cursor ? terminalColors.highlight("❯ ") : "  ";
         const box = multi ? (checked.has(i) ? "[x] " : "[ ] ") : "";
         const label = `${box}${opt.label}`;
-        const rendered = i === cursor ? chalk.cyan(label) : label;
+        const rendered = i === cursor ? terminalColors.highlight(label) : label;
         lines.push(`${pointer}${rendered}`);
         if (opt.description) {
           lines.push(`    ${chalk.dim(truncate(opt.description, width - 6))}`);

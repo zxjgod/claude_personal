@@ -18,7 +18,9 @@ import { isAxScreenReaderEnabled } from "../ax-screen-reader.js";
 import { beginUserTurn } from "./../checkpoint.js";
 import { formatCliError } from "./../cli-errors.js";
 import type { InteractiveToolCheckpoint } from "../cli-session.js";
-import type { CommandContext } from "./../commands.js";
+import { loopControlAction } from "../commands/loop.js";
+import { isExitInput } from "../commands/names.js";
+import type { CommandContext, CommandResult } from "./../commands.js";
 import { handleSlashCommand } from "./../commands.js";
 import { debugLogger } from "../debug-logger.js";
 import { withLoopBudget } from "../loop-budget.js";
@@ -26,20 +28,17 @@ import type { LoopTicket } from "../loop-runtime.js";
 import { currentLoop, displayLoopInput } from "../loop-runtime.js";
 import { type LoopTurnOutcome, runLoopTurn } from "../loop-turn.js";
 import { loopVerificationTools } from "../loop-verification-tools.js";
-import {
-  applyProfile,
-  loadProviderProfiles,
-  type ProviderProfile,
-} from "./../provider-profiles.js";
+import { forModel, supportsImageInput } from "../multimodal.js";
 import type { TaskState } from "../session-memory.js";
 import { normalizeFinishReason } from "../session-memory.js";
 import { formatSpeculationLine } from "./../speculation.js";
 import { estimateContextUsed, estimateTokens, estimateTokensQuick } from "../token-estimator.js";
 import { matchesScheduleScope, type ScheduledInput } from "../tools/extended/schedule-scope.js";
 import { startScheduler } from "../tools/extended/scheduler.js";
+import { getTodos } from "../tools/extended/todo.js";
 import { killOwnedSessionJobs } from "../tools/job-store.js";
 import { drainNotifications, formatNotificationLine } from "../tools/notifications.js";
-import { expandFileRefs } from "../tools/utils/file-refs.js";
+import { expandPromptRefs } from "../tools/utils/file-refs.js";
 import type {
   AskUserFn,
   ContentBlock,
@@ -56,7 +55,7 @@ import { APP_VERSION } from "../version.js";
 import { App } from "./App.js";
 import { printBanner, renderBannerLines } from "./banner.js";
 import { readClipboardImageBase64 } from "./clipboard-image.js";
-import { runAgentsMenu, runMemoryApprovalMenu } from "./command-menu-flow.js";
+import { chooseCommandArgs, runMemoryApprovalMenu } from "./command-menu-flow.js";
 import { EFFORT_DESCRIPTIONS, getEffort } from "./effort.js";
 import { completeFiles as completeFilesInRoot } from "./file-completions.js";
 import { messagesToTranscript } from "./history-replay.js";
@@ -67,17 +66,12 @@ import { InputQueue } from "./input-queue.js";
 import { runLoopMenu } from "./loop-menu-flow.js";
 import { runModelPicker } from "./model-picker-flow.js";
 import { expandPastedChips, makePasteChip } from "./paste-chip.js";
-import { permissionPresentation } from "./permission-presentation.js";
+import { approvalInput, permissionPresentation } from "./permission-presentation.js";
 import { applyRewindChoice, rewindEntries } from "./rewind-flow.js";
 import { lookupContextWindow } from "./session-stats.js";
-import {
-  EXIT_DOUBLE_PRESS_MS,
-  type ProviderPickerItem,
-  type SessionPickerItem,
-  TuiStore,
-} from "./store.js";
+import { EXIT_DOUBLE_PRESS_MS, type SessionPickerItem, TuiStore } from "./store.js";
 import { StreamBuffer } from "./stream-buffer.js";
-import { sanitizeTerminalText, truncateVisual } from "./terminal-width.js";
+import { sanitizeTerminalText } from "./terminal-width.js";
 import { applyTheme } from "./theme.js";
 import { buildPermissionDiff } from "./tool-output.js";
 import { useStoreSelector } from "./useStoreSelector.js";
@@ -110,16 +104,12 @@ export interface TuiAgentDeps {
   prefetch?: (latestUserText: string) => Promise<string | null>;
   /** M36: opt-in tool-batch digest (undefined = disabled). */
   summarizeToolBatch?: (prompt: string) => Promise<string | null>;
-  /** Persist the turn's task state + terminal reason. */
-  /** Persist the session. Returns a promise when the save is awaitable (the
-   *  CLI's implementation resolves once the write flushed) — the TUI /exit
-   *  path awaits it instead of racing process.exit (review fix). */
+  /** Persist the session, optionally recording the task state and terminal reason. */
   onSave: (taskState?: TaskState, lastTerminalReason?: string) => void | Promise<void>;
   toolCheckpoint?: InteractiveToolCheckpoint;
   saveModelContinuation?: (messages: Message[]) => Promise<void>;
   onScheduledTurnSave?: (scheduledInputKey: string) => Promise<void>;
   assertCurrentHistory?: () => Promise<void>;
-  onJobShutdown?: () => void | Promise<void>;
 }
 
 /** Resolve one complete turn prompt. The live builder owns dynamic sections. */
@@ -200,6 +190,7 @@ export async function runTurn(
   askUserQuestion: (q: UserQuestion) => Promise<string[] | null>,
   queue: InputQueue,
   prepareQueuedLine: (text: string) => Promise<ContentBlock[] | null>,
+  readOnly?: true,
 ): Promise<void> {
   const scope = {
     workspaceRoot: deps.getWorkspaceRoot?.() ?? deps.workspaceRoot,
@@ -223,6 +214,7 @@ export async function runTurn(
           prepareQueuedLine,
           ticket,
           instruction,
+          readOnly,
         ),
       verifying: () => {
         store.setBusy(true);
@@ -253,7 +245,7 @@ export async function runTurn(
     store.setBusy(false);
     store.setSpinner("idle");
     store.setActivityLabel(null);
-    if (!deps.toolCheckpoint?.failure) deps.onSave();
+    if (!deps.toolCheckpoint?.failure) await deps.onSave();
   }
 }
 
@@ -267,6 +259,7 @@ async function runTurnBody(
   prepareQueuedLine: (text: string) => Promise<ContentBlock[] | null>,
   ticket: LoopTicket | null,
   instruction: string,
+  readOnly?: true,
 ): Promise<LoopTurnOutcome> {
   let outcome: LoopTurnOutcome = {};
   // Initialize debug monitoring if enabled via DEBUG_STREAM env var
@@ -294,11 +287,14 @@ async function runTurnBody(
   // Live session id (see TuiDeps.getSessionId): reads session.id at turn
   // start so /resume's in-place rewrite can't leave checkpoint buckets split.
   const sid = deps.getSessionId?.() ?? deps.sessionId;
+  store.setSubagentSession(sid, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
   const cancelPrompts = () => store.cancelOverlays(true);
   controller.signal.addEventListener("abort", cancelPrompts, { once: true });
-  const roundConfig = ticket
-    ? { ...deps.modelConfig, options: { ...deps.modelConfig.options, ccrLoopExecution: ticket } }
-    : deps.modelConfig;
+  const roundConfig = {
+    ...deps.modelConfig,
+    onModelUsage: sessionStats?.observer(),
+    ...(ticket && { options: { ...deps.modelConfig.options, ccrLoopExecution: ticket } }),
+  };
   const loop = agentLoop(deps.messages, deps.tools, withLoopBudget(deps.callModel), roundConfig, {
     requireToolBatchCheckpoint: deps.toolCheckpoint ? "mutating" : undefined,
     saveToolBatchProgress: deps.toolCheckpoint?.save,
@@ -307,7 +303,9 @@ async function runTurnBody(
     toolContext: {
       workspaceRoot: deps.getWorkspaceRoot?.() ?? deps.workspaceRoot,
       sessionId: sid,
+      interactiveSubagents: true,
       permissionMode: store.getPermissionMode(),
+      readOnly,
       getPermissionMode: () => store.getPermissionMode(),
       setPermissionMode: (mode) => store.setPermissionMode(mode),
       modelConfig: roundConfig,
@@ -318,30 +316,11 @@ async function runTurnBody(
       permissionPolicy: deps.getPermissionPolicy?.() ?? deps.permissionPolicy,
       allowedDirectories: deps.allowedDirectories,
       hooks: deps.hooks,
-      // Stream nested sub-agent (Task) activity into the transcript live, so
-      // its Reads/Greps appear as they happen rather than dumping in a block
-      // when the Task finishes.
       // Batch C2: ExitPlanMode surfaces the agent's plan as the official
       // "Ready to code?" overlay; the verdict (plus any editor-revised plan)
       // flows straight back into the tool's result.
       requestPlanApproval: (plan) => store.askPlanApproval(plan),
-      onSubAgentProgress: (ev) => {
-        // subagentName is the model-controlled `subagent_type`, toolName is
-        // server-controlled for MCP, and the detail is the tool input — a
-        // notice row is rendered verbatim, so sanitize before composing it.
-        const name = sanitizeTerminalText(ev.subagentName);
-        if (ev.phase === "tool_use") {
-          const d = toolDetail(ev.input);
-          store.addSubAgentActivity(
-            `    ⎿ [${name}] ${capitalize(sanitizeTerminalText(ev.toolName ?? "tool"))}${d ? `(${truncate(sanitizeTerminalText(d), 80)})` : ""}`,
-          );
-        } else if (ev.phase === "done") {
-          store.setActivityLabel(null);
-          const doneLabel =
-            ev.reason === "end_turn" ? "done" : `stopped (${ev.reason ?? "unknown"})`;
-          store.addSubAgentActivity(`    ⎿ [${name}] ${doneLabel}`);
-        }
-      },
+      onSubAgentProgress: (event) => store.reportSubagent(sid, event),
     },
     askUser,
     abortSignal: controller.signal,
@@ -349,7 +328,7 @@ async function runTurnBody(
     // M36: background memory/skill prefetch + (opt-in) tool-batch digest.
     prefetch: deps.prefetch,
     summarizeToolBatch: deps.summarizeToolBatch,
-    // M5: resolved per turn so /provider switches are picked up.
+    // M5: resolved per turn so endpoint switches are picked up.
     fastModel: deps.fastModelFactory?.() ?? undefined,
     // M36: type-ahead. The loop drains queued input at each turn boundary and
     // continues the SAME turn with it (kernel §9), so a message typed while the
@@ -358,6 +337,7 @@ async function runTurnBody(
     // dispatch, chip expansion — see dispatchQueuedLine); null = handled
     // locally, nothing to inject. The drain also re-syncs the "queued N" badge.
     drainQueuedInput: async () => {
+      if (readOnly) return [];
       const drained = queue.drain();
       const out: ContentBlock[][] = [];
       if (drained.length > 0) {
@@ -434,8 +414,6 @@ async function runTurnBody(
   let streamedCharsThisCall = 0;
   let turnInputTokens = 0;
   let turnOutputTokens = 0;
-  let usageModel = roundConfig.model;
-  const usageProvider = roundConfig.provider;
   const liveTokens = () => committedOutputTokens + Math.round(streamedCharsThisCall / 4);
   // Coalesce high-frequency text deltas: buffer them and flush text + token
   // estimate together at ~30fps (one store emit per frame, not per token).
@@ -543,16 +521,6 @@ async function runTurnBody(
         case "usage":
           turnInputTokens += event.usage.input_tokens;
           turnOutputTokens += event.usage.output_tokens;
-          sessionStats?.addUsage(
-            event.usage.input_tokens,
-            event.usage.output_tokens,
-            {
-              read: event.usage.cache_read_input_tokens,
-              creation: event.usage.cache_creation_input_tokens,
-            },
-            usageModel,
-            usageProvider,
-          );
           store.addUsage(
             event.usage.input_tokens,
             event.usage.output_tokens,
@@ -581,9 +549,8 @@ async function runTurnBody(
         case "model_switched":
           // Top10 follow-up E5: the fallback chain changed models — a
           // dedicated event, no longer smuggled in as a "compacted" summary.
-          usageModel = event.to;
           store.addNotice(`⇄ Switched to fallback model: ${event.to} (was ${event.from})`);
-          deps.modelConfig.model = event.to;
+          Object.assign(deps.modelConfig, forModel(deps.modelConfig, event.to));
           // Review fix ("fallback 切模后 TUI 状态仍是旧模型"): keep the status
           // bar model label and the context gauge in sync with the new model.
           store.setModel(event.to, `${deps.modelConfig.provider}/${event.to}`);
@@ -674,15 +641,6 @@ function toolDetail(input?: Record<string, unknown>): string {
   return "";
 }
 
-function capitalize(name: string): string {
-  return name.length === 0 ? name : name[0]!.toUpperCase() + name.slice(1);
-}
-
-function truncate(value: string, max: number): string {
-  // P3-15: column-aware truncation (see truncateVisual).
-  return truncateVisual(value, max);
-}
-
 const consoleCaptureContext = new AsyncLocalStorage<string[]>();
 let installedConsoleDispatcher: typeof console.log | undefined;
 
@@ -708,107 +666,18 @@ export async function captureConsole<T>(
   return { lines, result };
 }
 
-/**
- * Drive the interactive /resume flow: list saved sessions, let the user pick
- * one from the scrollable overlay, then restore it. Restoration mutates the
- * live `messages` array in place (via the shared CommandContext.resumeSession)
- * and replays the prior conversation into the transcript — all without an LLM
- * call, so it costs zero tokens. The picked session also becomes the save
- * target for subsequent turns (resumeSession updates the REPL's sessionId).
- */
-async function runResumePicker(store: TuiStore, deps: TuiDeps): Promise<void> {
-  const ctx = deps.makeCommandContext();
-  const persistence = ctx.persistence;
-  if (!persistence || !ctx.resumeSession) {
-    store.addNotice("  Session persistence is not available.");
-    return;
-  }
-
-  const metas = await persistence.searchSessions("");
-  if (metas.length === 0) {
-    store.addNotice("  No saved sessions to resume.");
-    return;
-  }
-
-  // Cap the picker so a huge history dir can't trigger hundreds of file reads
-  // (metas are already sorted pinned-first, most-recent-first).
-  const MAX_SHOWN = 50;
-  const shown = metas.slice(0, MAX_SHOWN);
-
-  const items: SessionPickerItem[] = [];
-  for (const meta of shown) {
+async function savedSessionItems(ctx: CommandContext): Promise<SessionPickerItem[]> {
+  const metas = (await ctx.persistence?.searchSessions("")) ?? [];
+  return metas.slice(0, 50).map((meta) => {
     const when = new Date(meta.updatedAt).toLocaleString();
     const plural = meta.messageCount === 1 ? "msg" : "msgs";
-    items.push({
+    return {
       sessionId: meta.sessionId,
       label: `${meta.pinned ? "📌 " : ""}${meta.sessionId.slice(0, 8)} · ${meta.messageCount} ${plural} · ${when} · ${meta.completed ? "done" : "open"}`,
       preview: meta.preview || undefined,
       current: meta.sessionId === ctx.sessionId,
-    });
-  }
-
-  const chosen = await store.pickSession(items);
-  if (!chosen) {
-    store.addNotice("  Resume cancelled.");
-    return;
-  }
-
-  // Restore. resumeSession console.logs a one-liner; capture it so it doesn't
-  // corrupt the Ink frame, then surface our own notice instead.
-  const { result: ok } = await captureConsole(() => ctx.resumeSession!(chosen));
-  if (!ok) {
-    store.addNotice(`  Could not resume session ${chosen.slice(0, 8)}.`);
-    return;
-  }
-
-  // `messages` was mutated in place by resumeSession — replay it on screen so
-  // the restored conversation is visible and scrollable.
-  const transcript = messagesToTranscript(deps.messages);
-  store.addNotice(
-    `  ── Resumed ${chosen.slice(0, 8)} · ${deps.messages.length} messages restored (0 tokens) ──`,
-  );
-  store.loadTranscript(transcript);
-  // D1: the resumed conversation is a different session — restart the tip
-  // rotation so its tips can all play again.
-  store.resetTipPool();
-}
-
-/**
- * Drive the interactive /provider flow: list saved API endpoint profiles from
- * .claude/providers.json, let the user pick one from the overlay, then swap the
- * live ModelConfig in place. No LLM call — the next turn uses the new endpoint.
- */
-async function runProviderPicker(store: TuiStore, deps: TuiDeps): Promise<void> {
-  const profiles = loadProviderProfiles(deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
-  if (profiles.length === 0) {
-    store.addNotice("  No provider profiles. Create .claude/providers.json to use /provider.");
-    return;
-  }
-
-  const cfg = deps.modelConfig;
-  const items: ProviderPickerItem[] = profiles.map((p: ProviderProfile) => ({
-    name: p.name,
-    label: `${p.provider ?? "openai"}/${p.model ?? "default"}`,
-    detail: p.baseURL,
-    current: (p.provider ?? "openai") === cfg.provider && (!p.model || p.model === cfg.model),
-  }));
-
-  const chosen = await store.pickProvider(items);
-  if (!chosen) {
-    store.addNotice("  Provider switch cancelled.");
-    return;
-  }
-  const profile = profiles.find((p) => p.name === chosen);
-  if (!profile) return;
-
-  const prev = `${cfg.provider}/${cfg.model}`;
-  applyProfile(cfg, profile);
-  store.setModel(cfg.model, `${cfg.provider}/${cfg.model}`);
-  // The new model may have a different context window (and price) — the gauge
-  // must resize with it or it would plot the next model's usage against the
-  // previous model's limit.
-  store.setContextLimit(lookupContextWindow(cfg.model) ?? 0);
-  store.addNotice(`  Provider: ${prev} → ${cfg.provider}/${cfg.model} (${profile.name})`);
+    };
+  });
 }
 
 /**
@@ -832,9 +701,14 @@ async function drainFollowUpTurns(
   queue: InputQueue,
   buildUserContent: (text: string) => ContentBlock[],
 ): Promise<void> {
-  const prepare = queuedLinePreparer(store, deps, sessionId, buildUserContent);
+  const prepare = queuedLinePreparer(store, deps, sessionId, buildUserContent, controller.signal);
   let followUps = 0;
-  while (!deps.toolCheckpoint?.failure && queue.hasPending && followUps < MAX_FOLLOWUP_TURNS) {
+  while (
+    !controller.signal.aborted &&
+    !deps.toolCheckpoint?.failure &&
+    queue.hasPending &&
+    followUps < MAX_FOLLOWUP_TURNS
+  ) {
     followUps++;
     for (const text of queue.drain()) {
       // Echo + prefix dispatch happen at INJECTION time (dispatchQueuedLine);
@@ -843,14 +717,14 @@ async function drainFollowUpTurns(
       if (blocks === null) continue;
       // P0-3: queued turns are rewindable too (tagged boundary).
       const followUpMsg: Message = { role: "user", content: blocks };
-      beginUserTurn(sessionId(), followUpMsg);
+      beginUserTurn(sessionId(), followUpMsg, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
       deps.messages.push(followUpMsg);
     }
     store.setQueuedInputs(queue.size);
     store.setQueuedMessages(queue.snapshot());
     await runTurn(store, deps, controller, askUser, askUserQuestion, queue, prepare);
   }
-  if (deps.toolCheckpoint?.failure) return;
+  if (controller.signal.aborted || deps.toolCheckpoint?.failure) return;
   if (queue.hasPending) {
     const dropped = queue.drain();
     store.setQueuedInputs(0);
@@ -868,7 +742,7 @@ async function drainFollowUpTurns(
  * chosen command through the normal path — this only picks.
  */
 async function runCommandPicker(store: TuiStore, deps: TuiDeps): Promise<string | null> {
-  const items = deps.commands.map((c) => ({ name: c.name, description: c.description }));
+  const items = deps.commands;
   if (items.length === 0) {
     store.addNotice("  No commands available.");
     return null;
@@ -971,9 +845,9 @@ async function runBashMode(
         },
       ],
     };
-    beginUserTurn(sessionId(), userMsg);
+    beginUserTurn(sessionId(), userMsg, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
     deps.messages.push(userMsg);
-    const prepare = queuedLinePreparer(store, deps, sessionId, buildUserContent);
+    const prepare = queuedLinePreparer(store, deps, sessionId, buildUserContent, controller.signal);
     try {
       await runTurn(store, deps, controller, askUser, askUserQuestion, queue, prepare);
       await drainFollowUpTurns(
@@ -999,7 +873,7 @@ async function runBashMode(
 
 /**
  * B2: `#note` memory mode. Appends to CLAUDE.md with the same formatting as
- * /memory add, echoes the line with the blue "#" marker, and confirms. No
+ * /memory add, echoes the line with the lavender "#" marker, and confirms. No
  * model turn — the memory enters context through CLAUDE.md on later builds.
  */
 function runMemoryMode(store: TuiStore, deps: TuiDeps, note: string): void {
@@ -1055,18 +929,38 @@ export async function dispatchQueuedLine(
   return text;
 }
 
-/** Compose dispatchQueuedLine + chip expansion into runTurn's queue preparer. */
+async function promptAttachments(
+  store: TuiStore,
+  deps: TuiDeps,
+  text: string,
+  signal: AbortSignal,
+) {
+  const { blocks, notes } = await expandPromptRefs(
+    text,
+    deps.getWorkspaceRoot?.() ?? deps.workspaceRoot,
+    deps.modelConfig,
+    signal,
+  );
+  signal.throwIfAborted();
+  for (const note of notes) store.addNotice(note);
+  return blocks;
+}
+
+/** Expand only literal user input. Shell output must never trigger file or clipboard reads. */
 function queuedLinePreparer(
   store: TuiStore,
   deps: TuiDeps,
   sessionId: () => string,
   buildUserContent: (text: string) => ContentBlock[],
+  signal: AbortSignal,
 ): (text: string) => Promise<ContentBlock[] | null> {
   return async (text) => {
     const injected = await dispatchQueuedLine(store, deps, sessionId, text);
     if (injected === null) return null;
     await deps.assertCurrentHistory?.();
-    return buildUserContent(injected);
+    if (injected !== text) return [{ type: "text", text: injected }];
+    const blocks = await promptAttachments(store, deps, text, signal);
+    return [...buildUserContent(text), ...blocks];
   };
 }
 
@@ -1084,7 +978,8 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
   // Local slash handling owns a submission just like a model turn. Once a
   // slash is deferred, later input stays behind it in submission order instead
   // of jumping ahead through the model-text queue.
-  const submissionActiveRef = useRef(false);
+  const activeSubmission = useRef<Promise<void> | null>(null);
+  const exitRequested = useRef(false);
   const deferredSubmissionRef = useRef<string[]>([]);
   const askingState = useStoreSelector(store, (state) => ({
     busy: state.busy,
@@ -1108,6 +1003,9 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
   // startup-captured deps.sessionId goes stale — checkpoints and /rewind would
   // then query different buckets. Same getter pattern as getWorkspaceRoot.
   const sessionId = useCallback(() => deps.getSessionId?.() ?? deps.sessionId, [deps]);
+  useEffect(() => {
+    store.setSubagentSession(sessionId(), deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
+  }, [store, sessionId, deps]);
 
   // Chips are SINGLE-USE: an attached image is consumed on submit, so a chip
   // recalled from history (or typed literally) can't silently re-attach a
@@ -1140,12 +1038,17 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
   // P0-5: InputBox Ctrl/Alt+V → read the system clipboard. Registers the
   // image and returns the chip text to insert at the cursor.
   const onImagePaste = useCallback(async (): Promise<string | null> => {
-    const data = await readClipboardImageBase64();
+    const data = await readClipboardImageBase64((message) => store.addNotice(message));
     if (!data) return null;
+    if (!supportsImageInput(deps.modelConfig)) {
+      store.addNotice(
+        "  The current model cannot inspect images. Choose a vision model with /model before sending.",
+      );
+    }
     imageCounterRef.current += 1;
     imagesRef.current.set(imageCounterRef.current, data);
     return `[Image #${imageCounterRef.current}]`;
-  }, []);
+  }, [store, deps.modelConfig]);
 
   // B6: Up from an empty buffer recalls the newest queued message for
   // editing (official PromptInput behavior). Mirrors shrink alongside.
@@ -1231,14 +1134,17 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
     async (tool, input, riskHint, requestContext) => {
       const signal = requestContext?.signal ?? requestContext?.toolContext?.abortSignal;
       if (signal?.aborted) return false;
+      const cwd =
+        requestContext?.toolContext?.workspaceRoot ??
+        deps.getWorkspaceRoot?.() ??
+        deps.workspaceRoot;
+      input = approvalInput(input, requestContext?.toolContext ?? { workspaceRoot: cwd });
       const key = deps.permissionKey(tool.name, input, requestContext?.approvalFingerprint);
       if (deps.alwaysAllow.has(key)) return true;
-      input = { ...input };
       delete input.__approvalFingerprint;
       // Official tool-aware "always" wording: bash offers "…for commands in
       // <cwd>", the edit family offers "…allow all edits this session",
       // everything else falls back to the session-generic label.
-      const cwd = deps.getWorkspaceRoot?.() ?? deps.workspaceRoot;
       const name = tool.name.toLowerCase();
       const alwaysLabel =
         name === "bash" || name === "shell"
@@ -1248,27 +1154,37 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
             : undefined;
       const detail = toolDetail(input);
       const presentation = permissionPresentation(tool, input);
-      const choice = await store.askPermission(
-        presentation.header,
-        detail && detail !== presentation.description ? detail : undefined,
-        riskHint,
-        alwaysLabel,
-        buildPermissionDiff(tool.name, input),
-        {
-          ...presentation,
-          signal,
-          onAmend: (feedback) => {
-            const message = t("ui.prompt.feedbackMessage", { tool: tool.name, feedback });
-            if (store.getSnapshot().busy) {
-              queueRef.current.push(message);
-              store.setQueuedInputs(queueRef.current.size);
-              store.setQueuedMessages(queueRef.current.snapshot());
-            } else {
-              idleFeedbackRef.current.push(message);
-            }
+      const subagent = requestContext?.toolContext?.subagentExecution;
+      const owner = requestContext?.toolContext?.jobOwnerSessionId ?? sessionId();
+      const title = subagent
+        ? `[${sanitizeTerminalText(subagent.name ?? subagent.id)}] ${presentation.header}`
+        : presentation.header;
+      if (subagent) store.subagentApproval(owner, subagent.id, 1);
+      const choice = await store
+        .askPermission(
+          title,
+          detail && detail !== presentation.description ? detail : undefined,
+          riskHint,
+          alwaysLabel,
+          buildPermissionDiff(tool.name, input),
+          {
+            ...presentation,
+            signal,
+            onAmend: (feedback) => {
+              const message = t("ui.prompt.feedbackMessage", { tool: tool.name, feedback });
+              if (store.getSnapshot().busy) {
+                queueRef.current.push(message);
+                store.setQueuedInputs(queueRef.current.size);
+                store.setQueuedMessages(queueRef.current.snapshot());
+              } else {
+                idleFeedbackRef.current.push(message);
+              }
+            },
           },
-        },
-      );
+        )
+        .finally(() => {
+          if (subagent) store.subagentApproval(owner, subagent.id, -1);
+        });
       if (signal?.aborted) return false;
       if (choice === "always") {
         deps.alwaysAllow.add(key);
@@ -1276,7 +1192,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       }
       return choice === "yes";
     },
-    [store, deps],
+    [store, deps, sessionId],
   );
 
   const askUserQuestion = useCallback(
@@ -1295,7 +1211,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
   const onSubmit = useCallback(
     async (raw: string, scheduled?: ScheduledInput): Promise<void> => {
       const value = raw.trim();
-      if (!value || deps.toolCheckpoint?.failure) {
+      if (!value || deps.toolCheckpoint?.failure || exitRequested.current) {
         scheduled?.claim?.release();
         return;
       }
@@ -1313,51 +1229,24 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       // Batch C5: persist every submitted line (consecutive dups collapse).
       if (!value.startsWith("[Managed loop "))
         appendHistory(deps.getWorkspaceRoot?.() ?? deps.workspaceRoot, value);
-      if (value.toLowerCase() === "exit" || value.toLowerCase() === "/exit") {
+      if (isExitInput(value)) {
+        exitRequested.current = true;
+        const submission = activeSubmission.current;
+        turnControllerRef.current?.abort("Session exited");
         const pendingJobs = await killOwnedSessionJobs(
           deps.ownedSessionIds ?? [sessionId()],
           "session exited",
         );
         if (pendingJobs.length)
           console.warn(`Background jobs did not stop: ${pendingJobs.join(", ")}`);
-        // Tear down resources before exiting. Previously this was a bare
-        // process.exit(0) that skipped onSave (session lost), MCP disconnect,
-        // and LSP dispose. onSave() returns the save PROMISE now (review fix
-        // "TUI /exit 未等待保存") — await it (bounded) so the final state is
-        // flushed before exit instead of racing a 50ms timer. process.exit
-        // does NOT unmount Ink — the runTui-level "exit" hook restores raw
-        // mode / bracketed paste / cursor so the shell isn't left broken.
         try {
-          // An active tool batch may already have published a newer checkpoint.
-          if (!(deps.toolCheckpoint && submissionActiveRef.current)) {
-            await Promise.race([
-              Promise.resolve(deps.onSave()),
-              new Promise((resolve) => setTimeout(resolve, 3000)),
-            ]);
-          }
+          await submission;
+          // An active turn owns its checkpoint and final save.
+          if (!submission) await deps.onSave();
         } catch {
           /* best-effort: don't block exit on a save failure */
         }
-        try {
-          await deps.onJobShutdown?.();
-        } catch (error) {
-          console.warn(`Background state save failed: ${formatCliError(error)}`);
-        }
-        // Fire SessionEnd here too (self-review fix): the hook normally runs
-        // after runTui returns, but process.exit below never returns — an
-        // /exit used to skip the hook entirely.
-        try {
-          await Promise.race([
-            deps.hooks?.runEvent?.("SessionEnd", {
-              session_id: sessionId(),
-              workspace_root: deps.getWorkspaceRoot?.() ?? deps.workspaceRoot,
-            }) ?? Promise.resolve(),
-            new Promise((resolve) => setTimeout(resolve, 2000)),
-          ]);
-        } catch {
-          /* best-effort: exit proceeds regardless */
-        }
-        process.exit(0);
+        exit();
         return;
       }
 
@@ -1378,16 +1267,15 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
           });
         return;
       }
-      if (/^\/loop\s+(status|pause|resume|stop|history)\b/i.test(value)) {
+      if (/^\/loop\s/i.test(value) && loopControlAction(value.slice(5))) {
         void captureConsole(() => handleSlashCommand(value, deps.makeCommandContext()))
           .then(({ lines }) => {
             if (lines.length) store.addLog(lines);
-            deps.onSave();
           })
           .catch((error) => store.addNotice(formatCliError(error)));
         return;
       }
-      if (submissionActiveRef.current || store.getSnapshot().busy) {
+      if (activeSubmission.current || store.getSnapshot().busy) {
         if (scheduled?.claim) {
           scheduled.claim.release();
           return;
@@ -1412,8 +1300,9 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       }
 
       const finishSubmission = () => {
-        submissionActiveRef.current = false;
+        activeSubmission.current = null;
         store.setBusy(false);
+        if (exitRequested.current) return;
         if (deps.toolCheckpoint?.failure) {
           exit();
           return;
@@ -1428,8 +1317,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       // transcript, injects the output into context, and lets Claude respond
       // to it in a normal turn (official `respondToBashCommands` behavior).
       if (value.startsWith("!") && value.length > 1) {
-        submissionActiveRef.current = true;
-        void runBashMode(
+        activeSubmission.current = runBashMode(
           store,
           deps,
           sessionId,
@@ -1439,7 +1327,9 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
           askUser,
           askUserQuestion,
           buildUserContent,
-        ).finally(finishSubmission);
+        )
+          .catch((error) => store.addNotice(formatCliError(error)))
+          .finally(finishSubmission);
         return;
       }
 
@@ -1455,7 +1345,6 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       // the echoed line is the command itself (e.g. "/review"); the injected
       // prompt is pushed only into `deps.messages`, not re-echoed.
       store.addUserMessage(displayLoopInput(value));
-      submissionActiveRef.current = true;
       store.setBusy(true);
       // Cancellation begins with local slash preprocessing, not only once the
       // model turn starts. The same controller is reused if a command yields a
@@ -1465,18 +1354,23 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       const onSigint = () => controller.abort(t("ui.abort.user"));
       process.on("SIGINT", onSigint);
 
-      void (async () => {
+      activeSubmission.current = (async () => {
         await deps.refreshWorkspaceExtensions?.();
         if (/^\/rewind\s*$/i.test(value)) {
           await openRewindMenu();
           return;
         }
-        // /help (or /commands) with no args → open the interactive command
-        // palette overlay instead of dumping a static list. Selecting a command
-        // dispatches it exactly as if the user had typed "/name"; Esc cancels.
-        if (/^\/(help|commands)\s*$/i.test(value)) {
+        // Selecting /help in the command picker prints the text help.
+        if (/^\/help$/i.test(value)) {
           const chosen = await runCommandPicker(store, deps);
-          if (chosen) onSubmit("/" + chosen);
+          if (chosen?.toLowerCase() === "help") {
+            const { lines } = await captureConsole(() =>
+              handleSlashCommand("/help", deps.makeCommandContext()),
+            );
+            store.addLog(lines);
+          } else if (chosen) {
+            onSubmit(`/${chosen}`);
+          }
           return;
         }
 
@@ -1495,49 +1389,41 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
           return;
         }
 
-        // /resume with no args → open the interactive session picker overlay.
-        // With an arg (e.g. /resume a1b2) it falls through to the static handler
-        // which resolves the prefix directly. Selecting a session replays its
-        // history into the transcript and costs no tokens (no LLM call).
-        if (/^\/resume\s*$/i.test(value)) {
-          await runResumePicker(store, deps);
+        if (/^\/model\s+--profile$/i.test(value)) {
+          await runModelPicker(
+            store,
+            deps.modelConfig,
+            deps.getWorkspaceRoot?.() ?? deps.workspaceRoot,
+          );
           return;
         }
 
-        // /provider with no args → open the interactive endpoint-profile picker.
-        // With an arg (e.g. /provider deepseek) it falls through to the static
-        // handler which switches by name. Switching costs no tokens (no LLM call).
-        if (/^\/provider\s*$/i.test(value)) {
-          await runProviderPicker(store, deps);
-          return;
-        }
-
-        // /agents and /memory-approval with no args → open their档位式
-        // toggle menu (TogglePicker overlay): each row is one setting, ←/→
-        // flips it in place and persists IMMEDIATELY, Enter/Esc closes.
-        // With an arg they fall through to the static handler.
-        const optionMenu = /^\/(agents|memory-approval)\s*$/i.exec(value);
-        if (optionMenu) {
-          const menuName = optionMenu[1]!.toLowerCase();
-          if (menuName === "agents") {
-            await runAgentsMenu(store, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
-          } else {
-            await runMemoryApprovalMenu(store, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
-          }
+        if (/^\/memory-approval$/i.test(value)) {
+          await runMemoryApprovalMenu(store, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
           return;
         }
 
         // Slash commands run locally; capture their console output and read
         // the CommandResult in one dispatch (no double-execution). A command
         // may return `prompt` to inject a user message and run the loop
-        // (/review /recap /fork /onboarding); otherwise it's fully local.
-        const sessionBeforeCommand = sessionId();
+        // (e.g. /review); otherwise it's fully local.
         const modelBeforeCommand = deps.modelConfig.model;
         const providerBeforeCommand = deps.modelConfig.provider;
         let effectiveText: string | null = null;
+        let readOnly: true | undefined;
         if (value.startsWith("/")) {
-          const { lines, result } = await captureConsole(() => {
+          const { lines, result } = await captureConsole<CommandResult>(async () => {
             const commandContext = deps.makeCommandContext();
+            // /cd reloads policy in the CLI. Keep its live mode reader before
+            // binding ordinary commands to the TUI's Shift+Tab selection.
+            const { setWorkspaceRoot, getPermissionMode } = commandContext;
+            if (setWorkspaceRoot && getPermissionMode) {
+              commandContext.setWorkspaceRoot = async (target) => {
+                const ok = await setWorkspaceRoot(target);
+                if (ok) store.setPermissionMode(getPermissionMode() as PermissionMode);
+                return ok;
+              };
+            }
             commandContext.permissionMode = store.getPermissionMode();
             commandContext.getPermissionMode = () => store.getPermissionMode();
             commandContext.setPermissionMode = (mode: string) => {
@@ -1547,26 +1433,50 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
             commandContext.input = {
               askConfirmation: (question: string) => store.askConfirmation(question),
             };
-            return handleSlashCommand(value, commandContext);
+            if (scheduled || /\s/.test(value)) return handleSlashCommand(value, commandContext);
+            const name = value.slice(1).toLowerCase();
+            const args = await chooseCommandArgs(
+              store,
+              name,
+              commandContext,
+              deps.commands.find((command) => command.name.toLowerCase() === name)?.argumentHint,
+              async (title) => {
+                const items = await savedSessionItems(commandContext);
+                if (items.length > 0) return store.pickSession(items, title);
+                store.addNotice("  No saved sessions.");
+                return null;
+              },
+            );
+            if (args === null || controller.signal.aborted) return { handled: true };
+            return handleSlashCommand(args ? `${value} ${args}` : value, commandContext);
           });
-          if (lines.length > 0) store.addLog(lines);
+          const resumed = result.historyChanged && /^\/resume(?:\s|$)/i.test(value);
+          store.setSubagentSession(sessionId(), deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
+          if (result.historyChanged) {
+            if (resumed) {
+              store.resetSessionUsage();
+              store.setTodos(getTodos(sessionId()));
+            }
+            if (/^\/(clear|resume)(?:\s|$)/i.test(value)) store.resetTipPool();
+            store.resetTranscript();
+            store.loadTranscript(messagesToTranscript(deps.messages));
+            store.addUsage(
+              0,
+              0,
+              undefined,
+              estimateTokens(deps.messages) + estimateTokensQuick(resolveTurnSystemPrompt(deps)),
+            );
+          }
+          if (resumed) {
+            store.addNotice(
+              `  ── Resumed ${sessionId().slice(0, 8)} · ${deps.messages.length} messages restored (0 tokens) ──`,
+            );
+          } else if (lines.length > 0) store.addLog(lines);
           if (result.exit) return;
           if (result.handled && !result.prompt) {
             // /clear wiped the conversation (and the tool's todo state) — the
             // pinned todo projection in the live region must go too.
-            if (/^\/clear\b/i.test(value)) store.setTodos([]);
-            // D1: a replaced conversation (/clear, /resume <id>) restarts the
-            // spinner-tip rotation — the pool is per-session, not per-process.
-            if (/^\/(clear|resume)\b/i.test(value)) store.resetTipPool();
-            // Review fix ("TUI 的 /resume <id> 不回放历史"): an ARGUMENTED
-            // /resume swaps the live messages via the static handler; replay
-            // them on screen like the picker path does.
-            if (/^\/resume\b/i.test(value) && sessionId() !== sessionBeforeCommand) {
-              store.loadTranscript(messagesToTranscript(deps.messages));
-              store.addNotice(
-                `  ── Resumed ${sessionId().slice(0, 8)} · ${deps.messages.length} messages restored (0 tokens) ──`,
-              );
-            }
+            if (/^\/clear(?:\s|$)/i.test(value)) store.setTodos([]);
             // Review fix ("/model 后 TUI 状态仍是旧模型"): /model mutates
             // modelConfig only — reconcile the status-bar label and the
             // context gauge with whatever the command changed.
@@ -1582,8 +1492,12 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
             }
             return; // purely local command
           }
-          if (result.prompt) effectiveText = result.prompt;
+          if (result.prompt) {
+            effectiveText = result.prompt;
+            readOnly = result.readOnly;
+          }
         }
+        if (controller.signal.aborted) return;
 
         // Determine the effective user text: either a prompt injected by a
         // slash command, or the raw input.
@@ -1599,30 +1513,36 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
         // Explicit @file expansion belongs to the user's literal input only.
         // Generated command prompts are data assembled by the command; memory
         // text such as "@.env" must not silently attach a sensitive file.
-        const { attachments, notes } =
-          effectiveText === null
-            ? expandFileRefs(value, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot)
-            : { attachments: [], notes: [] };
-        for (const note of notes) store.addNotice(note);
+        const literal = effectiveText === null && !scheduled;
+        const attachments = literal
+          ? await promptAttachments(store, deps, value, controller.signal)
+          : [];
         // M41: completions that arrived while idle ride along with the next
         // user prompt. They are drained exactly once and become model-visible
         // without starting a turn by itself.
         const pendingNotes = drainNotifications(sessionId());
-        const contentText = [pendingNotes.join("\n\n"), inputText, ...attachments]
-          .filter(Boolean)
-          .join("\n\n");
+        const content: ContentBlock[] = literal
+          ? [...buildUserContent(inputText), ...attachments]
+          : [{ type: "text", text: inputText }];
+        if (pendingNotes.length) content.unshift({ type: "text", text: pendingNotes.join("\n\n") });
         // P0-3: checkpoint turn boundary BEFORE the message lands, so rewind
         // restores "the world as it was when this prompt was sent". The
         // message itself is tagged with its turn (turnOfMessage).
         const userMsg: Message = {
           role: "user",
-          content: buildUserContent(contentText),
+          content,
           ...(scheduled?.claim ? { scheduledInputKey: scheduled.claim.key } : {}),
         };
-        beginUserTurn(sessionId(), userMsg);
+        beginUserTurn(sessionId(), userMsg, deps.getWorkspaceRoot?.() ?? deps.workspaceRoot);
         deps.messages.push(userMsg);
 
-        const prepare = queuedLinePreparer(store, deps, sessionId, buildUserContent);
+        const prepare = queuedLinePreparer(
+          store,
+          deps,
+          sessionId,
+          buildUserContent,
+          controller.signal,
+        );
         try {
           if (scheduled?.claim) {
             try {
@@ -1642,20 +1562,22 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
             askUserQuestion,
             queueRef.current,
             prepare,
+            readOnly,
           );
           // M36 race window: a message queued AFTER the loop's final drain (but
           // before busy flipped off) is still pending here. The loop already
           // ended, so drain it ourselves and run it as a follow-up turn.
-          await drainFollowUpTurns(
-            store,
-            deps,
-            sessionId,
-            controller,
-            askUser,
-            askUserQuestion,
-            queueRef.current,
-            buildUserContent,
-          );
+          if (!exitRequested.current)
+            await drainFollowUpTurns(
+              store,
+              deps,
+              sessionId,
+              controller,
+              askUser,
+              askUserQuestion,
+              queueRef.current,
+              buildUserContent,
+            );
         } catch (err) {
           store.addNotice(`⎿ ${formatCliError(err)}`);
           store.setBusy(false);
@@ -1678,7 +1600,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
 
   // Feedback on a background request starts only after all overlays close.
   useEffect(() => {
-    if (askingState.busy || askingState.overlay || submissionActiveRef.current) return;
+    if (askingState.busy || askingState.overlay || activeSubmission.current) return;
     const deferred = deferredSubmissionRef.current.shift();
     if (deferred) {
       void onSubmit(deferred);
@@ -1699,7 +1621,7 @@ export function Root({ store, deps }: { store: TuiStore; deps: TuiDeps }) {
       // surfacing while the main turn is idle) counts as busy: injecting a
       // scheduled prompt now would start a competing turn under the prompt.
       isBusy: () =>
-        submissionActiveRef.current ||
+        activeSubmission.current !== null ||
         store.getSnapshot().busy ||
         store.getSnapshot().overlay !== null,
       deliver: (prompt, scheduled) => {

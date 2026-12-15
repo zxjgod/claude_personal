@@ -208,10 +208,9 @@ try {
     assert.equal(run(["dist/cli.js", "--version"]).trim(), pkg.version);
     phase = "cli-help";
     assert.match(run(["dist/cli.js", "--help"]), /Usage:/);
-    phase = "cli-release-notes";
-    const notes = run(["dist/cli.js", "--no-tui", "--bare"], "/release-notes\nexit\n");
-    assert(notes.includes(`v${pkg.version}`), "Unpacked CLI did not render its release notes.");
-    assert(!notes.includes("No changelog is bundled"), "Unpacked CLI cannot find the changelog.");
+    phase = "interactive-cli-help";
+    const interactiveHelp = run(["dist/cli.js", "--no-tui", "--bare"], "/help\nexit\n");
+    assert(interactiveHelp.includes("Show available commands"), "Unpacked CLI did not run /help.");
     phase = "settings-only-onboarding";
     const settingsOnlyEnv = { ...env };
     delete settingsOnlyEnv.LLM_API_KEY;
@@ -227,12 +226,12 @@ try {
         ...options,
         cwd: unpacked,
         env: settingsOnlyEnv,
-        input: "/release-notes\nexit\n",
+        input: "/help\nexit\n",
         timeout: 20000,
       },
     );
     assert(
-      settingsOnlyOutput.includes(`v${pkg.version}`),
+      settingsOnlyOutput.includes("Show available commands"),
       "Settings-only credentials did not reach the interactive CLI.",
     );
     assert(

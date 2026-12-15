@@ -39,9 +39,12 @@ export interface OfficialParamAlias {
   official: string;
   /** The name this project uses internally. */
   internal: string;
+  /** Older spelling accepted on input and in hooks, omitted from the schema. */
+  legacy?: true;
 }
 
 export const OFFICIAL_PARAM_ALIASES: Record<string, OfficialParamAlias[]> = {
+  Agent: [{ official: "subagent_name", internal: "subagent_type", legacy: true }],
   read: [{ official: "file_path", internal: "filePath" }],
   write: [{ official: "file_path", internal: "filePath" }],
   edit: [{ official: "file_path", internal: "filePath" }],
@@ -64,6 +67,8 @@ export const OFFICIAL_PARAM_ALIASES: Record<string, OfficialParamAlias[]> = {
     { official: "block", internal: "wait" },
     { official: "timeout", internal: "timeout_ms" },
   ],
+  send_message: [{ official: "to", internal: "agent_id" }],
+  task_stop: [{ official: "task_id", internal: "agent_id" }],
   lsp_diagnostics: [{ official: "file_path", internal: "filePath" }],
   lsp_completions: [{ official: "file_path", internal: "filePath" }],
   lsp: [{ official: "file_path", internal: "filePath" }],
@@ -129,7 +134,8 @@ export function applyOfficialParamAliases(
   if (aliases.length === 0) return { properties, required };
   const props = { ...properties };
   const req = required.slice();
-  for (const { official, internal } of aliases) {
+  for (const { official, internal, legacy } of aliases) {
+    if (legacy) continue;
     const spec = props[internal];
     // The tool does not actually declare this parameter — never advertise a
     // name we would then reject at parse time.
@@ -157,7 +163,9 @@ export function applyOfficialParamAliases(
  * sends the model looking for a parameter that does not appear in its schema.
  */
 export function advertisedParamName(toolName: string, internal: string): string {
-  return aliasesFor(toolName).find((a) => a.internal === internal)?.official ?? internal;
+  return (
+    aliasesFor(toolName).find((a) => !a.legacy && a.internal === internal)?.official ?? internal
+  );
 }
 
 /**

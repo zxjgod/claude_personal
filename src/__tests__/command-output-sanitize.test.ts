@@ -13,10 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listChanges } from "../change-tracker.js";
-import { addDirCommand } from "../commands/add-dir.js";
 import { cdCommand } from "../commands/cd.js";
 import { commitCommand } from "../commands/commit.js";
-import { configCommand } from "../commands/config.js";
 import { contextCommand } from "../commands/context.js";
 import { costCommand } from "../commands/cost.js";
 import { diffCommand } from "../commands/diff.js";
@@ -25,7 +23,6 @@ import { exportCommand } from "../commands/export.js";
 import { goalCommand } from "../commands/goal.js";
 import { bindCommandList, helpCommand } from "../commands/help.js";
 import { hooksCommand } from "../commands/hooks.js";
-import { keybindingsCommand } from "../commands/keybindings.js";
 import { loopCommand } from "../commands/loop.js";
 import { mcpCommand } from "../commands/mcp.js";
 import { memoryCommand } from "../commands/memory.js";
@@ -34,11 +31,8 @@ import { outputStyleCommand } from "../commands/output-style.js";
 import { permissionsCommand } from "../commands/permissions.js";
 import { pluginCommand } from "../commands/plugin.js";
 import { prCommand } from "../commands/pr.js";
-import { providerCommand } from "../commands/provider.js";
-import { releaseNotesCommand } from "../commands/release-notes.js";
 import { resumeCommand } from "../commands/resume.js";
 import { sessionsCommand } from "../commands/sessions.js";
-import { shareCommand } from "../commands/share.js";
 import { skillsCommand } from "../commands/skills.js";
 import { statusCommand } from "../commands/status.js";
 import { todosCommand } from "../commands/todos.js";
@@ -67,7 +61,6 @@ import { clearTodos, getTodos, TodoTool } from "../tools/extended/todo.js";
 import { loadUserBindings, parseBindings } from "../tui/keybindings/index.js";
 import { SessionStats } from "../tui/session-stats.js";
 import type { Tool } from "../types.js";
-import { APP_VERSION } from "../version.js";
 import { listWorkflows } from "../workflow.js";
 
 const ESC = String.fromCharCode(27);
@@ -127,9 +120,9 @@ vi.mock("../tui/keybindings/index.js", () => ({
 const memoryMocks = vi.hoisted(() => ({
   listed: [] as Array<{ text: string; tags?: string[] }>,
   extracted: [] as Array<{ text: string; tags?: string[] }>,
-  changelog: "",
 }));
-vi.mock("../memory-extract.js", () => ({
+vi.mock("../memory-extract.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../memory-extract.js")>()),
   MemoryStore: class {
     get path() {
       return ".claude/memories.jsonl";
@@ -144,16 +137,6 @@ vi.mock("../memory-extract.js", () => ({
   extractMemoriesHeuristic: vi.fn(() => memoryMocks.extracted),
   extractMemoriesWithModel: vi.fn(async () => memoryMocks.extracted),
 }));
-vi.mock("node:fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  return {
-    ...actual,
-    readFileSync: (p: unknown, ...rest: unknown[]) => {
-      if (typeof p === "string" && p.includes("CHANGELOG.md")) return memoryMocks.changelog;
-      return (actual.readFileSync as (...args: unknown[]) => unknown)(p, ...rest);
-    },
-  };
-});
 
 function makeContext(overrides: Partial<CommandContext> = {}): CommandContext {
   return {
@@ -180,7 +163,6 @@ beforeEach(() => {
   capturedWarnings = [];
   memoryMocks.listed.length = 0;
   memoryMocks.extracted.length = 0;
-  memoryMocks.changelog = "";
   vi.mocked(applyProfile).mockImplementation(() => {});
   vi.mocked(findProfile).mockReturnValue(undefined);
   vi.mocked(loadProviderProfiles).mockReturnValue([]);
@@ -317,6 +299,7 @@ describe("slash command output sanitization", () => {
   it("/pr — branch commits and file paths are sanitized", async () => {
     vi.mocked(gatherDiffSummary).mockReturnValue({
       branch: `feat${POISON}`,
+      comparisonBase: `origin/main${POISON}`,
       files: [],
       branchCommits: [`commit ${POISON_ALT}`],
       upstreamFiles: [{ path: `src/x.ts${POISON}`, status: "A", insertions: 1, deletions: 0 }],
@@ -335,7 +318,7 @@ describe("slash command output sanitization", () => {
     expect(out).toContain("notes.md");
   });
 
-  it("/provider — .claude/providers.json profile fields are sanitized", async () => {
+  it("/model --profile — configured profile fields are sanitized", async () => {
     vi.mocked(loadProviderProfiles).mockReturnValue([
       {
         name: `relay${POISON}`,
@@ -344,7 +327,7 @@ describe("slash command output sanitization", () => {
         apiKey: "k",
       },
     ] as never);
-    const out = await run(providerCommand, "", makeContext());
+    const out = await run(modelCommand, "--profile", makeContext());
     assertNoControlSequences(out);
     expect(out).toContain("relay");
   });
@@ -387,18 +370,16 @@ describe("slash command output sanitization", () => {
     expect(out).toContain("log line");
   });
 
-  it("/keybindings — keybinding context and action are sanitized", async () => {
+  it("/help keys — keybinding context and action are sanitized", async () => {
     vi.mocked(loadUserBindings).mockReturnValue("{}" as never);
     vi.mocked(parseBindings).mockReturnValue([
       { chord: { key: "k", ctrl: true }, context: `chat${POISON}`, action: `send${POISON_ALT}` },
     ] as never);
-    const out = await run(keybindingsCommand, "", makeContext());
+    const out = await run(helpCommand, "keys", makeContext());
     assertNoControlSequences(out);
     expect(out).toContain("chat");
     expect(out).toContain("Ctrl+R");
-    expect(out).toContain("Search prompt history");
     expect(out).toContain("Ctrl+O");
-    expect(out).toContain("Toggle the verbose transcript");
     expect(out).not.toContain("Toggle expansion of the last long tool card");
   });
 
@@ -416,23 +397,8 @@ describe("slash command output sanitization", () => {
       }),
     );
     assertNoControlSequences(out);
-    expect(out).toContain("gpt-4o".slice(0, 1));
-  });
-
-  it("/config — model config fields are sanitized", async () => {
-    const out = await run(
-      configCommand,
-      "",
-      makeContext({
-        modelConfig: {
-          provider: `p${POISON}` as "openai",
-          model: `m${POISON_ALT}`,
-          apiKey: "k",
-        },
-      }),
-    );
-    assertNoControlSequences(out);
     expect(out).toContain("Provider");
+    expect(out).toContain("https://x");
   });
 
   it("/memory — CLAUDE.md content is sanitized", async () => {
@@ -459,13 +425,6 @@ describe("slash command output sanitization", () => {
     const out = await run(memoryCommand, "extract", makeContext());
     assertNoControlSequences(out);
     expect(out).toContain("learned");
-  });
-
-  it("/release-notes — changelog body is sanitized", async () => {
-    memoryMocks.changelog = `# Changelog\n\n## v${APP_VERSION}\n### 使用影响\n- line with ${POISON}\n\n## v1.0.0\n- old\n`;
-    const out = await run(releaseNotesCommand, "", makeContext());
-    assertNoControlSequences(out);
-    expect(out).toContain("line with");
   });
 
   it("/todos — model-authored todo text is sanitized without mutating the stored todo", async () => {
@@ -585,21 +544,21 @@ describe("slash command output sanitization", () => {
     expect(ctx.goal?.value).toBe(objective);
   });
 
-  it("/provider — missing config paths and unmatched profile echoes are sanitized", async () => {
+  it("/model --profile — missing config paths and unmatched profile echoes are sanitized", async () => {
     vi.mocked(providersFilePath).mockReturnValue(`C:/ws/${POISON}/providers.json`);
-    await run(providerCommand, "", makeContext());
+    await run(modelCommand, "--profile", makeContext());
 
     const profiles = [{ name: "safe", provider: "openai", model: "gpt-4o" }];
     vi.mocked(loadProviderProfiles).mockReturnValue(profiles as never);
     const query = `missing${POISON_ALT}`;
-    await run(providerCommand, query, makeContext());
+    await run(modelCommand, `--profile ${query}`, makeContext());
 
     const out = captured.join("\n");
     assertNoControlSequences(out);
     expect(findProfile).toHaveBeenCalledWith(profiles, query);
   });
 
-  it("/provider — profile application errors are sanitized without changing live config", async () => {
+  it("/model --profile — profile application errors are sanitized without changing live config", async () => {
     const profile = { name: `relay${POISON}`, provider: "openai", model: "gpt-4o" };
     vi.mocked(loadProviderProfiles).mockReturnValue([profile] as never);
     vi.mocked(findProfile).mockReturnValue(profile as never);
@@ -607,7 +566,7 @@ describe("slash command output sanitization", () => {
       throw new Error(`invalid endpoint ${POISON_ALT}`);
     });
     const ctx = makeContext();
-    const out = await run(providerCommand, "relay", ctx);
+    const out = await run(modelCommand, "--profile relay", ctx);
     assertNoControlSequences(out);
     expect(out).toContain("invalid endpoint");
     expect(ctx.modelConfig.model).toBe("gpt-4o");
@@ -631,10 +590,15 @@ describe("slash command output sanitization", () => {
     expect(ctx.modelConfig.model).toBe(next);
   });
 
-  it("/add-dir — the configured workspace path is sanitized", async () => {
-    const out = await run(addDirCommand, "", makeContext({ workspaceRoot: `/ws${POISON}` }));
+  it("/status — workspace and additional directory paths are sanitized", async () => {
+    const out = await run(
+      statusCommand,
+      "",
+      makeContext({ workspaceRoot: `/ws${POISON}`, allowedDirectories: [`/extra${POISON_ALT}`] }),
+    );
     assertNoControlSequences(out);
     expect(out).toContain("Workspace:");
+    expect(out).toContain("Additional directory: /extra");
   });
 
   it("/cd — the current workspace path is sanitized", async () => {
@@ -707,9 +671,9 @@ describe("slash command output sanitization", () => {
   });
 
   it.each([
-    exportCommand,
-    shareCommand,
-  ])("$name — terminal path errors are sanitized while the exported file stays raw", async (command) => {
+    "",
+    "--brief ",
+  ])("/export %sterminal path errors are sanitized while the file stays raw", async (format) => {
     const tmp = mkdtempSync(join(tmpdir(), "export-sanitize-"));
     try {
       const ctx = makeContext({
@@ -721,13 +685,13 @@ describe("slash command output sanitization", () => {
         },
         messages: [{ role: "user", content: [{ type: "text", text: `body ${POISON}` }] }],
       });
-      await run(command, "transcript.md", ctx);
+      await run(exportCommand, `${format}transcript.md`, ctx);
       const exported = readFileSync(join(tmp, "transcript.md"), "utf8");
       expect(exported).toContain(`model${POISON}`);
       expect(exported).toContain(`body ${POISON}`);
       expect(exported).toContain(POISON_ALT);
 
-      await run(command, `../outside${POISON_ALT}.md`, ctx);
+      await run(exportCommand, `${format}../outside${POISON_ALT}.md`, ctx);
       assertNoControlSequences(captured.join("\n"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });

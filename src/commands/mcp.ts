@@ -1,6 +1,7 @@
 // /mcp — show MCP server, tool, and auth status
 import chalk from "chalk";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const mcpCommand: SlashCommand = {
@@ -32,7 +33,7 @@ export const mcpCommand: SlashCommand = {
         }
       };
       if (!server) {
-        console.log(chalk.yellow("  Usage: /mcp refresh <server>"));
+        console.log(terminalColors.warning("  Usage: /mcp refresh <server>"));
         return;
       }
       return refresh().then(() => undefined);
@@ -47,13 +48,17 @@ export const mcpCommand: SlashCommand = {
     }
     const exposedTools = new Set(ctx.mcpManager.getAllTools());
     const toolCount = exposedTools.size;
-    console.log(`    Servers: ${chalk.cyan(count)}   Tools: ${chalk.cyan(toolCount)}`);
+    console.log(
+      `    Servers: ${terminalColors.highlight(count)}   Tools: ${terminalColors.highlight(toolCount)}`,
+    );
     // Iterate actual manager entries: wrapped names are not reversible because
     // both server and remote tool names may themselves contain "__". Hide
     // duplicate objects that getAllTools() does not expose after a collision.
     for (const { name, tools } of servers) {
       const visibleTools = tools.filter((tool) => exposedTools.has(tool));
-      console.log(`    ${chalk.cyan(sanitizeTerminalText(name))} — ${visibleTools.length} tool(s)`);
+      console.log(
+        `    ${terminalColors.highlight(sanitizeTerminalText(name))} — ${visibleTools.length} tool(s)`,
+      );
       for (const tool of visibleTools.slice(0, 12)) {
         console.log(chalk.gray(`        - ${sanitizeTerminalText(tool.name)}`));
       }

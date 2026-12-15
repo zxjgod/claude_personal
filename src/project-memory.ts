@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 /** Worktrees use the primary repository's memory rather than isolated copies. */
 export function memoryProjectRoot(workspace: string): string {
   try {
-    let current = path.resolve(workspace);
+    let current = fs.realpathSync.native(workspace);
+    const original = current;
     while (true) {
       const git = path.join(current, ".git");
       if (fs.existsSync(git)) {
@@ -19,13 +21,22 @@ export function memoryProjectRoot(workspace: string): string {
         }
         return current;
       }
-      if (path.dirname(current) === current) return workspace;
+      if (path.dirname(current) === current) return original;
       current = path.dirname(current);
     }
   } catch {
     return workspace;
   }
 }
+
+/** A saved transcript can identify a project, never supply a write path. */
+export function memoryProjectId(workspace: string): string {
+  const root = memoryProjectRoot(workspace);
+  return createHash("sha256")
+    .update(process.platform === "win32" ? root.toLowerCase() : root)
+    .digest("hex");
+}
+
 export function memoryIndex(root: string): string {
   const file = path.join(memoryProjectRoot(root), ".claude", "memory", "MEMORY.md");
   try {

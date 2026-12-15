@@ -10,12 +10,11 @@
 // single `if (fullscreen) return <FullScreenApp/>` delegation branch.
 //
 // Layout: the whole terminal height is a flex column. ScrollView grows to fill
-// the space ABOVE the bottom chrome (status line + status bar + input box),
+// the space above the status line, footer, input box and subagent rows,
 // which sizes itself. The transcript + live streaming text are flattened to
 // per-role COLORED lines (P3-16: user blue, tool head accent, bodies dim —
 // one color per row keeps the windowing exact without per-node measurement)
-// and windowed by the ScrollView. The InputBox is the LAST rendered element
-// with no bottom rule, so the terminal parks its real cursor on the prompt row.
+// and windowed by the ScrollView. InputBox draws its editing cursor inline.
 //
 // Scroll keys: PgUp/PgDn (half page) and less-style Ctrl+B/Ctrl+F (full
 // page); Ctrl+End or G jumps to the bottom and re-sticks. ↑/↓ and Ctrl+U
@@ -38,13 +37,13 @@ import { PlanApproval } from "./PlanApproval.js";
 import { PromptFooter } from "./PromptFooter.js";
 import { promptRequestKey } from "./PromptPanel.js";
 import { ConfirmPrompt, ElicitationPrompt, PermissionPrompt, QuestionPrompt } from "./Prompts.js";
-import { ProviderPicker } from "./ProviderPicker.js";
 import { QueuedMessages } from "./QueuedMessages.js";
 import { RetryLine } from "./RetryLine.js";
 import { RewindPicker } from "./RewindPicker.js";
 import { bottomScrollTop, clampScrollTop, ScrollView } from "./ScrollView.js";
 import { SessionPicker } from "./SessionPicker.js";
 import { StatusLine } from "./StatusLine.js";
+import { SubagentActivity, SubagentPanel } from "./SubagentPanel.js";
 import type { StoreState, TuiStore } from "./store.js";
 import { Toast } from "./Toast.js";
 import { TodoList } from "./TodoList.js";
@@ -115,8 +114,7 @@ function FsHelpRegion({ store }: { store: TuiStore }) {
   );
 }
 
-/** Overlay (when present) or the InputBox — pinned to the bottom, no bottom
- *  rule, so the prompt row is the last line and the cursor sits on it. */
+/** Overlay (when present), or the bottom prompt and its subagent rows. */
 function FsInteraction({
   store,
   commands,
@@ -145,6 +143,8 @@ function FsInteraction({
   );
   if (overlay) {
     switch (overlay.kind) {
+      case "subagentPanel":
+        return <SubagentPanel store={store} overlay={overlay} />;
       case "loopMenu":
         return <LoopMenu overlay={overlay} />;
       case "permission":
@@ -155,8 +155,6 @@ function FsInteraction({
         return <ElicitationPrompt key={promptRequestKey(overlay)} overlay={overlay} />;
       case "sessionPicker":
         return <SessionPicker overlay={overlay} />;
-      case "providerPicker":
-        return <ProviderPicker overlay={overlay} />;
       case "modelPicker":
         return <ModelPicker overlay={overlay} />;
       case "togglePicker":
@@ -219,11 +217,11 @@ function FsTodoRegion({ store }: { store: TuiStore }) {
 
 /**
  * Global-hotkey resolver: defaults + any user overrides from
- * ~/.claude/keybindings.json. Loaded once at startup (not hot-reloaded).
+ * .claude/keybindings.json in the startup workspace.
  *
  * This mirrors App.tsx's `globalResolver` exactly. The full-screen path used
  * to hardcode all ten hotkeys in an if/else chain, which meant a user's
- * ~/.claude/keybindings.json customizations were silently ignored whenever
+ * .claude/keybindings.json customizations were silently ignored whenever
  * --fullscreen was on — the same action reachable two ways, two behaviors.
  * One resolver, one action table, both layouts.
  */
@@ -260,6 +258,8 @@ function FsModeHotkey({
       store.setQueuedInputs(store.getSnapshot().queuedInputs);
     } else if (result.action === "chat:modelPicker") {
       onModelPicker?.();
+    } else if (result.action === "chat:subagentPanel" && !store.getSnapshot().reviewing) {
+      void store.openSubagentPanel();
     } else if (result.action === "chat:thinkingToggle") {
       onThinkingToggle?.();
     } else if (result.action === "chat:cycleMode") {
@@ -409,6 +409,7 @@ export function FullScreenApp({
   const reviewing = useStoreField(store, "reviewing");
   const showHelp = useStoreField(store, "showHelp");
   const loopMenu = useStoreSelector(store, (state) => state.overlay?.kind === "loopMenu");
+  const subagentPanel = useStoreSelector(store, (state) => state.overlay?.kind === "subagentPanel");
   if (reviewing) {
     // P0-1: the verbose transcript viewer replaces the scroll view and owns
     // the keyboard (the InputBox unmounts so its history keys don't fight it).
@@ -425,7 +426,7 @@ export function FullScreenApp({
       </Box>
     );
   }
-  if (loopMenu) {
+  if (loopMenu || subagentPanel) {
     return (
       <Box flexDirection="column" height={rows}>
         <FsModeHotkey
@@ -492,11 +493,7 @@ export function FullScreenApp({
       ) : (
         <FsStatusLine store={store} />
       )}
-      <PromptFooter store={store} />
       <FsHelpRegion store={store} />
-      {/* InputBox MUST be the last element: the terminal parks the real cursor
-          at the end of the final rendered row, so the prompt has to be that row
-          (InputBox renders with no bottom rule in this path). */}
       <FsInteraction
         onQueuePop={onQueuePop}
         onLargePaste={onLargePaste}
@@ -508,6 +505,8 @@ export function FullScreenApp({
         onRewind={onRewind}
         onImagePaste={onImagePaste}
       />
+      <PromptFooter store={store} />
+      <SubagentActivity store={store} />
     </Box>
   );
 }

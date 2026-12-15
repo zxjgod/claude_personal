@@ -39,15 +39,30 @@ import type { WorktreeInfo } from "./worktrees.js";
 export type SubagentRunStatus = "running" | "completed" | "error" | "interrupted";
 
 export interface SubagentRunRecord {
+  /** Latest invocation, including resumes. Older run records omit this. */
+  usage?: import("./types.js").SubagentUsage;
   agentId: string;
   sessionId: string;
   /** Registered type name at spawn time (validated again on resume). */
   typeName: string;
+  /** Optional address chosen by the delegating agent. */
+  name?: string;
+  /** The delegation path of the caller that owns this run. */
+  ownerScope?: readonly string[];
+  /** Overrides retained when continuing the same agent. */
+  agentOptions?: {
+    model?: string;
+    effort?: "low" | "medium" | "high" | "xhigh" | "max";
+    mode?: import("./types.js").PermissionMode;
+    backgroundTools?: boolean;
+  };
   description: string;
   /** The ORIGINAL task prompt (a resume carries its own new prompt). */
   prompt: string;
   status: SubagentRunStatus;
   createdAt: string;
+  /** Start of the latest invocation. Legacy records only have createdAt. */
+  invocationStartedAt?: string;
   updatedAt: string;
   /** Final report (when finished) or the abort/error note. */
   report?: string;
@@ -348,17 +363,36 @@ export function loadSubagentRunForResume(
     workspaceRoot,
     sessionId,
     legacySubagentRuns,
-  }: Pick<ToolContext, "workspaceRoot" | "sessionId" | "legacySubagentRuns">,
+    jobScope,
+  }: Pick<ToolContext, "workspaceRoot" | "sessionId" | "legacySubagentRuns" | "jobScope">,
   agentId: string,
 ): SubagentRunRecord | undefined {
   const current = loadRun(workspaceRoot, sessionId, agentId);
-  if (current || workspaceRoot !== legacySubagentRuns?.workspaceRoot) return current;
+  if (current) return matchesSubagentOwner(current, jobScope) ? current : undefined;
+  if (workspaceRoot !== legacySubagentRuns?.workspaceRoot) return undefined;
   const link = legacySubagentRuns.links.find((entry) => entry.agentId === agentId);
   return link && loadLegacySubagentRun(workspaceRoot, link);
 }
 
+export function matchesSubagentOwner(
+  run: SubagentRunRecord,
+  scope: readonly string[] = [],
+): boolean {
+  // Old records were already isolated by their caller's session directory.
+  if (!run.ownerScope) return true;
+  return (
+    run.ownerScope.length === scope.length && scope.every((part, i) => run.ownerScope?.[i] === part)
+  );
+}
+
 export function getSubagentForkMessages(parentMessages: readonly Message[]): Message[] {
-  const fork = parentMessages.slice();
+  // The parent publishes all results together, after Agent returns. No call in
+  // the in-flight batch (including siblings) has a paired result at fork time.
+  const tail = parentMessages.at(-1);
+  const fork = parentMessages.slice(
+    0,
+    tail?.role === "assistant" && tail.tool_calls?.length ? -1 : undefined,
+  );
   // Preserve the model-facing history and give the child its own Stop lifecycle.
   closePendingStopReview(fork);
   return fork;
@@ -411,7 +445,7 @@ export function annotateSubagentRecovery(
     const detail =
       status === "running"
         ? `This ${tool} run is still active (agent id: ${run.agentId}). Wait for it before trying to continue it.`
-        : `Saved ${tool} run ${run.agentId} (${status}). To continue this run, call ${tool} with resume: "${run.agentId}" and a continuation prompt.`;
+        : `Saved ${tool} run ${run.agentId} (${status}). To continue this run, call Agent with resume: "${run.agentId}" and a continuation prompt.`;
     enriched.set(message, { ...message, content: `${message.content}\n${detail}` });
   }
   for (const run of listRuns(workspaceRoot, sessionId)) {

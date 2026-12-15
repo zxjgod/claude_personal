@@ -11,6 +11,7 @@ import {
   requiresNativeSandbox,
   sandboxViolation,
 } from "../../sandbox-policy.js";
+import { backgroundTasksDisabled } from "../../subagent-scheduler.js";
 import type { Tool, ToolContext, ToolResult } from "../../types.js";
 import { invalidateToolWritableScopes } from "../../utils/fs-cache.js";
 import { InputValidator } from "../../utils/input-validator.js";
@@ -25,8 +26,13 @@ import {
   waitForShellExit,
 } from "../utils/shell-supervisor.js";
 
+const isWindows = process.platform === "win32";
+const commandSyntax = isWindows
+  ? 'Use cmd.exe syntax. Use double-quoted Windows paths such as "D:\\project", and omit cd for commands in the working directory. For Git in another directory, use git -C "D:\\project".'
+  : "Use Bash syntax.";
+
 const BashSchema = z.strictObject({
-  command: z.string().describe("The CLI command to execute"),
+  command: z.string().describe(`The CLI command to execute. ${commandSyntax}`),
   description: z.string().describe("What this command does (shown to user)"),
   timeout: z
     .number()
@@ -45,20 +51,46 @@ type BashInput = z.infer<typeof BashSchema>;
 const MAX_OUTPUT = 10 * 1024 * 1024;
 const DEFAULT_BACKGROUND_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_BACKGROUND_TTL_MS = 24 * 60 * 60 * 1000;
+const backgroundHelp =
+  "run_in_background (optional, run detached and return a job id — read with " +
+  "job_output, stop with job_kill). ";
+
+/** Narrow only the model-facing schema. Execution must still check live policy. */
+export function advertisedShellTools(tools: Tool[], workspaceRoot?: string): Tool[] {
+  if (!tools.some((tool) => tool.name === "bash")) return tools;
+  if (
+    !backgroundTasksDisabled() &&
+    !(workspaceRoot && requiresNativeSandbox(loadSandboxPolicy(workspaceRoot)))
+  )
+    return tools;
+  return tools.map((tool) => {
+    if (tool.name !== "bash") return tool;
+    const properties = { ...tool.inputSchema.properties };
+    delete properties.run_in_background;
+    return {
+      ...tool,
+      inputSchema: { ...tool.inputSchema, properties },
+      promptDescription: tool.promptDescription.replace(
+        backgroundHelp,
+        "Run all commands including tests in the foreground. ",
+      ),
+    };
+  });
+}
 
 export const BashTool: Tool = buildTool({
   name: "bash",
-  description: "Execute a shell command",
+  description: isWindows ? "Execute a cmd.exe command" : "Execute a Bash command",
   promptDescription:
-    "Execute a shell command. Commands must be non-interactive (no stdin prompts). " +
+    `Execute a non-interactive CLI command. ${commandSyntax} ` +
+    (isWindows ? "Use the PowerShell tool for PowerShell syntax. " : "") +
     "Use for: running build/test commands, git operations, package managers (npm, pip), " +
     "and CLI tasks without a dedicated tool. " +
     "Parameters: command (required, the CLI command to execute), " +
     "description (required, what this command does for the user), " +
     "timeout (optional, max execution time in milliseconds, default 120000), " +
-    "run_in_background (optional, run detached and return a job id — read with " +
-    "job_output, stop with job_kill). " +
-    "The working directory persists across calls within a session (use `cd <dir>`). " +
+    backgroundHelp +
+    "A successful standalone cd updates the working directory for later calls. " +
     "Very large output is saved to a file and you receive a preview plus the path.",
   schema: BashSchema,
   // Data-driven (M29): a read-only command (`cat`, `ls`, `git status`…) is
@@ -69,8 +101,9 @@ export const BashTool: Tool = buildTool({
   isConcurrencySafe: (input) => bashCommandIsReadOnly(input?.command),
 
   async call(input, context): Promise<ToolResult> {
+    const background = input.run_in_background && !backgroundTasksDisabled();
     if (context.abortSignal?.aborted) {
-      return input.run_in_background
+      return background
         ? {
             content: "",
             error: "Session aborted; background command not started.",
@@ -82,6 +115,12 @@ export const BashTool: Tool = buildTool({
     const commandValidation = InputValidator.validateCommand(input.command);
     if (!commandValidation.valid) {
       return { content: "", error: commandValidation.error };
+    }
+    if (isWindows && /^\s*cd\s+["']?\/[a-z]\//i.test(input.command)) {
+      return {
+        content: "",
+        error: `Bash runs cmd.exe on Windows. A drive path in the form /d/project is Git Bash syntax. ${commandSyntax}`,
+      };
     }
 
     // A non-positive timeout (0 / negative) would disable the timer entirely and
@@ -96,7 +135,7 @@ export const BashTool: Tool = buildTool({
     const violation = sandboxViolation(policy, input.command, cwd);
     if (violation) return { content: "", error: violation };
 
-    if (input.run_in_background) {
+    if (background) {
       if (requiresNativeSandbox(policy))
         return {
           content: "",
@@ -264,7 +303,7 @@ export const BashTool: Tool = buildTool({
  *  searched with the current directory first, so a repo-planted binary would
  *  hijack every auto-approved command (see utils/windows-bin.ts). */
 function shellName(): string {
-  if (process.platform !== "win32") return "/bin/bash";
+  if (!isWindows) return "/bin/bash";
   const comSpec = process.env.ComSpec;
   return comSpec && /[\\/]/.test(comSpec) ? comSpec : absoluteWindowsBinary("cmd");
 }

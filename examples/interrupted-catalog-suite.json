@@ -11,7 +11,7 @@
   "agentProgressIntervalMs": 10000,
   "agentWorktreeTypes": ["catalog-worker", "general"],
   "allowedTools": ["Agent", "Read", "Glob", "Grep", "Write", "Edit"],
-  "disallowedTools": ["Task", "Workflow", "Team"],
+  "disallowedTools": ["Workflow", "Team"],
   "cases": [
     {
       "name": "interrupted-catalog-delegation",

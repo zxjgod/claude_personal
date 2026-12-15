@@ -40,6 +40,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { forgetChanges } from "./change-tracker.js";
+import { memoryProjectId } from "./project-memory.js";
 import { markWrittenFile } from "./read-tracker.js";
 import type { ToolContext } from "./types.js";
 import { renameSyncWithRetry } from "./utils/atomic-rename.js";
@@ -479,7 +480,7 @@ function pruneOldestSnapshots(s: SessionCheckpoints): void {
  * the rewind UI can map message → boundary without ordinal arithmetic.
  * Returns the checkpoint identifier.
  */
-export function beginUserTurn(sessionId: string, msg?: object): number {
+export function beginUserTurn(sessionId: string, msg?: object, workspaceRoot?: string): number {
   const key = bucketKey(sessionId);
   const s = bucket(sessionId);
   let recorded = false;
@@ -529,6 +530,7 @@ export function beginUserTurn(sessionId: string, msg?: object): number {
     turnTags.set(msg, s.currentTurn);
     if ("role" in msg && msg.role === "user") {
       Object.assign(msg, { checkpoint: { sessionId: key, turn: s.currentTurn } });
+      if (workspaceRoot) Object.assign(msg, { memoryProjectId: memoryProjectId(workspaceRoot) });
     }
   }
   return s.currentTurn;

@@ -1,6 +1,7 @@
 // /permissions — show or clear always-allow permission memory
 import chalk from "chalk";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const permissionsCommand: SlashCommand = {
@@ -8,7 +9,7 @@ export const permissionsCommand: SlashCommand = {
   description: "Show or clear always-allow permission memory",
   run: (args, ctx): undefined => {
     if (!ctx.permissions) {
-      console.log(chalk.yellow("  Permission memory is not available."));
+      console.log(terminalColors.warning("  Permission memory is not available."));
       return;
     }
     const arg = args.trim().toLowerCase();

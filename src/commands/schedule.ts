@@ -11,6 +11,7 @@ import { listScheduledJobs, removeScheduledJob } from "../tools/breadth/orchestr
 import { ensureDurableJobsLoaded } from "../tools/extended/cron-shared.js";
 import { cancelScheduledInputs } from "../tools/extended/schedule-scope.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const scheduleCommand: SlashCommand = {
@@ -30,12 +31,14 @@ export const scheduleCommand: SlashCommand = {
 
     if (sub === "cancel") {
       if (!target) {
-        console.log(chalk.yellow("  Usage: /schedule cancel <id>"));
+        console.log(terminalColors.warning("  Usage: /schedule cancel <id>"));
         return;
       }
       const ok = removeScheduledJob(target, ctx);
       console.log(
-        ok ? chalk.gray(`  Cancelled job ${target}.`) : chalk.yellow(`  No job with id ${target}.`),
+        ok
+          ? chalk.gray(`  Cancelled job ${target}.`)
+          : terminalColors.warning(`  No job with id ${target}.`),
       );
       return;
     }
@@ -55,7 +58,7 @@ export const scheduleCommand: SlashCommand = {
       const prompt = sanitizeTerminalText(j.prompt);
       const preview = prompt.length > 50 ? `${prompt.slice(0, 47)}…` : prompt;
       console.log(
-        `    ${chalk.cyan(sanitizeTerminalText(j.id))}  ${chalk.gray(`"${sanitizeTerminalText(j.cron)}"`)}  [${flags}]`,
+        `    ${terminalColors.highlight(sanitizeTerminalText(j.id))}  ${chalk.gray(`"${sanitizeTerminalText(j.cron)}"`)}  [${flags}]`,
       );
       console.log(chalk.gray(`        ${preview}`));
     }

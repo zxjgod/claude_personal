@@ -2,6 +2,7 @@ import { applyProfile, loadProviderProfiles, type ProviderProfile } from "../pro
 import type { ModelConfig } from "../types.js";
 import { lookupContextWindow } from "./session-stats.js";
 import type { TuiStore } from "./store.js";
+import { sanitizeTerminalText } from "./terminal-width.js";
 
 /** Keep the selected profile's endpoint, credentials and model together. */
 export async function runModelPicker(
@@ -11,7 +12,7 @@ export async function runModelPicker(
 ): Promise<void> {
   const profiles = loadProviderProfiles(workspaceRoot);
   if (profiles.length === 0) {
-    store.addNotice("  No saved models — add .claude/providers.json or use /model <id>.");
+    store.addNotice("  No saved profiles. Add .claude/providers.json or use /model <id>.");
     return;
   }
 
@@ -30,12 +31,14 @@ export async function runModelPicker(
       id: "current",
       name: config.model,
       label: `${config.provider}/${config.model}`,
+      detail: config.baseURL,
       current: true,
     },
     ...choices.map(({ id, profile, resolved }) => ({
       id,
       name: profile.name,
       label: `${resolved.provider}/${resolved.model}`,
+      detail: resolved.baseURL,
       current: false,
     })),
   ]);
@@ -46,11 +49,15 @@ export async function runModelPicker(
   try {
     applyProfile(config, choice.profile);
   } catch (error) {
-    store.addNotice(`  Cannot switch: ${error instanceof Error ? error.message : String(error)}`);
+    store.addNotice(
+      `  Cannot switch: ${sanitizeTerminalText(error instanceof Error ? error.message : String(error))}`,
+    );
     return;
   }
   const next = `${config.provider}/${config.model}`;
   store.setModel(config.model, next);
   store.setContextLimit(lookupContextWindow(config.model) ?? 0);
-  store.addNotice(`  Model: ${previous} → ${next} (${choice.profile.name})`);
+  store.addNotice(
+    `  Model: ${sanitizeTerminalText(`${previous} → ${next} (${choice.profile.name})`)}`,
+  );
 }

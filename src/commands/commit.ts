@@ -2,6 +2,7 @@
 import chalk from "chalk";
 import { gatherDiffSummary, suggestCommitSubject } from "../git-context.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const commitCommand: SlashCommand = {
@@ -10,7 +11,7 @@ export const commitCommand: SlashCommand = {
   run: async (_args, ctx): Promise<undefined> => {
     const summary = await gatherDiffSummary(ctx.workspaceRoot);
     if (!summary) {
-      console.log(chalk.yellow("  Not a git repository (or git unavailable)."));
+      console.log(terminalColors.warning("  Not a git repository (or git unavailable)."));
       return;
     }
     if (summary.errors?.length) {
@@ -37,12 +38,12 @@ export const commitCommand: SlashCommand = {
         ? chalk.red("deleted ")
         : f.status.includes("A") || f.status === "??"
           ? chalk.green("added   ")
-          : chalk.yellow("modified");
+          : terminalColors.warning("modified");
       const stat =
         f.insertions !== undefined && f.deletions !== undefined
           ? chalk.gray(` +${f.insertions}/-${f.deletions}`)
           : "";
-      console.log(`    ${tag} ${chalk.cyan(sanitizeTerminalText(f.path))}${stat}`);
+      console.log(`    ${tag} ${terminalColors.highlight(sanitizeTerminalText(f.path))}${stat}`);
     }
     if (summary.headTruncated ?? summary.truncated)
       console.log(chalk.gray("    … (HEAD file list truncated)"));

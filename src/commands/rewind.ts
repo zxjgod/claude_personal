@@ -13,8 +13,9 @@
 import chalk from "chalk";
 import { latestCheckpointTurn, restoreToTurn, turnOfMessage } from "../checkpoint.js";
 import { isSyntheticUserMessage } from "../tui/history-replay.js";
+import { terminalColors } from "../tui/theme.js";
 import type { Message } from "../types.js";
-import type { SlashCommand } from "./types.js";
+import type { CommandResult, SlashCommand } from "./types.js";
 
 function findUserTurnBoundaries(messages: Message[]): number[] {
   const idx: number[] = [];
@@ -27,22 +28,22 @@ function findUserTurnBoundaries(messages: Message[]): number[] {
 export const rewindCommand: SlashCommand = {
   name: "rewind",
   description: "Rewind the conversation by N turns and restore files (/rewind [n], default 1)",
-  run: async (args, ctx): Promise<undefined> => {
+  run: async (args, ctx): Promise<Partial<CommandResult> | undefined> => {
     const raw = args.trim();
     if (raw && !/^[1-9]\d*$/.test(raw)) {
-      console.log(chalk.yellow("  Usage: /rewind [positive integer]"));
+      console.log(terminalColors.warning("  Usage: /rewind [positive integer]"));
       return;
     }
     const n = raw ? Number(raw) : 1;
     if (!Number.isSafeInteger(n)) {
-      console.log(chalk.yellow("  Rewind count is too large."));
+      console.log(terminalColors.warning("  Rewind count is too large."));
       return;
     }
     const messages = ctx.messages;
     const userIdx = findUserTurnBoundaries(messages);
 
     if (userIdx.length === 0) {
-      console.log(chalk.yellow("  Nothing to rewind — no user turns yet."));
+      console.log(terminalColors.warning("  Nothing to rewind — no user turns yet."));
       return;
     }
 
@@ -100,6 +101,7 @@ export const rewindCommand: SlashCommand = {
     } else {
       console.log(chalk.gray("  (No checkpointed file changes to restore for this range.)"));
     }
+    return { historyChanged: true };
   },
 };
 

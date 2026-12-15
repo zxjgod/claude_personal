@@ -10,12 +10,13 @@ import { clearTodos } from "../tools/extended/todo.js";
 import { clearJobs } from "../tools/job-store.js";
 import { resetNotifications } from "../tools/notifications.js";
 import { clearCwd } from "../tools/session-cwd.js";
-import type { SlashCommand } from "./types.js";
+import { terminalColors } from "../tui/theme.js";
+import type { CommandResult, SlashCommand } from "./types.js";
 
 export const clearCommand: SlashCommand = {
   name: "clear",
   description: "Clear the conversation history",
-  run: async (_args, ctx): Promise<undefined> => {
+  run: async (_args, ctx): Promise<Partial<CommandResult>> => {
     stopLoop(
       { workspaceRoot: ctx.workspaceRoot, sessionId: ctx.sessionId },
       "Conversation cleared.",
@@ -51,13 +52,16 @@ export const clearCommand: SlashCommand = {
         await ctx.persistence.save(ctx.sessionId, ctx.messages, { taskState: "paused" });
       } catch (error) {
         console.warn(
-          chalk.yellow("  Conversation cleared locally, but saving the empty session failed:"),
+          terminalColors.warning(
+            "  Conversation cleared locally, but saving the empty session failed:",
+          ),
           error instanceof Error ? error.message : String(error),
         );
-        return;
+        return { historyChanged: true };
       }
     }
     console.log(chalk.gray("  Conversation cleared."));
+    return { historyChanged: true };
   },
 };
 

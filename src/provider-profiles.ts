@@ -18,6 +18,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveProviderConfig } from "./llm-adapter.js";
+import { forModel } from "./multimodal.js";
 import type { ModelConfig } from "./types.js";
 
 /** One saved API endpoint preset. Only `name` is required. */
@@ -32,6 +33,8 @@ export interface ProviderProfile {
   apiKey?: string;
   /** Model id; falls back to the provider default. */
   model?: string;
+  supportsImages?: boolean;
+  supportsAudio?: boolean;
 }
 
 const VALID_PROVIDERS: ReadonlyArray<ModelConfig["provider"]> = [
@@ -93,6 +96,8 @@ export function loadProviderProfiles(workspaceRoot: string): ProviderProfile[] {
       baseURL: typeof e.baseURL === "string" ? e.baseURL : undefined,
       apiKey: typeof e.apiKey === "string" ? e.apiKey : undefined,
       model: typeof e.model === "string" ? e.model : undefined,
+      ...(typeof e.supportsImages === "boolean" ? { supportsImages: e.supportsImages } : {}),
+      ...(typeof e.supportsAudio === "boolean" ? { supportsAudio: e.supportsAudio } : {}),
     });
   }
   return profiles;
@@ -145,7 +150,7 @@ export function applyProfile(modelConfig: ModelConfig, profile: ProviderProfile)
     temperature: modelConfig.temperature,
     options: modelConfig.options,
   });
-  Object.assign(modelConfig, resolved);
+  Object.assign(modelConfig, forModel(resolved, resolved.model, profile));
 }
 
 /**
@@ -181,7 +186,7 @@ export function resolveFastModelConfig(modelConfig: ModelConfig): ModelConfig | 
   if (!model) return null;
   if (slash > 0 && !VALID_PROVIDERS.includes(provider)) return null;
   if (provider === modelConfig.provider) {
-    return { ...modelConfig, provider, model };
+    return { ...forModel(modelConfig, model), provider };
   }
   const apiKey = process.env.CCR_FAST_MODEL_API_KEY?.trim();
   if (!apiKey) return null;

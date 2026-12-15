@@ -170,6 +170,7 @@ export type GitDiffReadError =
   | "branch"
   | "head-status"
   | "head-diff"
+  | "pr-base"
   | "upstream-query"
   | "upstream-diff"
   | "upstream-log";
@@ -178,10 +179,11 @@ export interface GitDiffSummary {
   branch: string;
   /** Files changed relative to HEAD (staged + unstaged, porcelain). */
   files: GitChangedFile[];
-  /** Files changed relative to the upstream tracking branch (for /pr). */
+  /** Files changed relative to the comparison base. */
   upstreamFiles: GitChangedFile[];
   /** Commits on this branch not on the upstream (for /pr). */
   branchCommits: string[];
+  comparisonBase?: string;
   /** Backward-compatible alias for headTruncated. */
   truncated: boolean;
   /** Whether the HEAD file list was truncated. */
@@ -198,10 +200,53 @@ interface DiffOptions {
   maxFiles?: number;
   maxCommits?: number;
   timeoutMs?: number;
+  /** A PR base ref, or an empty string to discover the default branch locally. */
+  prBase?: string;
+}
+
+async function resolvePrBase(
+  workspaceRoot: string,
+  branch: string,
+  requested: string,
+  timeoutMs: number,
+): Promise<{ name: string; commit: string } | undefined> {
+  let candidates = [requested];
+  if (!requested) {
+    const trackingRemote = (
+      await git(["config", "--get", `branch.${branch}.remote`], workspaceRoot, timeoutMs)
+    )?.trim();
+    const remote = trackingRemote && trackingRemote !== "." ? trackingRemote : "origin";
+    const remoteRoot = `refs/remotes/${remote}`;
+    const defaultRef = await git(
+      ["symbolic-ref", "--quiet", `${remoteRoot}/HEAD`],
+      workspaceRoot,
+      timeoutMs,
+    );
+    candidates = [
+      defaultRef?.trim() ?? "",
+      `${remoteRoot}/main`,
+      `${remoteRoot}/master`,
+      "refs/heads/main",
+      "refs/heads/master",
+    ];
+  }
+  for (const ref of candidates) {
+    if (!ref) continue;
+    const commit = (
+      await git(
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`],
+        workspaceRoot,
+        timeoutMs,
+      )
+    )?.trim();
+    if (commit && /^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(commit))
+      return { name: ref.replace(/^refs\/(?:remotes|heads)\//, ""), commit };
+  }
+  return undefined;
 }
 
 /**
- * Collect the change set used by /commit (vs HEAD) and /pr (vs upstream).
+ * Collect the change set used by /commit (vs HEAD) and /pr (vs its base).
  * A non-git dir returns null; a missing upstream yields empty upstream lists.
  * Individual git read failures are reported in errors rather than hidden as
  * legitimate empty results. Never throws.
@@ -267,41 +312,48 @@ export async function gatherDiffSummary(
     }
   }
 
-  // Upstream tracking branch for /pr. for-each-ref succeeds with empty output
-  // when no upstream is configured, unlike rev-parse @{upstream}, whose non-zero
-  // exit would otherwise be indistinguishable from a real git read failure.
   let upstreamFiles: GitChangedFile[] = [];
   let branchCommits: string[] = [];
   let upstreamFilesTruncated = false;
   let branchCommitsTruncated = false;
-  if (branchRaw && branch !== "HEAD") {
+  let comparisonBase: string | undefined;
+  let comparisonRef: string | undefined;
+  if (options.prBase !== undefined) {
+    const base = await resolvePrBase(workspaceRoot, branch, options.prBase, timeoutMs);
+    if (!base && options.prBase) errors.push("pr-base");
+    comparisonBase = base?.name;
+    comparisonRef = base?.commit;
+  } else if (branchRaw && branch !== "HEAD") {
     const upstreamRaw = await read(
       ["for-each-ref", "--format=%(upstream:short)", `refs/heads/${branch}`],
       "upstream-query",
     );
-    const upstream = upstreamRaw?.trim();
-    if (upstream) {
-      const prStatus = await read(["diff", "--name-status", upstream + "...HEAD"], "upstream-diff");
-      const upstreamLines = (prStatus ?? "")
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
-      upstreamFilesTruncated = upstreamLines.length > maxFiles;
-      upstreamFiles = upstreamLines.slice(0, maxFiles).map((line) => {
-        const [status, ...rest] = line.split("\t");
-        return { status: status ?? "M", path: rest.join(" -> ") };
-      });
-      const commitsRaw = await read(
-        ["log", upstream + "..HEAD", "--pretty=format:%s"],
-        "upstream-log",
-      );
-      const commitLines = (commitsRaw ?? "")
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean);
-      branchCommitsTruncated = commitLines.length > maxCommits;
-      branchCommits = commitLines.slice(0, maxCommits);
-    }
+    comparisonRef = upstreamRaw?.trim();
+  }
+  if (comparisonRef) {
+    const prStatus = await read(
+      ["diff", "--name-status", comparisonRef + "...HEAD"],
+      "upstream-diff",
+    );
+    const upstreamLines = (prStatus ?? "")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    upstreamFilesTruncated = upstreamLines.length > maxFiles;
+    upstreamFiles = upstreamLines.slice(0, maxFiles).map((line) => {
+      const [status, ...rest] = line.split("\t");
+      return { status: status ?? "M", path: rest.join(" -> ") };
+    });
+    const commitsRaw = await read(
+      ["log", comparisonRef + "..HEAD", "--pretty=format:%s"],
+      "upstream-log",
+    );
+    const commitLines = (commitsRaw ?? "")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    branchCommitsTruncated = commitLines.length > maxCommits;
+    branchCommits = commitLines.slice(0, maxCommits);
   }
 
   return {
@@ -309,6 +361,7 @@ export async function gatherDiffSummary(
     files,
     upstreamFiles,
     branchCommits,
+    comparisonBase,
     truncated: headTruncated,
     headTruncated,
     upstreamFilesTruncated,

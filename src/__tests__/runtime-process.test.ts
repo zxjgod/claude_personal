@@ -1631,7 +1631,8 @@ it.each([
     expect(findResult(requests.get(resumeParent)?.[0], "original-task")?.content).toContain(
       `Saved Task run ${childId} (interrupted)`,
     );
-    expect(resumed).toMatchObject({
+    const recoveryResult = findResult(requests.get(resumeParent)?.at(-1), "resumed-task");
+    expect(resumed, recoveryResult?.content ?? "No nested recovery result").toMatchObject({
       isError: false,
       formatted: expect.stringContaining("Original child verified"),
     });

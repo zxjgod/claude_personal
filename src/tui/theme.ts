@@ -1,18 +1,8 @@
 // ============================================================
 // TUI palette — one source of truth for role/element colors (M37)
 // ============================================================
-// Before this, every component defined its own `const ORANGE = "#d77757"` and
-// reached for bare "cyan"/"green"/"red" inline, so there was no coherent story
-// about which color means what. This module centralizes the palette and, more
-// importantly, gives each *role* in the transcript a distinct, readable hue.
-//
-// The official-alignment batch (2026-09) added the chrome tokens the official
-// client defines in utils/theme.ts: promptBorder (the input box's gray rounded
-// top border), bashBorder (pink `!` shell mode), permission (the blue used by
-// dialogs + their ▔ divider), subtle (dim replacement), and the official
-// permission-mode colors (autoAccept purple / planMode teal / error red).
-// Values are the official dark-readable picks; `accent`/`accentBright` were
-// already the official claude / claudeShimmer oranges.
+// Purple highlights and rose-purple warnings are shared by the TUI and CLI.
+// The orange brand accent and semantic success/error colors remain distinct.
 //
 // /theme (2026-09-08): `palette` is a LIVE object — applyTheme mutates it in
 // place, and components reading `palette.x` at RENDER time pick up the switch
@@ -20,6 +10,9 @@
 // Never snapshot palette values at module scope (`const X = palette.y` at
 // file top freezes the dark value forever).
 // ============================================================
+
+import chalk from "chalk";
+import { FAST_FORWARD, PAUSE } from "./figures.js";
 
 export type ThemeName = "dark" | "light";
 
@@ -42,15 +35,17 @@ interface PaletteShape {
   commandSelected: string;
   /** Added lines / positive diffs. */
   success: string;
+  /** Mutating tool labels in the command output. */
+  toolMutating: string;
   /** Errors / removed lines. */
   error: string;
-  /** Amber for warn-level states (context gauge, mid-risk hints). */
+  /** Rose-purple for warnings and risk hints. */
   warning: string;
   /** Input box rounded top border + `❯` chrome (official promptBorder). */
   promptBorder: string;
   /** `!` shell-mode border + prompt (official bashBorder pink). */
   bashBorder: string;
-  /** Permission dialogs + their ▔ divider (official permission blue). */
+  /** Permission dialogs and their divider. */
   permission: string;
   /** Soft lavender title, divider and selection in asking dialogs. */
   promptAccent: string;
@@ -75,55 +70,49 @@ const DARK: PaletteShape = {
   diffRemovedBg: "#380000",
   syntax: {
     keyword: "#ff0087",
-    built_in: "#a6e22e",
-    type: "#66d9ef",
+    built_in: "#94c6a1",
+    type: "#bfabe3",
     literal: "#ae81ff",
     number: "#ae81ff",
-    string: "#e6db74",
-    symbol: "#e6db74",
-    regexp: "#e6db74",
+    string: "#d5adc8",
+    symbol: "#d5adc8",
+    regexp: "#d5adc8",
     variable: "#f8f8f2",
-    attribute: "#a6e22e",
+    attribute: "#94c6a1",
     tag: "#ff0087",
-    name: "#a6e22e",
-    title: "#a6e22e",
-    section: "#a6e22e",
-    function: "#a6e22e",
-    comment: "#85816c",
-    doctag: "#85816c",
+    name: "#94c6a1",
+    title: "#94c6a1",
+    section: "#94c6a1",
+    function: "#94c6a1",
+    comment: "#91909d",
+    doctag: "#91909d",
     meta: "#999999",
   },
   accent: "#d77757",
   accentBright: "#f59575",
-  command: "#7dcfff",
+  command: "#a9a0d2",
   commandSelected: "#b1b9f9",
   /** Claude Code dark success green rgb(78,186,101). */
   success: "#4EBA65",
+  toolMutating: "#CCA3C2",
   error: "#f7768e",
-  warning: "#e0af68",
+  warning: "#d5a0bc",
   promptBorder: "#999999",
   bashBorder: "#ff0087",
-  permission: "#5769f7",
+  permission: "#b1b9f9",
   promptAccent: "#b1b9f9",
   bannerText: "#cccccc",
   bannerMuted: "#999999",
   bannerWelcome: "#f2f2f2",
   subtle: "#afafaf",
-  /** The official LIGHT-theme literals (teal #006666, purple #8700ff) measure
-   *  ~2.5:1 on dark terminals — the official dark theme swaps them for ANSI
-   *  bright variants, so we ship bright-equivalent hexes that stay legible on
-   *  dark (the common case) and acceptable on light. */
   modeColors: {
     default: "#afafaf",
-    acceptEdits: "#c586c0", // official dark: magentaBright
+    acceptEdits: "#c59acb",
     bypassPermissions: "#f7768e",
-    plan: "#4ec9b0", // official dark: cyanBright
+    plan: "#aaa1d6",
   },
 };
 
-/** Official LIGHT-theme literals (spec §2.7): success rgb(44,122,57), error
- *  rgb(171,43,63), autoAccept purple #8700ff, planMode teal #006666 — on a
- *  light background these native values are the legible ones. */
 const LIGHT: PaletteShape = {
   text: "#242424",
   userText: "#242424",
@@ -135,34 +124,35 @@ const LIGHT: PaletteShape = {
   diffRemovedBg: "#f9dddd",
   syntax: {
     keyword: "#af005f",
-    built_in: "#476b00",
-    type: "#006b80",
+    built_in: "#326947",
+    type: "#624882",
     literal: "#7040a0",
     number: "#7040a0",
-    string: "#756000",
-    symbol: "#756000",
-    regexp: "#756000",
+    string: "#78476f",
+    symbol: "#78476f",
+    regexp: "#78476f",
     variable: "#242424",
-    attribute: "#476b00",
+    attribute: "#326947",
     tag: "#af005f",
-    name: "#476b00",
-    title: "#476b00",
-    section: "#476b00",
-    function: "#476b00",
-    comment: "#707060",
-    doctag: "#707060",
+    name: "#326947",
+    title: "#326947",
+    section: "#326947",
+    function: "#326947",
+    comment: "#666473",
+    doctag: "#666473",
     meta: "#595959",
   },
   accent: "#d77757", // brand orange reads on both
   accentBright: "#d76d47", // shimmer darkened for light backgrounds
-  command: "#0a7ea4",
+  command: "#62548e",
   commandSelected: "#4b50a8",
   success: "#2c7a39", // official light rgb(44,122,57)
+  toolMutating: "#79456C",
   error: "#ab2b3f", // official rgb(171,43,63)
-  warning: "#9a6a00",
+  warning: "#824569",
   promptBorder: "#6e6e6e",
   bashBorder: "#d0006f",
-  permission: "#3f4ed8",
+  permission: "#4b50a8",
   promptAccent: "#4b50a8",
   bannerText: "#242424",
   bannerMuted: "#595959",
@@ -170,14 +160,24 @@ const LIGHT: PaletteShape = {
   subtle: "#595959",
   modeColors: {
     default: "#595959",
-    acceptEdits: "#8700ff", // official light purple rgb(135,0,255)
+    acceptEdits: "#785086",
     bypassPermissions: "#ab2b3f",
-    plan: "#006666", // official light teal rgb(0,102,102)
+    plan: "#5b5189",
   },
 };
 
 /** Live palette — see the header note. Initialized dark (the default theme). */
 export const palette: PaletteShape = { ...DARK, modeColors: { ...DARK.modeColors } };
+
+/** Chalk formatters resolve the current theme on each use. */
+export const terminalColors = {
+  get highlight() {
+    return chalk.level === 1 ? chalk.magentaBright : chalk.hex(palette.promptAccent);
+  },
+  get warning() {
+    return chalk.level === 1 ? chalk.magenta : chalk.hex(palette.warning);
+  },
+};
 
 let activeTheme: ThemeName = "dark";
 
@@ -199,6 +199,7 @@ export function applyTheme(name: string): ThemeName {
   palette.command = src.command;
   palette.commandSelected = src.commandSelected;
   palette.success = src.success;
+  palette.toolMutating = src.toolMutating;
   palette.error = src.error;
   palette.warning = src.warning;
   palette.promptBorder = src.promptBorder;
@@ -220,7 +221,6 @@ export function currentTheme(): ThemeName {
 
 /** Official permission-mode footer symbols (acceptEdits/bypass share ⏵⏵) —
  *  glyphs live in figures.ts, the mode→glyph mapping here. */
-import { FAST_FORWARD, PAUSE } from "./figures.js";
 export const MODE_SYMBOLS: Record<string, string> = {
   acceptEdits: FAST_FORWARD,
   bypassPermissions: FAST_FORWARD,

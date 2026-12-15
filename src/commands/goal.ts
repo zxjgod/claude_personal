@@ -9,6 +9,7 @@
 import chalk from "chalk";
 import { sessionGoal, setSessionGoal } from "../goal-runtime.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const goalCommand: SlashCommand = {
@@ -42,7 +43,7 @@ export const goalCommand: SlashCommand = {
         if (state?.complete) console.log(chalk.gray("  Goal completed."));
         else if (state?.suspended)
           console.log(
-            chalk.yellow(
+            terminalColors.warning(
               `  Automatic goal work paused: ${sanitizeTerminalText(state.reason ?? "evaluation unavailable")}`,
             ),
           );
@@ -62,7 +63,7 @@ export const goalCommand: SlashCommand = {
           `Goal persistence failed: ${sanitizeTerminalText(error instanceof Error ? error.message : String(error))}`,
         ),
       );
-    console.log(chalk.gray(`  Goal set: ${chalk.cyan(sanitizeTerminalText(arg))}`));
+    console.log(chalk.gray(`  Goal set: ${terminalColors.highlight(sanitizeTerminalText(arg))}`));
     console.log(chalk.gray("  It will be injected into the system prompt on the next turn."));
   },
 };

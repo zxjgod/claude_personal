@@ -1,6 +1,7 @@
 // /tools — list loaded tools and their source (core / MCP)
 import chalk from "chalk";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { palette, terminalColors } from "../tui/theme.js";
 import type { Tool } from "../types.js";
 import type { SlashCommand } from "./types.js";
 
@@ -14,14 +15,18 @@ export const toolsCommand: SlashCommand = {
     }
     const core = ctx.tools.filter((t) => t.source === "core");
     const mcp = ctx.tools.filter((t) => t.source === "mcp");
+    const nameColor = terminalColors.highlight;
+    const descriptionColor = chalk.hex(palette.secondary);
     console.log("");
     console.log(chalk.bold(`  Tools (${ctx.tools.length}):`));
     const printOne = (tool: Tool) => {
       // MCP tools carry a server-declared name and description, so both are
       // sanitized here rather than assuming the list is all core tools.
-      const ro = tool.isReadOnly() ? chalk.green("read-only") : chalk.yellow("mutating");
+      const access = tool.isReadOnly()
+        ? chalk.hex(palette.success)("read-only")
+        : chalk.hex(palette.toolMutating)("mutating ");
       console.log(
-        `    ${chalk.cyan(sanitizeTerminalText(tool.name).padEnd(16))} ${ro}  ${chalk.gray(sanitizeTerminalText(tool.description))}`,
+        `    ${nameColor(sanitizeTerminalText(tool.name).padEnd(16))} ${access}  ${descriptionColor(sanitizeTerminalText(tool.description))}`,
       );
     };
     console.log(chalk.dim("  core:"));

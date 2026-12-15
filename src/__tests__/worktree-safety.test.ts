@@ -2,12 +2,22 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beginUserTurn, bindCheckpointSession, restoreToTurn } from "../checkpoint.js";
+import { cdCommand } from "../commands/cd.js";
+import type { CommandContext } from "../commands/types.js";
+import { memoryProjectId } from "../project-memory.js";
 import { executeSingleTool } from "../tool-executor.js";
 import { EnterWorktreeTool, ExitWorktreeTool } from "../tools/breadth/orchestration.js";
+import { EditTool } from "../tools/core/edit.js";
 import { ReadTool } from "../tools/core/read.js";
+import { clearCwd } from "../tools/session-cwd.js";
+import { expandPromptRefs } from "../tools/utils/file-refs.js";
 import { resolveInWorkspace } from "../tools/utils/path.js";
+import { approvalInput } from "../tui/permission-presentation.js";
+import { buildPermissionDiff } from "../tui/tool-output.js";
 import {
+  activeWorkspace,
   createIsolatedWorktree,
   finishIsolatedWorktree,
   isRegisteredWorktree,
@@ -45,8 +55,102 @@ beforeEach(async () => {
   await commitFixture(root, "base");
 }, 30000);
 afterEach(() => {
+  vi.restoreAllMocks();
+  clearCwd("safe-wt");
   resetWorktrees("safe-wt");
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+it("keeps /cd, attachments, edit preview and rewind on one path and restores the original checkout on exit", async () => {
+  const output = vi.spyOn(console, "log").mockImplementation(() => {});
+  const sessionId = "safe-wt";
+  const ctx = { workspaceRoot: root, sessionId, permissionMode: "default" as const };
+  const enter = await EnterWorktreeTool.call({ name: "docs", baseRef: "head" }, ctx);
+  const tree = enter.metadata!.worktreePath!;
+  const docs = path.join(tree, "docs");
+  const target = path.join(docs, "README.md");
+  fs.mkdirSync(docs);
+  fs.writeFileSync(path.join(root, "README.md"), "primary checkout");
+  fs.writeFileSync(path.join(tree, "README.md"), "worktree root");
+  fs.writeFileSync(target, "project docs");
+  bindCheckpointSession(sessionId, root);
+  const command: CommandContext = {
+    workspaceRoot: root,
+    sessionId,
+    messages: [],
+    modelConfig: { provider: "openai", model: "fixture", apiKey: "unused" },
+    callModel: vi.fn(),
+    setWorkspaceRoot: (next) => {
+      command.workspaceRoot = next;
+      return true;
+    },
+  };
+  await cdCommand.run("docs", command);
+  expect(command.workspaceRoot).toBe(docs);
+  expect(activeWorkspace(sessionId, root)).toBe(docs);
+  expect(memoryProjectId(docs)).toBe(memoryProjectId(root));
+  const refs = await expandPromptRefs("@README.md", command.workspaceRoot, command.modelConfig);
+  expect(JSON.stringify(refs.blocks)).toContain("project docs");
+  const read = {
+    id: "read",
+    type: "function" as const,
+    function: { name: "Read", arguments: JSON.stringify({ file_path: "README.md" }) },
+  };
+  expect((await executeSingleTool(read, [ReadTool], ctx, async () => false)).formatted).toContain(
+    "project docs",
+  );
+  const turn = beginUserTurn(sessionId);
+  const edit = {
+    ...read,
+    id: "edit",
+    function: {
+      name: "Edit",
+      arguments: JSON.stringify({
+        file_path: "README.md",
+        old_string: "project docs",
+        new_string: "new docs",
+      }),
+    },
+  };
+  let preview: unknown;
+  let diff: string[] | undefined;
+  const result = await executeSingleTool(
+    edit,
+    [EditTool],
+    ctx,
+    async (tool, input, _risk, request) => {
+      const display = approvalInput(input, request?.toolContext);
+      preview = display.filePath;
+      diff = buildPermissionDiff(tool.name, display);
+      return true;
+    },
+  );
+  expect(result.isError, result.formatted).toBe(false);
+  expect(preview).toBe(target);
+  expect(String(diff)).toContain("new docs");
+  expect(fs.readFileSync(target, "utf8")).toBe("new docs");
+  expect(fs.readFileSync(path.join(tree, "README.md"), "utf8")).toBe("worktree root");
+  expect(fs.readFileSync(path.join(root, "README.md"), "utf8")).toBe("primary checkout");
+  expect(fs.existsSync(path.join(root, ".claude", "checkpoints", sessionId))).toBe(true);
+  restoreToTurn(sessionId, turn);
+  expect(fs.readFileSync(target, "utf8")).toBe("project docs");
+  await cdCommand.run(root, command);
+  expect(command.workspaceRoot).toBe(docs);
+  expect(output.mock.calls.at(-1)?.[0]).toContain("ExitWorktree");
+  fs.symlinkSync(
+    root,
+    path.join(docs, "outside"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  await cdCommand.run("outside", command);
+  expect(command.workspaceRoot).toBe(docs);
+  expect(output.mock.calls.at(-1)?.[0]).toContain("ExitWorktree");
+  await ExitWorktreeTool.call({ action: "keep" }, ctx);
+  expect(activeWorkspace(sessionId, docs)).toBe(fs.realpathSync.native(root));
+  expect(
+    (await executeSingleTool(read, [ReadTool], { ...ctx, workspaceRoot: docs }, async () => false))
+      .formatted,
+  ).toContain("primary checkout");
 });
 
 it("preserves Git's process status when adding a worktree fails", async () => {

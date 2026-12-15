@@ -20,14 +20,21 @@ import {
   hookLifecycleSinkActive,
   setHookLifecycleSink,
 } from "./hook-events.js";
+import { audioBlock, MAX_AUDIO_BYTES } from "./media-attachment.js";
 import { configBudget, withModelBudget } from "./model-budget.js";
+import { withModelUsage } from "./model-cost.js";
 import { describeModelError } from "./model-error-diagnostics.js";
-import { type ModelPricing, modelPricing } from "./model-metadata.js";
+import { modelPricing } from "./model-metadata.js";
+import { forModel } from "./multimodal.js";
+import { MAX_PDF_BYTES } from "./pdf.js";
 import { checkPermission } from "./permissions.js";
 import { generatePromptSuggestion } from "./prompt-suggestions.js";
 import type { SDKWorkflowRecovery } from "./sdk.js";
 import { SessionHistoryChangedError, type TaskState } from "./session-memory.js";
+import { listJobs, waitForAgentResult } from "./tools/job-store.js";
+import { drainNotifications } from "./tools/notifications.js";
 import { MAX_IMAGE_BYTES } from "./tools/utils/file.js";
+import { SessionStats } from "./tui/session-stats.js";
 import type {
   AskUserFn,
   ContentBlock,
@@ -53,7 +60,7 @@ function manualCompactInstructions(prompt: HeadlessPrompt): string | undefined {
 function parseStreamPrompt(content: unknown): HeadlessPrompt {
   if (typeof content === "string") return content;
   if (!Array.isArray(content))
-    throw new Error("Expected a user message with text or image content");
+    throw new Error("Expected a user message with text, image, audio or PDF content");
   const blocks = content.map((entry: unknown): ContentBlock => {
     const block = entry as {
       type?: unknown;
@@ -62,19 +69,31 @@ function parseStreamPrompt(content: unknown): HeadlessPrompt {
     } | null;
     if (block?.type === "text" && typeof block.text === "string")
       return { type: "text", text: block.text };
-    if (block?.type !== "image") throw new Error("Invalid stream-json user content block");
+    if (block?.type !== "image" && block?.type !== "audio" && block?.type !== "document")
+      throw new Error("Invalid stream-json user content block");
     const { type, media_type, data, url } = block.source ?? {};
+    const pdf = block.type === "document" || media_type === "application/pdf";
+    const limit = block.type === "audio" ? MAX_AUDIO_BYTES : pdf ? MAX_PDF_BYTES : MAX_IMAGE_BYTES;
     if (
       type === "base64" &&
       typeof media_type === "string" &&
-      /^image\/[\w.+-]+$/.test(media_type) &&
       typeof data === "string" &&
       data.length % 4 !== 1 &&
       (!data.endsWith("=") || data.length % 4 === 0) &&
-      Buffer.byteLength(data, "base64") <= MAX_IMAGE_BYTES &&
+      Buffer.byteLength(data, "base64") <= limit &&
       /^[A-Za-z0-9+/]+={0,2}$/.test(data)
-    )
-      return { type: "image", source: { type, media_type, data } };
+    ) {
+      if (block.type === "audio") return audioBlock(Buffer.from(data, "base64"), media_type);
+      // The adapter's existing PDF path renders embedded documents locally.
+      if (pdf ? media_type === "application/pdf" : /^image\/[\w.+-]+$/.test(media_type))
+        return { type: "image", source: { type, media_type, data } };
+    }
+    if (block.type === "audio")
+      throw new Error("Invalid stream-json audio source (expected base64 WAV or MP3 up to 5 MiB)");
+    if (pdf)
+      throw new Error(
+        "Invalid stream-json PDF source (expected base64 application/pdf up to 20 MiB)",
+      );
     if (type === "url" && typeof url === "string" && /^https?:\/\//i.test(url) && URL.canParse(url))
       return {
         type: "image",
@@ -337,6 +356,20 @@ async function* streamJsonPrompts(
   }
 }
 
+/** Terminal frame for failures that invalidate the whole SDK session, including startup. */
+export function sessionErrorFrame(message: string, sessionId?: string) {
+  return {
+    type: "result",
+    subtype: "error_during_execution",
+    error_scope: "session",
+    is_error: true,
+    result: "",
+    errors: [message],
+    session_id: sessionId,
+    uuid: randomUUID(),
+  };
+}
+
 export async function runHeadless(deps: {
   args: ReturnType<typeof parseCliArgs>;
   input: NodeJS.ReadableStream;
@@ -376,21 +409,11 @@ export async function runHeadless(deps: {
   // terminal frame. Everything that can reject a CLI flag goes through here.
   const failFast = (message: string): never => {
     process.exitCode = 1;
-    const frame = {
-      type: "result",
-      subtype: "error_during_execution",
-      error_scope: "session",
-      is_error: true,
-      result: "",
-      errors: [message],
-      session_id: context.sessionId,
-      uuid: randomUUID(),
-    };
+    const frame = sessionErrorFrame(message, context.sessionId);
     if (args.outputFormat === "text") console.error(`headless: ${message}`);
     else json(frame);
     throw new Error(message);
   };
-  let price: ModelPricing | null = null;
   let validator: ReturnType<Ajv.default["compile"]> | undefined;
   try {
     if (
@@ -409,8 +432,7 @@ export async function runHeadless(deps: {
       throw new Error(
         "--permission-prompt-tool stdio requires --input-format stream-json and --output-format stream-json",
       );
-    price = modelPricing(deps.config.model);
-    if (args.maxBudgetUsd && !price)
+    if (args.maxBudgetUsd && !modelPricing(deps.config.model))
       throw new Error(
         "Budget enforcement requires configured model pricing; this model has no known price",
       );
@@ -425,8 +447,8 @@ export async function runHeadless(deps: {
       ...deps.config.options,
       ccrBudget: { limit: args.maxBudgetUsd, spent: 0, reserved: 0 },
     };
-  const spent = () => configBudget(deps.config)?.spent ?? 0;
-  let estimatedCost = 0;
+  const sessionUsage = new SessionStats();
+  const originalObserver = deps.config.onModelUsage;
   // Standalone callers get their own sink; the CLI has already installed an
   // equivalent one (see installHookEventStream) and must keep it so the
   // SessionEnd hook that runs after this function returns is still reported.
@@ -463,7 +485,7 @@ export async function runHeadless(deps: {
       uuid: randomUUID(),
     });
   }
-  const budgetCaller = withModelBudget(deps.callModel);
+  const budgetCaller = withModelUsage(withModelBudget(deps.callModel));
   let modelAttemptSequence = 0;
   let toolBatchSequence = 0;
   const observedCaller: ModelCaller = async function* (messages, tools, prompt, config, signal) {
@@ -546,6 +568,7 @@ export async function runHeadless(deps: {
         subtype: "subagent_progress",
         session_id: context.sessionId,
         agent_id: progress.agentId,
+        task_id: progress.jobId,
         subagent_name: progress.subagentName,
         phase: progress.phase,
         resumed: progress.resumed,
@@ -556,6 +579,7 @@ export async function runHeadless(deps: {
         reason: progress.reason,
         tool_name: progress.toolName,
         result_count: progress.results?.length,
+        usage: progress.usage,
         uuid: randomUUID(),
       });
     };
@@ -579,11 +603,7 @@ export async function runHeadless(deps: {
           setModel: (model) => {
             // The channel guarantees a non-empty model name (resets and
             // blanks are answered with an error frame before we get here).
-            deps.config.model = model;
-            // Adopt the new model's pricing even when unknown (null): keeping
-            // the previous price would report later turns' cost at stale rates
-            // instead of unknown.
-            price = modelPricing(model);
+            Object.assign(deps.config, forModel(deps.config, model));
           },
           setPermissionMode: (mode) => {
             context.permissionMode = mode;
@@ -663,6 +683,7 @@ export async function runHeadless(deps: {
         typeof input === "string" || Array.isArray(input) ? { prompt: input } : input;
       const compactInstructions = manualCompactInstructions(prompt);
       const manualCompact = compactInstructions !== undefined;
+      const review = prompt === "/review";
       const started = Date.now();
       turnAbort = new AbortController();
       if (shutdown.signal.aborted) turnAbort.abort(shutdown.signal.reason);
@@ -672,10 +693,9 @@ export async function runHeadless(deps: {
       if (!turnAbort.signal.aborted) await deps.refreshWorkspaceExtensions?.();
       const admitted = !turnAbort.signal.aborted;
       if (admitted && !manualCompact) {
-        const effectivePrompt =
-          prompt === "/review"
-            ? buildReviewPrompt(activeWorkspace(context.sessionId, context.workspaceRoot))
-            : prompt;
+        const effectivePrompt = review
+          ? buildReviewPrompt(activeWorkspace(context.sessionId, context.workspaceRoot))
+          : prompt;
         const message: Message = {
           role: "user",
           content:
@@ -683,7 +703,11 @@ export async function runHeadless(deps: {
               ? [{ type: "text", text: effectivePrompt }]
               : effectivePrompt,
         };
-        beginUserTurn(context.sessionId, message);
+        beginUserTurn(
+          context.sessionId,
+          message,
+          activeWorkspace(context.sessionId, context.workspaceRoot),
+        );
         deps.messages.push(message);
         await saveSession("waiting_for_model");
         if (streamJson && args.replayUserMessages)
@@ -707,19 +731,11 @@ export async function runHeadless(deps: {
       // sticky code 1 misreports every later successful turn too.
       let interrupted = false;
       let turns = 0;
-      const usage = { tokens: { input_tokens: 0, output_tokens: 0 }, incomplete: false };
-      const recordUsage = (
-        tokens: typeof usage.tokens,
-        incomplete?: boolean,
-        modelPrice = price,
-      ) => {
-        usage.incomplete ||= incomplete === true;
-        if (modelPrice)
-          estimatedCost +=
-            (tokens.input_tokens * modelPrice.input + tokens.output_tokens * modelPrice.output) /
-            1e6;
-        usage.tokens.input_tokens += tokens.input_tokens;
-        usage.tokens.output_tokens += tokens.output_tokens;
+      const usage = new SessionStats();
+      deps.config.onModelUsage = (...args) => {
+        usage.record(...args);
+        sessionUsage.record(...args);
+        originalObserver?.(...args);
       };
       let sessionSaveFailed = false;
       let requiredCheckpointFailed = false;
@@ -793,18 +809,15 @@ export async function runHeadless(deps: {
         turnAbort.signal.throwIfAborted();
         if (manualCompact) {
           const summarize: ModelCaller = async function* (messages, tools, prompt, config, signal) {
-            const summaryPrice = modelPricing(config.model);
             let reportedUsage = false;
             try {
               for await (const event of observedCaller(messages, tools, prompt, config, signal)) {
-                if (event.type === "done") {
-                  reportedUsage = true;
-                  recordUsage(event.usage, event.usageIncomplete, summaryPrice);
-                }
+                if (event.type === "done") reportedUsage = true;
                 yield event;
               }
             } finally {
               usage.incomplete ||= !reportedUsage;
+              sessionUsage.incomplete ||= !reportedUsage;
             }
           };
           const before = deps.messages.length;
@@ -862,7 +875,14 @@ export async function runHeadless(deps: {
               queryDeadlineAt,
               askUser,
               hooks: deps.hooks,
-              toolContext: context,
+              toolContext: {
+                ...context,
+                modelConfig: deps.config,
+                ...(review && { readOnly: true }),
+              },
+              awaitBackgroundAgent: () =>
+                waitForAgentResult(listJobs(context.sessionId), turnAbort?.signal),
+              drainNotifications: () => drainNotifications(context.sessionId, "agent"),
               archiveCompactedResults: !args.noSessionPersistence,
               requireToolBatchCheckpoint: args.noSessionPersistence ? undefined : "mutating",
               onToolBatchStart: emitProgress
@@ -969,7 +989,6 @@ export async function runHeadless(deps: {
           }
           if (event.type === "usage") {
             committedTextLength = text.length;
-            recordUsage(event.usage, event.usageIncomplete);
           }
           if (args.outputFormat === "stream-json" && event.type === "tool_use")
             json({
@@ -1026,6 +1045,7 @@ export async function runHeadless(deps: {
       if (!manualCompact && admitted && !args.noSessionPersistence && !requiredCheckpointFailed) {
         if (!(await saveSession("paused"))) sessionSaveFailed = true;
       }
+      const budget = configBudget(deps.config);
       const result = {
         type: "result",
         ...(inputId !== undefined && { input_id: inputId }),
@@ -1037,17 +1057,16 @@ export async function runHeadless(deps: {
         session_id: context.sessionId,
         duration_ms: Date.now() - started,
         num_turns: turns,
-        usage: usage.tokens,
+        usage: usage.usage,
+        prompt_tokens: usage.promptTokens,
         ...(usage.incomplete && { usage_incomplete: true }),
         ...(sessionSaveFailed && { session_save_failed: true }),
         ...(sessionGoal(context.sessionId) && { goal_state: sessionGoal(context.sessionId) }),
-        total_cost_usd: usage.incomplete
-          ? null
-          : args.maxBudgetUsd
-            ? spent()
-            : price
-              ? estimatedCost
-              : null,
+        total_cost_usd: sessionUsage.cost(deps.config.model),
+        ...(sessionUsage.regularCacheRate && { cache_estimated_at_input_rate: true }),
+        ...(budget && {
+          budget_remaining_usd: Math.max(0, budget.limit - budget.spent - budget.reserved),
+        }),
         uuid: randomUUID(),
       };
       if (streamJson && !manualCompact)
@@ -1106,20 +1125,13 @@ export async function runHeadless(deps: {
     // result frame instead, so the protocol always terminates cleanly.
     const message = failure instanceof Error ? failure.message : String(failure);
     process.exitCode = 1;
-    const errorResult = {
-      type: "result",
-      subtype: "error_during_execution",
-      error_scope: "session",
-      is_error: true,
-      result: "",
-      errors: [message],
-      session_id: context.sessionId,
-      uuid: randomUUID(),
-    };
+    const errorResult = sessionErrorFrame(message, context.sessionId);
     if (streamJson) json(errorResult);
     else if (args.outputFormat === "json") jsonResults.push(errorResult);
     else console.error(`headless: ${message}`);
   } finally {
+    if (originalObserver) deps.config.onModelUsage = originalObserver;
+    else delete deps.config.onModelUsage;
     clearTurnDeadline?.();
     // Flush buffered json-mode results as ONE document (see jsonResults).
     if (args.outputFormat === "json" && jsonResults.length > 0) {

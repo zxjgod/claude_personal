@@ -41,7 +41,7 @@
  * one entry covers both.
  *
  * Only genuine word-for-word differences belong here. Names that merely differ
- * in casing — `Read`, `Edit`, `Bash`, `Grep`, `Glob`, `Task`, `Agent`,
+ * in casing — `Read`, `Edit`, `Bash`, `Grep`, `Glob`, `Agent`,
  * `NotebookEdit`, `EnterWorktree`, `ExitPlanMode`, `TaskCreate`, `CronCreate`,
  * `ScheduleWakeup`, `Workflow`, `REPL`, `ReportFindings` — are handled by the
  * camel→snake fallback in canonicalToolKey, so they are deliberately absent.
@@ -59,6 +59,7 @@ export const OFFICIAL_TOOL_NAME_ALIASES: Record<string, string> = {
   // Word-level differences, not just casing.
   notebookedit: "notebook_edit",
   todowrite: "todo",
+  task: "agent",
   taskoutput: "job_output",
   joboutput: "job_output",
   jobkill: "job_kill",
@@ -84,6 +85,13 @@ export function canonicalToolKey(name: string): string {
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[\s-]+/g, "_")
     .toLowerCase();
+}
+
+export function toolMatchesPrefix(name: string, prefix: string): boolean {
+  const key = canonicalToolKey(name);
+  // Task* covered the old spawn tool and the task-list tools, such as TaskCreate.
+  if (prefix.trim().toLowerCase() === "task") return key === "agent" || key.startsWith("task");
+  return key.startsWith(canonicalToolKey(prefix));
 }
 
 /**

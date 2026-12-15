@@ -71,6 +71,38 @@ beforeEach(() => {
 describe("anthropic request gating", () => {
   const base = { provider: "anthropic" as const, apiKey: "k" };
 
+  it("preserves the TTL mix and normalizes an explicitly inclusive cache gateway", async () => {
+    const cache_creation = { ephemeral_1h_input_tokens: 200, ephemeral_5m_input_tokens: 100 };
+    streamSpy.mockReturnValue({
+      ...mockStream(),
+      finalMessage: async () => ({
+        content: [],
+        stop_reason: "end_turn",
+        usage: {
+          input_tokens: 351,
+          output_tokens: 10,
+          cache_read_input_tokens: 50,
+          cache_creation,
+        },
+      }),
+    });
+    const events = await drain({
+      ...base,
+      model: "claude-sonnet-4-6",
+      options: { cacheInputIncluded: true },
+    });
+    expect(events.at(-1)).toMatchObject({
+      type: "done",
+      usage: {
+        input_tokens: 1,
+        output_tokens: 10,
+        cache_read_input_tokens: 50,
+        cache_creation_input_tokens: 300,
+        cache_creation,
+      },
+    });
+  });
+
   it("sends locally rendered pages for a legacy PDF on Kimi's compatible endpoint", async () => {
     const history: Message[] = [
       {
@@ -118,6 +150,41 @@ describe("anthropic request gating", () => {
     const params = streamSpy.mock.calls[0][0];
     expect(params.output_config).toBeUndefined();
     expect(params.thinking).toBeUndefined();
+  });
+
+  it.each([
+    ["k3.1-pro", "low", "low"],
+    ["k3.1-pro-highspeed", "medium", "high"],
+    ["kimi-k3.1-pro", "high", "high"],
+    ["kimi-k3.1-pro-highspeed", "xhigh", "max"],
+    ["k3.1-pro", "max", "max"],
+    ["k3.1-pro", "ultracode", "max"],
+  ])("maps %s %s effort to %s on the Messages request", async (model, effort, expected) => {
+    await drain({ ...base, model, options: { effort, thinking: false } });
+    const params = streamSpy.mock.calls[0][0];
+    expect(params.output_config).toEqual({ effort: expected });
+    expect(params.thinking).toBeUndefined();
+  });
+
+  it("combines Kimi effort with a structured format and honors an explicit output effort", async () => {
+    const format = { type: "json_schema", schema: { type: "object" } };
+    const config = {
+      ...base,
+      model: "k3.1-pro",
+      options: { effort: "low", output_config: { format } },
+    };
+    await drain(config);
+    expect(streamSpy.mock.calls[0][0].output_config).toEqual({ format, effort: "low" });
+    await drain({
+      ...config,
+      options: { effort: "low", output_config: { format, effort: "max" } },
+    });
+    expect(streamSpy.mock.calls[1][0].output_config).toEqual({ format, effort: "max" });
+  });
+
+  it("leaves unrelated compatible model IDs unconfigured", async () => {
+    await drain({ ...base, model: "k3.1-pro-custom", options: { effort: "low" } });
+    expect(streamSpy.mock.calls[0][0].output_config).toBeUndefined();
   });
 
   it("omits effort for Sonnet 4.5 (documented 400)", async () => {

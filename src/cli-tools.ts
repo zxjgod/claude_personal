@@ -7,7 +7,6 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import chalk from "chalk";
-
 import { agentDirRoots, loadAgentsDir } from "./agents/loadAgentsDir.js";
 // cli-prompts.js pulls the TUI render chain (markdown -> highlight.js,
 // ~200 files); the only use here is a TTY-guarded trust prompt, so it is
@@ -41,11 +40,11 @@ import {
 import { createMcpResourceTools, createToolSearchTool } from "./tools/breadth/index.js";
 import { AgentTool, buildAgentPromptDescription } from "./tools/extended/agent.js";
 import { SendUserMessageTool } from "./tools/extended/send-user-message.js";
-import { buildTaskPromptDescription, TaskTool } from "./tools/extended/task.js";
 import { CORE_TOOLS } from "./tools/index.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { canonicalToolKey } from "./tools/utils/official-names.js";
 import { sanitizeTerminalText } from "./tui/terminal-width.js";
+import { terminalColors } from "./tui/theme.js";
 import type { Tool } from "./types.js";
 import { diskExtensionFiles, markdownDiskLayout, skillDiskLayout } from "./utils/disk-loader.js";
 
@@ -222,7 +221,7 @@ export function loadWorkspaceExtensions(
     const descTokens = agentDescriptionTokens();
     if (announce && descTokens > AGENT_DESCRIPTION_TOKEN_LIMIT) {
       console.log(
-        chalk.yellow(
+        terminalColors.warning(
           `Large agent descriptions (~${descTokens.toLocaleString()} tokens > ` +
             `${AGENT_DESCRIPTION_TOKEN_LIMIT.toLocaleString()}) — trim agent descriptions ` +
             `in .claude/agents/`,
@@ -235,7 +234,6 @@ export function loadWorkspaceExtensions(
 
   try {
     const lean = agentDescriptionTokens() > AGENT_DESCRIPTION_TOKEN_LIMIT;
-    TaskTool.promptDescription = buildTaskPromptDescription(lean);
     AgentTool.promptDescription = buildAgentPromptDescription(lean);
   } catch {
     // Descriptions are cosmetic; never block startup.
@@ -301,7 +299,7 @@ async function loadWorkspaceMcp(
         gated && process.stdin.isTTY && process.stdout.isTTY
           ? async (descriptions) => {
               console.log(
-                chalk.yellow(
+                terminalColors.warning(
                   "\nThis project defines MCP servers that can execute external actions:",
                 ),
               );
@@ -348,7 +346,7 @@ export async function setupTools(deps: {
   }
   // 16.9: inject the core tool set into the subagents registry so sub-agent
   // loops (Task/Team) resolve tool names without dynamically importing
-  // tools.ts (which would re-enter the tools.ts → TaskTool → tools.ts cycle).
+  // tools.ts (which would re-enter the tools.ts → AgentTool → tools.ts cycle).
   setCoreToolsForSubagents(CORE_TOOLS);
 
   loadWorkspaceExtensions(workspaceRoot, { customizations, skillsDisabled });
@@ -393,7 +391,9 @@ export async function setupTools(deps: {
     ];
     if (unknown.length > 0) {
       console.warn(
-        chalk.yellow(`Warning: --tools names no available tool: ${unknown.join(", ")} (ignored).`),
+        terminalColors.warning(
+          `Warning: --tools names no available tool: ${unknown.join(", ")} (ignored).`,
+        ),
       );
     }
   }

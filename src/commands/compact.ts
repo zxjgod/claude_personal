@@ -3,6 +3,7 @@ import chalk from "chalk";
 import { autoCompact } from "../auto-compact.js";
 import { COMPACT_BOUNDARY_MARKER } from "../context-pipeline.js";
 import { resetSystemPromptCache } from "../system-prompt.js";
+import { terminalColors } from "../tui/theme.js";
 import type { Message } from "../types.js";
 import { activeWorkspace } from "../worktrees.js";
 import type { CommandContext, SlashCommand } from "./types.js";
@@ -84,7 +85,7 @@ export const compactCommand: SlashCommand = {
       // when the summarization stream fails — the original messages are kept.
       printCompactProgress(total, total, "Compaction failed");
       console.log(
-        chalk.yellow(
+        terminalColors.warning(
           `  Compaction failed: ${e instanceof Error ? e.message : String(e)}. ` +
             `The conversation was left unchanged.`,
         ),

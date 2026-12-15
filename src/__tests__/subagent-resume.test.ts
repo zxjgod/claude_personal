@@ -218,14 +218,24 @@ describe("TaskTool — resume (拍板 #19)", () => {
   it("resume reloads the stored conversation and appends the new prompt", async () => {
     const r1 = await TaskTool.call({ description: "d", prompt: "first task" }, ctx());
     const agentId = r1.metadata?.agentId as string;
+    const first = loadRun(workspaceRoot, sessionId, agentId);
+    if (!first) throw new Error("Missing first run");
+    // Simulate an older persisted invocation, including records from before timing was tracked.
+    first.createdAt = "2020-01-01T00:00:00.000Z";
+    delete first.invocationStartedAt;
+    saveRun(workspaceRoot, first);
     captured.length = 0;
     reply = "follow-up answer";
+    const resumedAt = Date.now();
     const r2 = await TaskTool.call(
       { description: "d2", prompt: "follow up", resume: agentId },
       ctx(),
     );
     expect(r2.error).toBeUndefined();
     expect(r2.metadata?.agentId).toBe(agentId); // same record continued
+    const stored = loadRun(workspaceRoot, sessionId, agentId);
+    expect(stored?.createdAt).toBe(first.createdAt);
+    expect(Date.parse(stored?.invocationStartedAt ?? "")).toBeGreaterThanOrEqual(resumedAt);
     const seen = captured[0]!.messages;
     const texts = seen.map((m) =>
       typeof m.content === "string" ? m.content : m.content?.[0]?.text,

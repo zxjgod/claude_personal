@@ -288,4 +288,49 @@ describe("loop command dispatch", () => {
       store.cancelOverlays();
     }
   });
+  it("queues a task starting with stop while pause now can interrupt the busy loop", async () => {
+    const callModel: ModelCaller = async function* (_messages, _tools, prompt, _config, signal) {
+      if (currentLoop(scope)?.objective === "first task") {
+        yield { type: "text_delta", delta: "working" };
+        if (!signal?.aborted)
+          await new Promise<void>((resolve) =>
+            signal?.addEventListener("abort", () => resolve(), { once: true }),
+          );
+        return;
+      }
+      yield {
+        type: "text_delta",
+        delta: prompt.startsWith("Independently verify completion")
+          ? JSON.stringify({ complete: true, reason: "Verified" })
+          : "Finished.",
+      };
+      yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop" };
+    };
+    const store = new TuiStore("test/model");
+    const view = render(<Root store={store} deps={rootDeps(callModel)} />);
+    try {
+      await flush();
+      view.stdin.write("/loop first task");
+      await flush();
+      view.stdin.write("\r");
+      await vi.waitFor(() => expect(currentLoop(scope)?.status).toBe("running"));
+      const original = currentLoop(scope);
+      view.stdin.write("/loop stop flaky builds");
+      await flush();
+      view.stdin.write("\r");
+      await flush();
+      expect(original?.status).toBe("running");
+      view.stdin.write("/loop PAUSE   NOW");
+      await flush();
+      view.stdin.write("\r");
+      await vi.waitFor(() => expect(currentLoop(scope)?.objective).toBe("stop flaky builds"));
+      expect(original?.history).toContainEqual(
+        expect.objectContaining({ event: "paused", summary: "Paused by the user." }),
+      );
+      await vi.waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+    } finally {
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
 });

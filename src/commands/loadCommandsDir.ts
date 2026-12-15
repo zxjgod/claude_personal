@@ -35,7 +35,7 @@ import * as path from "node:path";
 import { userConfigRoot } from "../settings.js";
 import { warnUnknownDiskFields } from "../utils/config-diagnostics.js";
 import { loadDiskEntries, markdownDiskLayout } from "../utils/disk-loader.js";
-import { expandDiskTemplate } from "../utils/disk-template.js";
+import { expandDiskTemplate, templateArgumentHint } from "../utils/disk-template.js";
 import { frontmatterString, parseFrontmatter } from "../utils/frontmatter.js";
 import { ccrPath } from "../workspace-config.js";
 import type { SlashCommand } from "./types.js";
@@ -76,6 +76,7 @@ function commandFromFile(
   return {
     name,
     description,
+    argumentHint: asString(frontmatter["argument-hint"]) || templateArgumentHint(body),
     run: async (args, ctx) => ({
       prompt: await expandCommandBody(body, {
         args,
@@ -129,10 +130,10 @@ export function loadCommandsDir(
     parse: (entry) => {
       const { frontmatter, body } = parseFrontmatter(entry.raw);
       if (!body) return undefined;
-      warnUnknownDiskFields(entry.file, frontmatter, ["description"]);
+      warnUnknownDiskFields(entry.file, frontmatter, ["description", "argument-hint"]);
       // Install-is-trust is the explicit policy for project, user, and plugin
       // templates; the loader keeps the trust choice in one visible place.
-      return commandFromFile(entry.name, body, frontmatter, true);
+      return { ...commandFromFile(entry.name, body, frontmatter, true), sourcePath: entry.file };
     },
     register: (command) =>
       registerCustomCommand(

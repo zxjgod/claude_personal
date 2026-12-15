@@ -20,11 +20,12 @@ export interface CommandContext {
   callModel: ModelCaller;
   /**
    * M5 fast-model side channel (CCR_FAST_MODEL), resolved lazily per call so
-   * mid-session /provider and /model switches are picked up. Null when unset —
+   * mid-session model and provider profile switches are picked up. Null when unset —
    * callers then use the main callModel/modelConfig pair.
    */
   fastModelFactory?: () => { callModel: ModelCaller; modelConfig: ModelConfig } | null;
   workspaceRoot: string;
+  allowedDirectories?: readonly string[];
   sessionId: string;
   persistence?: PersistenceManager;
   noSessionPersistence?: boolean;
@@ -43,7 +44,7 @@ export interface CommandContext {
   abortSignal?: AbortSignal;
   /** Tools loaded this session, with their source for /tools. */
   tools?: Array<{ tool: Tool; source: ToolSource }>;
-  /** The active permission mode (for /status, /config). */
+  /** The active permission mode (for /status). */
   permissionMode?: string;
   getPermissionMode?: () => string;
   /** Set the permission mode (for /mode). */
@@ -102,22 +103,27 @@ export interface CommandResult {
   /**
    * M18: a prompt the caller should inject as a user message and run through
    * the agent loop (instead of treating the command as fully handled). Used by
-   * /review, /recap, /onboarding, … Mirrors B's `type: 'prompt'` commands.
+   * /review and user-defined commands.
    * When set, `handled` is still true (the slash line itself is consumed),
    * and the caller is responsible for pushing + running the prompt.
    */
   prompt?: string;
+  /** Limit a generated turn to read-only tools. */
+  readOnly?: true;
+  /** The caller should replay the current conversation. */
+  historyChanged?: true;
 }
 
 /** Lightweight command metadata shared by help, completion, and pickers. */
 export interface CommandCatalogEntry {
   name: string;
   description: string;
+  argumentHint?: string;
 }
 
-export interface SlashCommand {
-  name: string;
-  description: string;
+export interface SlashCommand extends CommandCatalogEntry {
+  /** File defining a disk command, used to identify conflicting extensions. */
+  sourcePath?: string;
   /**
    * Run the command. May return a partial CommandResult (e.g. `{ prompt }`)
    * to ask the caller to inject a prompt into the agent loop; otherwise the

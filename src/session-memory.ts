@@ -553,6 +553,7 @@ interface SessionSaveOptions {
 }
 
 interface SessionSaveRequest extends SessionSaveOptions {
+  exclusiveCreate?: true;
   rewrite?: { observed: Message[]; files?: RewindTarget };
   /** The caller will replace its live history with the committed messages. */
   adoptSavedMessages?: boolean;
@@ -1137,6 +1138,15 @@ export class SessionMemory {
     await this.enqueueSave(sessionId, messages, options);
   }
 
+  /** Explicit new IDs must never merge into another terminal's transcript. */
+  async createSession(sessionId: string, messages: Message[], persist: boolean): Promise<void> {
+    if (persist) {
+      await this.enqueueSave(sessionId, messages, { exclusiveCreate: true, requireLock: true });
+    } else if (fs.existsSync(this.sessionPath(sessionId))) {
+      throw new Error(`Session ${sessionId} already exists. Use --resume ${sessionId} to load it.`);
+    }
+  }
+
   /** Commit a manual compaction and return the exact transcript published under the session lock. */
   async saveCompaction(
     sessionId: string,
@@ -1218,6 +1228,10 @@ export class SessionMemory {
         await fsPromises.writeFile(filePath, "{}", { encoding: "utf-8", flag: "wx" });
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        if (options?.exclusiveCreate)
+          throw new Error(
+            `Session ${sessionId} already exists. Use --resume ${sessionId} to load it.`,
+          );
       }
       try {
         release = await this.lockSession(sessionId, options?.waitForLock === true);

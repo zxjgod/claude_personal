@@ -1,6 +1,8 @@
+import { estimateUsageCost, reservedInputPrice } from "./model-cost.js";
 import { modelPricing } from "./model-metadata.js";
+import { prepareMultimodalMessages } from "./multimodal.js";
 import { estimateTokens } from "./token-estimator.js";
-import type { ModelCaller, ModelConfig } from "./types.js";
+import type { Message, ModelCaller, ModelConfig, Tool } from "./types.js";
 export interface ModelBudget {
   limit: number;
   spent: number;
@@ -9,6 +11,21 @@ export interface ModelBudget {
 export function configBudget(config: ModelConfig): ModelBudget | undefined {
   const budget = config.options?.ccrBudget as ModelBudget | undefined;
   return budget && Number.isFinite(budget.limit) ? budget : undefined;
+}
+/** Both budget guards reserve against the same prepared payload. Include
+ * tool names/descriptions, message framing and headroom for tokenization. */
+export function estimateBudgetInput(messages: Message[], tools: Tool[], prompt: string) {
+  const schemas = tools.map(({ name, promptDescription, inputSchema }) => ({
+    name,
+    description: promptDescription,
+    input_schema: inputSchema,
+  }));
+  return (
+    64 +
+    Math.ceil(
+      (estimateTokens(messages) + (prompt.length + JSON.stringify(schemas).length) / 2) * 1.25,
+    )
+  );
 }
 /** Shared reservation state prevents concurrent workers from each spending the entire remainder. */
 export function withModelBudget(caller: ModelCaller): ModelCaller {
@@ -20,11 +37,10 @@ export function withModelBudget(caller: ModelCaller): ModelCaller {
     }
     const pricing = modelPricing(config.model);
     if (!pricing) throw new Error("Budget enforcement requires known pricing for this model");
-    const inputTokens =
-      (estimateTokens(messages) +
-        Math.ceil(prompt.length / 2) +
-        Math.ceil(JSON.stringify(tools.map((tool) => tool.inputSchema)).length / 2)) *
-      1.25;
+    if (messages.length) messages = await prepareMultimodalMessages(messages, config, signal);
+    signal?.throwIfAborted();
+    const inputTokens = estimateBudgetInput(messages, tools, prompt);
+    const inputPrice = reservedInputPrice(config.provider, config.model, pricing);
     const remaining = budget.limit - budget.spent - budget.reserved;
     // A non-finite remaining means the accumulator was poisoned by an earlier
     // invalid usage report — fail closed instead of letting NaN comparisons
@@ -36,12 +52,12 @@ export function withModelBudget(caller: ModelCaller): ModelCaller {
       outputPrice > 0
         ? Math.min(
             config.maxTokens ?? 4096,
-            Math.floor((remaining * 1e6 - inputTokens * pricing.input) / outputPrice),
+            Math.floor((remaining * 1e6 - inputTokens * inputPrice) / outputPrice),
           )
         : (config.maxTokens ?? 4096);
     if (!Number.isFinite(maxOutput) || maxOutput < 1)
       throw new Error("Remaining budget cannot cover this request");
-    const reservation = (inputTokens * pricing.input + maxOutput * pricing.output) / 1e6;
+    const reservation = (inputTokens * inputPrice + maxOutput * pricing.output) / 1e6;
     budget.reserved += reservation;
     const limited = {
       ...config,
@@ -51,16 +67,12 @@ export function withModelBudget(caller: ModelCaller): ModelCaller {
     let usageReported = false;
     try {
       for await (const event of caller(messages, tools, prompt, limited, signal)) {
-        if (event.type === "done") {
+        if (event.type === "done" && !usageReported) {
           usageReported = true;
-          const inTok = event.usage.input_tokens;
-          const outTok = event.usage.output_tokens;
-          // An adapter that omits usage fields would otherwise poison `spent`
-          // with NaN; charge the full reservation instead (conservative).
-          budget.spent +=
-            !event.usageIncomplete && Number.isFinite(inTok) && Number.isFinite(outTok)
-              ? (inTok * pricing.input + outTok * pricing.output) / 1e6
-              : reservation;
+          const cost = event.usageIncomplete
+            ? null
+            : estimateUsageCost(event.usage, limited.provider, limited.model, pricing);
+          budget.spent += cost ?? reservation;
         }
         yield event;
       }

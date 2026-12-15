@@ -112,8 +112,9 @@ export function clearFileCompletionCache(): void {
  * Returns forward-slash relative paths, capped at MAX_FILE_SUGGESTIONS.
  */
 export function completeFiles(workspaceRoot: string, query: string): string[] {
-  const q = query.trim().toLowerCase().replace(/\\/g, "/");
-  const files = listFiles(workspaceRoot);
+  const q = query.trim() ? query.toLowerCase().replace(/\\/g, "/") : "";
+  // Control characters cannot be represented safely in the terminal prompt.
+  const files = listFiles(workspaceRoot).filter((file) => !/\p{Cc}/u.test(file));
   if (q.length === 0) {
     return [...files]
       .sort(
@@ -128,11 +129,10 @@ export function completeFiles(workspaceRoot: string, query: string): string[] {
     const lf = f.toLowerCase();
     if (lf.startsWith(q)) prefix.push(f);
     else if (lf.includes(q)) substr.push(f);
-    if (prefix.length >= MAX_FILE_SUGGESTIONS) break;
   }
-  const merged = [...prefix, ...substr];
-  if (merged.length === 0) return [];
-  // Cheap stability: prefer shorter paths (shallower = likelier intended).
-  merged.sort((a, b) => a.length - b.length);
-  return merged.slice(0, MAX_FILE_SUGGESTIONS);
+  const shorterFirst = (a: string, b: string) => a.length - b.length;
+  return [...prefix.sort(shorterFirst), ...substr.sort(shorterFirst)].slice(
+    0,
+    MAX_FILE_SUGGESTIONS,
+  );
 }

@@ -7,7 +7,7 @@
 // swaps the live ModelConfig in place WITHOUT any LLM call. Esc cancels.
 // Custom ids stay on /model <id> — this picker only lists known-good pairs.
 //
-// Scrolling mirrors ProviderPicker: only VISIBLE rows draw at once and
+// Only VISIBLE rows draw at once and
 // "↑/↓ N more" markers flag the hidden rows.
 // ============================================================
 
@@ -16,6 +16,7 @@ import { useRef, useState } from "react";
 import { t } from "./i18n.js";
 import { nextOffset } from "./SessionPicker.js";
 import type { Overlay } from "./store.js";
+import { sanitizeTerminalText, terminalColumns, truncateVisual } from "./terminal-width.js";
 import { palette } from "./theme.js";
 
 // Read the live palette so theme switches update the picker immediately.
@@ -42,7 +43,7 @@ export function ModelPicker({ overlay }: { overlay: Extract<Overlay, { kind: "mo
     ),
   );
   const [offset, setOffset] = useState(0);
-  // Synced cursor ref (see ProviderPicker): two arrow keys arriving in ONE
+  // Synced cursor ref: two arrow keys arriving in ONE
   // stdin chunk must both move, and Enter in the same burst resolves the row
   // actually highlighted.
   const cursorRef = useRef(cursor);
@@ -75,6 +76,7 @@ export function ModelPicker({ overlay }: { overlay: Extract<Overlay, { kind: "mo
   const visible = items.slice(start, start + windowSize);
   const hiddenAbove = start;
   const hiddenBelow = items.length - (start + windowSize);
+  const endpoint = items[cursor]?.detail;
 
   return (
     <Box flexDirection="column" borderStyle="round" borderColor={accentColor()} paddingX={1}>
@@ -92,7 +94,7 @@ export function ModelPicker({ overlay }: { overlay: Extract<Overlay, { kind: "mo
             <Text key={m.id ?? m.name} color={selected ? accentColor() : undefined}>
               {selected ? "❯ " : "  "}
               <Text color={m.current ? currentColor() : undefined}>{m.current ? "● " : ""}</Text>
-              {m.name}
+              {sanitizeTerminalText(m.name)}
               <Text dimColor>{`  ${m.label}`}</Text>
             </Text>
           );
@@ -100,6 +102,11 @@ export function ModelPicker({ overlay }: { overlay: Extract<Overlay, { kind: "mo
         <Text dimColor>{hiddenBelow > 0 ? `  ↓ ${hiddenBelow} more` : " "}</Text>
       </Box>
 
+      {endpoint && (
+        <Text dimColor>
+          {truncateVisual(sanitizeTerminalText(endpoint), terminalColumns() - 4)}
+        </Text>
+      )}
       <Text dimColor>{t("ui.picker.models")}</Text>
     </Box>
   );

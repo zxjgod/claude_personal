@@ -424,7 +424,7 @@ it("locates ignored fields in a nested plugin while loading its supported compon
   );
   write(
     `${plugin}/commands/quality/check.md`,
-    "---\ndescription: Run check\nargument-hint: unused\n---\nCheck $ARGUMENTS",
+    "---\ndescription: Run check\nargument-hints: unused\n---\nCheck $ARGUMENTS",
   );
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   try {
@@ -437,7 +437,7 @@ it("locates ignored fields in a nested plugin while loading its supported compon
       ["plugin.json", "agentsRoot"],
       ["code/check.md", "permissionMod"],
       ["SKILL.md", "disallow-tools"],
-      ["quality/check.md", "argument-hint"],
+      ["quality/check.md", "argument-hints"],
     ]) {
       const suffix = file.replaceAll("/", path.sep);
       expect(

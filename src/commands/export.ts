@@ -4,11 +4,12 @@ import * as path from "node:path";
 import chalk from "chalk";
 import { resolveAllowedWorkspaceFile } from "../tools/utils/path.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { CommandContext, SlashCommand } from "./types.js";
 
 /**
  * Render the current session's messages as a readable markdown transcript
- * (for /export and /share). Pure and synchronous — only reads ctx.
+ * including tool calls and outputs.
  */
 export function renderSessionMarkdown(ctx: CommandContext): string {
   const lines: string[] = [
@@ -56,42 +57,116 @@ export function renderSessionMarkdown(ctx: CommandContext): string {
   return lines.join("\n");
 }
 
-function parseOutputArgs(args: string): { path: string; force: boolean } {
-  const force = /(?:^|\s)--force(?=\s|$)/i.test(args);
-  const requested = args.replace(/(?:^|\s*)--force(?=\s|$)/gi, "").trim();
-  return { path: requested, force };
+/** Render the conversation with tool names but without tool arguments or outputs. */
+export function renderShareableTranscript(ctx: CommandContext): string {
+  const lines = [
+    `# Conversation with ${ctx.modelConfig.model} (${ctx.modelConfig.provider})`,
+    "",
+    `_Workspace: \`${ctx.workspaceRoot}\` · ${new Date().toISOString()}_`,
+    "",
+    "---",
+    "",
+  ];
+  for (const m of ctx.messages) {
+    if (m.role === "user") {
+      const text = m.content
+        .filter((b) => b.type === "text")
+        .map((b) => b.text)
+        .join("\n")
+        .trim();
+      if (text) lines.push("**User:**", "", text, "", "---", "");
+    } else if (m.role === "assistant") {
+      const text = typeof m.content === "string" ? m.content : "";
+      const calls = (m.tool_calls ?? []).map((tc) => `\`${tc.function.name}\``).join(", ");
+      if (text) lines.push("**Assistant:**", "", text);
+      else if (calls) lines.push(`**Assistant:** _(used tools: ${calls})_`);
+      if (text || calls) lines.push("", "---", "");
+    }
+  }
+  return lines.join("\n");
+}
+
+function parseTranscriptOutputArgs(args: string) {
+  const flags = new Set<string>();
+  let remaining = args.trim();
+  for (
+    let option = /^--(brief|print|force)(?:\s+|$)/i.exec(remaining);
+    option;
+    option = /^--(brief|print|force)(?:\s+|$)/i.exec(remaining)
+  ) {
+    flags.add(option[1].toLowerCase());
+    remaining = remaining.slice(option[0].length);
+  }
+  const literal = /^--(?:\s+|$)/.exec(remaining);
+  // Retain the established trailing --force syntax. A path after -- is literal.
+  const forceFlag = /(?:^|\s)--force(?=\s|$)/gi;
+  const path = literal ? remaining.slice(literal[0].length) : remaining.replace(forceFlag, "");
+  return {
+    path: path.trim(),
+    force: flags.has("force") || (!literal && path !== remaining),
+    brief: flags.has("brief"),
+    print: flags.has("print"),
+  };
+}
+
+function writeTranscript(
+  ctx: CommandContext,
+  requested: string,
+  markdown: string,
+  force: boolean,
+): string | undefined {
+  const resolution = resolveAllowedWorkspaceFile(requested, ctx.workspaceRoot);
+  if (!resolution.ok) {
+    console.log(chalk.red(`  Could not export: ${sanitizeTerminalText(resolution.error)}`));
+    return;
+  }
+  const target = resolution.path;
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, markdown, { encoding: "utf8", flag: force ? "w" : "wx" });
+    return sanitizeTerminalText(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      console.log(
+        terminalColors.warning(
+          `  Could not export: ${sanitizeTerminalText(target)} already exists. Use --force to overwrite.`,
+        ),
+      );
+      return;
+    }
+    const detail = sanitizeTerminalText(error instanceof Error ? error.message : String(error));
+    console.log(chalk.red(`  Could not write ${sanitizeTerminalText(target)}: ${detail}`));
+    return undefined;
+  }
 }
 
 export const exportCommand: SlashCommand = {
   name: "export",
-  description: "Export the current session to a markdown file (/export [--force] [path])",
+  description: "Export or display a full or brief session transcript",
   run: (args, ctx): undefined => {
-    const options = parseOutputArgs(args);
-    const requested = options.path || `session-${ctx.sessionId.slice(0, 8)}.md`;
-    const resolution = resolveAllowedWorkspaceFile(requested, ctx.workspaceRoot);
-    if (!resolution.ok) {
-      console.log(chalk.red(`  Could not export: ${sanitizeTerminalText(resolution.error)}`));
+    const options = parseTranscriptOutputArgs(args);
+    if (options.print && options.path) {
+      console.log(
+        terminalColors.warning("  Use /export --print to display, or /export [path] to save."),
+      );
       return;
     }
-    const target = resolution.path;
-    const md = renderSessionMarkdown(ctx);
-    try {
-      fs.mkdirSync(path.dirname(target) || ".", { recursive: true });
-      fs.writeFileSync(target, md, { encoding: "utf8", flag: options.force ? "w" : "wx" });
+    const markdown = options.brief ? renderShareableTranscript(ctx) : renderSessionMarkdown(ctx);
+    if (options.print) {
+      for (const line of sanitizeTerminalText(markdown).split("\n")) console.log(line);
+      return;
+    }
+    const suffix = options.brief ? "-brief" : "";
+    const requested = options.path || `session-${ctx.sessionId.slice(0, 8)}${suffix}.md`;
+    const target = writeTranscript(ctx, requested, markdown, options.force);
+    if (target) {
       console.log(
-        chalk.gray(`  Exported ${ctx.messages.length} messages → ${sanitizeTerminalText(target)}`),
+        chalk.gray(
+          options.brief
+            ? `  Shared transcript written → ${target}`
+            : `  Exported ${ctx.messages.length} messages → ${target}`,
+        ),
       );
-    } catch (e) {
-      const detail = sanitizeTerminalText(e instanceof Error ? e.message : String(e));
-      if ((e as NodeJS.ErrnoException).code === "EEXIST") {
-        console.log(
-          chalk.yellow(
-            `  Could not export: ${sanitizeTerminalText(target)} already exists. Use --force to overwrite.`,
-          ),
-        );
-        return;
-      }
-      console.log(chalk.red(`  Could not write ${sanitizeTerminalText(target)}: ${detail}`));
     }
   },
 };

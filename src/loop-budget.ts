@@ -1,7 +1,14 @@
 import { loopExecution } from "./loop-execution-context.js";
 import { type LoopTicket, loopAccountingRecord, saveLoop } from "./loop-runtime.js";
+import { estimateBudgetInput } from "./model-budget.js";
+import {
+  estimateUsageCost,
+  reservedInputPrice,
+  usageBreakdown,
+  withModelUsage,
+} from "./model-cost.js";
 import { modelPricing } from "./model-metadata.js";
-import { estimateTokens, providerPromptTokens } from "./token-estimator.js";
+import { prepareMultimodalMessages } from "./multimodal.js";
 import type { ModelCaller, ModelConfig } from "./types.js";
 
 export class LoopBudgetError extends Error {
@@ -16,7 +23,7 @@ export function executionForConfig(config: ModelConfig): LoopTicket | undefined 
 }
 /** All descendant callers share reservations, including child agents and evaluators. */
 export function withLoopBudget(caller: ModelCaller): ModelCaller {
-  return async function* (messages, tools, prompt, config, signal) {
+  return withModelUsage(async function* (messages, tools, prompt, config, signal) {
     const ticket = executionForConfig(config);
     if (
       !ticket ||
@@ -26,6 +33,8 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
       return;
     }
     if (signal?.aborted) throw signal.reason ?? new Error("Loop execution cancelled.");
+    if (messages.length) messages = await prepareMultimodalMessages(messages, config, signal);
+    signal?.throwIfAborted();
     const record = loopAccountingRecord(ticket);
     if (
       !record ||
@@ -33,14 +42,7 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
       !["running", "waiting"].includes(record.status)
     )
       throw new Error("Loop execution is no longer active.");
-    const estimate =
-      64 +
-      Math.ceil(
-        (estimateTokens(messages) +
-          prompt.length / 2 +
-          JSON.stringify(tools.map((tool) => tool.inputSchema)).length / 2) *
-          1.25,
-      );
+    const estimate = estimateBudgetInput(messages, tools, prompt);
     if (!record.priceModel) record.priceModel = `${config.provider}/${config.model}`;
     const prices =
       `${config.provider}/${config.model}` === record.priceModel &&
@@ -52,6 +54,7 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
       throw new LoopBudgetError(
         "USD enforcement requires model prices. Configure input/output prices or use a token budget.",
       );
+    const inputPrice = prices ? reservedInputPrice(config.provider, config.model, prices) : 0;
     let maxTokens = config.maxTokens ?? 4096;
     if (record.config.tokenBudget > 0)
       maxTokens = Math.min(
@@ -69,7 +72,7 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
         record.config.usdBudget -
         record.estimatedUsd -
         record.reservedUsd -
-        (estimate * prices.input) / 1e6;
+        (estimate * inputPrice) / 1e6;
       if (available < 0)
         throw new LoopBudgetError("The remaining amount cannot cover the request.");
       if (prices.output > 0)
@@ -80,7 +83,7 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
         "The remaining tokens cannot cover the request. Increase the limit before resuming.",
       );
     const reservedTokens = estimate + maxTokens;
-    const reservedUsd = prices ? (estimate * prices.input + maxTokens * prices.output) / 1e6 : 0;
+    const reservedUsd = prices ? (estimate * inputPrice + maxTokens * prices.output) / 1e6 : 0;
     record.reservedTokens += reservedTokens;
     record.reservedUsd += reservedUsd;
     if (!prices) record.costKnown = false;
@@ -110,21 +113,16 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
           outputChars += (event.rawArguments ?? JSON.stringify(event.input)).length;
         } else if (event.type === "done" && !accounted) {
           sawDone = true;
-          const input = providerPromptTokens(event.usage, config.provider);
-          const output = event.usage.output_tokens;
-          if (
-            !event.usageIncomplete &&
-            Number.isFinite(input) &&
-            input >= 0 &&
-            Number.isFinite(output) &&
-            output >= 0
-          ) {
-            record.inputTokens += input;
-            record.outputTokens += output;
-            if (prices)
-              record.estimatedUsd += (input * prices.input + output * prices.output) / 1e6;
+          const { prompt, valid } = usageBreakdown(event.usage, limited.provider);
+          const cost = estimateUsageCost(event.usage, limited.provider, limited.model, prices);
+          if (!event.usageIncomplete && valid && (!prices || cost !== null)) {
+            record.inputTokens += prompt;
+            record.outputTokens += event.usage.output_tokens;
+            record.estimatedUsd += cost ?? 0;
             accounted = true;
           }
+          yield { ...event, costUsd: accounted ? cost : null };
+          continue;
         }
         yield event;
       }
@@ -136,11 +134,11 @@ export function withLoopBudget(caller: ModelCaller): ModelCaller {
         record.inputTokens += estimate;
         record.outputTokens += fallbackOutput;
         if (prices)
-          record.estimatedUsd += (estimate * prices.input + fallbackOutput * prices.output) / 1e6;
+          record.estimatedUsd += (estimate * inputPrice + fallbackOutput * prices.output) / 1e6;
       }
       record.reservedTokens = Math.max(0, record.reservedTokens - reservedTokens);
       record.reservedUsd = Math.max(0, record.reservedUsd - reservedUsd);
       saveLoop(ticket.scope);
     }
-  };
+  });
 }

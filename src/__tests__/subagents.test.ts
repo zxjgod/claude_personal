@@ -26,6 +26,7 @@ import {
   setCoreToolsForSubagents,
   subagentModelConfig,
 } from "../subagents.js";
+import { ReadTool, ResearchReadTool } from "../tools/core/read.js";
 import type { Message, ModelConfig, Tool } from "../types.js";
 
 function fakeTool(name: string): Tool {
@@ -81,6 +82,23 @@ describe("subagent registry", () => {
     ];
     const resolved = resolveSubagentTools(type, available);
     expect(resolved.map((t) => t.name)).toEqual(["read", "grep", "webfetch"]);
+  });
+
+  it("limits text pages only for the built-in reviewer and explorer using the core reader", () => {
+    for (const role of ["code-reviewer", "code-explorer"]) {
+      const type = getSubagentType(role);
+      if (!type) throw new Error(`Missing ${role}`);
+      expect(resolveSubagentTools(type, [ReadTool])).toEqual([ResearchReadTool]);
+      expect(resolveSubagentTools({ ...type, source: "custom" }, [ReadTool])).toEqual([ReadTool]);
+      const customReader = fakeTool("read");
+      expect(resolveSubagentTools(type, [customReader])).toEqual([customReader]);
+      expect(resolveSubagentTools(type, [])).toEqual([]);
+    }
+    const general = getSubagentType("general");
+    if (!general) throw new Error("Missing general agent");
+    expect(resolveSubagentTools(general, [ReadTool])).toEqual([ReadTool]);
+    expect(ReadTool.promptDescription).toContain("default 2000");
+    expect(ResearchReadTool.promptDescription).toContain("default 100, at most 200");
   });
 
   it("resolves the mcp__* wildcard to every MCP tool (S3)", () => {
@@ -294,6 +312,20 @@ describe("subagentModelConfig + CLAUDE_CODE_SUBAGENT_MODEL", () => {
     expect(subagentModelConfig(typed, parent).model).toBe("claude-haiku-4-5");
   });
 
+  it("bounds built-in first-pass reviews and keeps specialized reasoning off the parent config", () => {
+    const parentConfig = { ...parent, options: { effort: "high" } };
+    const reviewer = getSubagentType("code-reviewer");
+    expect(reviewer?.maxTurns).toBe(12);
+    expect(subagentModelConfig(reviewer, parentConfig).options?.effort).toBe("low");
+    expect(
+      subagentModelConfig(getSubagentType("code-explorer"), parentConfig).options?.effort,
+    ).toBe("low");
+    expect(subagentModelConfig(getSubagentType("general"), parentConfig).options?.effort).toBe(
+      "high",
+    );
+    expect(parentConfig.options.effort).toBe("high");
+  });
+
   it("the env var forces one model onto every definition-based sub-agent", () => {
     process.env.CLAUDE_CODE_SUBAGENT_MODEL = "opus";
     try {
@@ -456,7 +488,7 @@ describe("whenToUseLean selection (official Y$l)", () => {
     const explorer = getSubagentType("code-explorer");
     expect(explorer?.inheritTools).toBe(true);
     expect(explorer?.disallowedTools).toEqual(
-      expect.arrayContaining(["agent", "task", "write", "edit", "notebookedit"]),
+      expect.arrayContaining(["agent", "write", "edit", "notebookedit"]),
     );
   });
 });
@@ -506,8 +538,10 @@ describe("subagent type-name normalization (official bTt)", () => {
     const gp = resolveSubagentType("General-Purpose");
     expect(gp).toMatchObject({ kind: "found" });
     if (gp.kind === "found") expect(gp.type.name).toBe("general");
-    // Plan has no local analog — honest not-found rather than a wrong mapping.
-    expect(resolveSubagentType("Plan").kind).toBe("not-found");
+    expect(resolveSubagentType("Plan")).toMatchObject({
+      kind: "found",
+      type: { name: "plan", permissionMode: "plan", omitClaudeMd: true },
+    });
     // A user-defined agent named "Explore" overrides the alias (exact hit wins).
     registerSubagentType({
       name: "Explore",

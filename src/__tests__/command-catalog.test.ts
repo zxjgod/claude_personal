@@ -7,6 +7,7 @@ import {
   resetCustomCommands,
 } from "../commands.js";
 import { registerSkill, resetSkills } from "../skills.js";
+import { SkillTool } from "../tools/breadth/orchestration.js";
 
 beforeEach(() => {
   resetCustomCommands();
@@ -20,6 +21,43 @@ afterEach(() => {
 });
 
 describe("live slash command catalog", () => {
+  it("omits retired entries while keeping code-review invocable by the model", async () => {
+    const retired = [
+      "usage",
+      "onboarding",
+      "add-dir",
+      "code-review",
+      "commands",
+      "recap",
+      "release-notes",
+      "fork",
+      "config",
+      "tokens",
+      "share",
+      "keybindings",
+      "provider",
+    ];
+    const names = getAvailableCommands().map(({ name }) => name);
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {});
+    const ctx = { workspaceRoot: ".", sessionId: "catalog-retired" };
+
+    for (const name of retired) {
+      expect(names).not.toContain(name);
+      const result = await handleSlashCommand(`/${name}`, ctx as CommandContext);
+      expect(result.prompt).toBeUndefined();
+      expect(logs).toHaveBeenLastCalledWith(expect.stringContaining(`Unknown command: /${name}`));
+    }
+    expect(names).toContain("review");
+    expect(names).toContain("verify");
+
+    const skillResult = await SkillTool.call(
+      { skill: "code-review" },
+      { ...ctx, permissionMode: "default" },
+    );
+    expect(skillResult.error).toBeUndefined();
+    expect(skillResult.content).toContain('Skill "code-review" loaded.');
+  });
+
   it("deduplicates case-insensitively in dispatch order and preserves display names", () => {
     registerCustomCommand({ name: "HELP", description: "shadow", run: () => undefined });
     registerCustomCommand({ name: "MiXeD", description: "custom", run: () => undefined });

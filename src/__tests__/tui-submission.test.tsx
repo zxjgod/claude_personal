@@ -1,15 +1,19 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createCanvas } from "@napi-rs/canvas";
 import { render } from "ink-testing-library";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createInteractiveToolCheckpoint } from "../cli-session.js";
 import { registerCustomCommand, resetCustomCommands } from "../commands.js";
+import { currentLoop, stopLoop } from "../loop-runtime.js";
 import { PersistenceManager } from "../persistence.js";
+import { EnterPlanModeTool, ExitPlanModeTool } from "../tools/breadth/interactive.js";
 import { WriteTool } from "../tools/core/write.js";
 import { clearJobs, createJob, settleJob } from "../tools/job-store.js";
 import { resetNotifications } from "../tools/notifications.js";
+import { messagesToTranscript } from "../tui/history-replay.js";
 import { Root, type TuiDeps } from "../tui/run.js";
 import { SessionStats } from "../tui/session-stats.js";
 import { TuiStore } from "../tui/store.js";
@@ -102,6 +106,295 @@ async function submit(view: ReturnType<typeof render>, value: string): Promise<v
 }
 
 describe("Root submission ownership", () => {
+  it("opens command options when selected with arrows from the bare slash menu", async () => {
+    const callModel = vi.fn(() => {
+      throw new Error("local command must not query a model");
+    });
+    const { deps } = makeDeps(callModel);
+    deps.commands = [
+      { name: "clear", description: "Clear" },
+      { name: "cost", description: "Cost" },
+    ];
+    const store = new TuiStore("openai/test-model");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      view.stdin.write("/");
+      await waitFor(() => expect(view.lastFrame()).toContain("/cost"));
+      view.stdin.write("\u001b[B\r");
+      await waitFor(() => expect(store.getSnapshot().overlay?.kind).toBe("question"));
+      const options = store.getSnapshot().overlay;
+      if (options?.kind !== "question") throw new Error("Command menu did not open");
+      expect(options.header).toBe("/cost");
+      await waitFor(() => expect(view.lastFrame()).toContain(options.options[1]?.label));
+      view.stdin.write("\u001b[B\r");
+      await waitFor(() => expect(deps.makeCommandContext().ui?.showTokens).toBe(true));
+      expect(callModel).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
+
+  it("collects a workspace path separately and cancels without executing on Escape", async () => {
+    const { deps } = makeDeps(() => {
+      throw new Error("local command must not query a model");
+    });
+    const makeContext = deps.makeCommandContext;
+    const target = join(workspaceRoot, "next workspace");
+    mkdirSync(target);
+    let projectMode = "default";
+    const setWorkspaceRoot = vi.fn(() => {
+      projectMode = "plan";
+      return true;
+    });
+    deps.makeCommandContext = () => ({
+      ...makeContext(),
+      setWorkspaceRoot,
+      getPermissionMode: () => projectMode,
+    });
+    const store = new TuiStore("openai/test-model");
+    store.setPermissionMode("bypassPermissions");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      await submit(view, "/cd");
+      await waitFor(() => expect(store.getSnapshot().overlay?.kind).toBe("question"));
+      view.stdin.write("\u001b");
+      await waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+      expect(setWorkspaceRoot).not.toHaveBeenCalled();
+      expect(store.getPermissionMode()).toBe("bypassPermissions");
+
+      await submit(view, "/cd");
+      await waitFor(() => expect(store.getSnapshot().overlay?.kind).toBe("question"));
+      await submit(view, "next workspace");
+      await waitFor(() => expect(setWorkspaceRoot).toHaveBeenCalledWith(target));
+      await waitFor(() => expect(store.getPermissionMode()).toBe("plan"));
+
+      store.setPermissionMode("acceptEdits");
+      setWorkspaceRoot.mockReturnValueOnce(false);
+      await submit(view, "/cd next workspace");
+      await waitFor(() => expect(setWorkspaceRoot).toHaveBeenCalledTimes(2));
+      expect(store.getPermissionMode()).toBe("acceptEdits");
+
+      await submit(view, "/cd next workspace");
+      await waitFor(() => expect(store.getPermissionMode()).toBe("plan"));
+    } finally {
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
+
+  it.each([
+    "auto",
+    "dontAsk",
+  ] as const)("keeps the current %s mode when reselected", async (mode) => {
+    const { deps } = makeDeps(() => {
+      throw new Error("local command must not query a model");
+    });
+    deps.commands = [
+      { name: "model", description: "Model" },
+      { name: "mode", description: "Permissions" },
+    ];
+    const store = new TuiStore("openai/test-model");
+    store.setPermissionMode(mode);
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      await submit(view, "/mode");
+      await waitFor(() => expect(view.lastFrame()).toContain(mode));
+      const overlay = store.getSnapshot().overlay;
+      if (overlay?.kind !== "question") throw new Error("Mode menu did not open");
+      expect(overlay.header).toBe("/mode");
+      expect(overlay.options[0]?.label).toContain(mode);
+      view.stdin.write("\r");
+      await waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+      expect(store.getPermissionMode()).toBe(mode);
+      expect(JSON.stringify(store.getSnapshot().transcript)).not.toContain("Unknown mode");
+    } finally {
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
+
+  it.each([
+    "picker",
+    "prefix",
+    "same id",
+  ])("replaces the displayed history on /resume (%s)", async (via) => {
+    const { deps, messages } = makeDeps(() => {
+      throw new Error("resume must not query a model");
+    });
+    const target = "saved-session";
+    let active = via === "same id" ? target : deps.sessionId;
+    const persistence = new PersistenceManager(workspaceRoot);
+    const restored: Message[] = [
+      { role: "user", content: [{ type: "text", text: "restored question" }] },
+    ];
+    await persistence.save(target, restored, { taskState: "paused" });
+    const makeContext = deps.makeCommandContext;
+    const resumeSession = vi.fn(async (prefix: string) => {
+      if (!target.startsWith(prefix)) return false;
+      active = target;
+      messages.splice(0, messages.length, ...restored);
+      return true;
+    });
+    deps.getSessionId = () => active;
+    deps.makeCommandContext = () => ({
+      ...makeContext(),
+      sessionId: active,
+      persistence,
+      resumeSession,
+    });
+    const store = new TuiStore("openai/test-model");
+    store.addUserMessage("old question");
+    store.addUsage(23, 7, { read: 13 });
+    store.getTipPool().add("old tip");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      await submit(view, "/resume missing");
+      await waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+      expect(JSON.stringify(store.getSnapshot().transcript)).toContain("old question");
+      expect(store.getTipPool().has("old tip")).toBe(true);
+      expect(store.getSnapshot().tokensIn).toBe(23);
+
+      await submit(view, via === "picker" ? "/resume" : "/resume saved");
+      if (via === "picker") {
+        await waitFor(() => expect(view.lastFrame()).toContain("saved-se"));
+        view.stdin.write("\r");
+      }
+      await waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+      expect(resumeSession).toHaveBeenLastCalledWith(via === "picker" ? target : "saved");
+      const state = store.getSnapshot();
+      expect(state.transcript.filter((item) => item.kind === "user")).toMatchObject([
+        { text: "restored question" },
+      ]);
+      expect(state).toMatchObject({ tokensIn: 0, tokensOut: 0, cacheReadTokens: 0 });
+      expect(state.contextUsed).toBeGreaterThan(0);
+      expect(store.getTipPool().size).toBe(0);
+    } finally {
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
+
+  it("prints command help when /help is selected in the command picker", async () => {
+    const callModel = vi.fn(() => {
+      throw new Error("help must not query a model");
+    });
+    const { deps } = makeDeps(callModel);
+    deps.commands = [{ name: "help", description: "Show available commands" }, ...deps.commands];
+    const store = new TuiStore("openai/test-model");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      await submit(view, "/help");
+      await waitFor(() => expect(store.getSnapshot().overlay?.kind).toBe("commandPicker"));
+      await waitFor(() => expect(view.lastFrame()).toContain("Enter to run"));
+      view.stdin.write("\r");
+      await waitFor(() => {
+        const { overlay, transcript } = store.getSnapshot();
+        expect(overlay).toBeNull();
+        expect(JSON.stringify(transcript)).toContain("Claude Code Replica — 命令帮助");
+      });
+      expect(callModel).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
+
+  it("limits the review turn and restores the normal tool set on the next request", async () => {
+    const offers: string[][] = [];
+    const { deps } = makeDeps(async function* (_messages, tools) {
+      offers.push(tools.map((tool) => tool.name));
+      yield {
+        type: "done",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        finish_reason: "stop",
+      };
+    });
+    deps.tools = [WriteTool, EnterPlanModeTool, ExitPlanModeTool];
+    const store = new TuiStore("openai/test-model");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      await submit(view, "/review");
+      await waitFor(() => expect(offers).toEqual([[]]));
+      await waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+      await submit(view, "Draft an implementation");
+      await waitFor(() => expect(offers[1]).toEqual(deps.tools.map((tool) => tool.name)));
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("updates the visible history after rewind and clear", async () => {
+    const { deps, messages } = makeDeps(() => {
+      throw new Error("local command must not query a model");
+    });
+    messages.push(
+      { role: "user", content: [{ type: "text", text: "Original request" }] },
+      { role: "assistant", content: "Original reply" },
+      { role: "user", content: [{ type: "text", text: "Follow-up request" }] },
+      { role: "assistant", content: "Follow-up reply" },
+    );
+    const store = new TuiStore("openai/test-model");
+    store.loadTranscript(messagesToTranscript(messages));
+    const view = render(<Root store={store} deps={deps} />);
+    const visible = () => JSON.stringify(store.getSnapshot().transcript);
+    try {
+      await submit(view, "/export");
+      await waitFor(() => expect(store.getSnapshot().overlay?.kind).toBe("question"));
+      const formatMenu = store.getSnapshot().overlay;
+      if (formatMenu?.kind !== "question") throw new Error("Export format menu did not open");
+      await waitFor(() => expect(view.lastFrame()).toContain(formatMenu.options[1]?.label));
+      view.stdin.write("\u001b[B\r");
+      await waitFor(() => {
+        const menu = store.getSnapshot().overlay;
+        expect(menu?.kind).toBe("question");
+        expect(menu).not.toBe(formatMenu);
+      });
+      const destinationMenu = store.getSnapshot().overlay;
+      if (destinationMenu?.kind !== "question")
+        throw new Error("Export destination menu did not open");
+      await waitFor(() => expect(view.lastFrame()).toContain(destinationMenu.options[1]?.label));
+      view.stdin.write("\u001b[B\r");
+      await waitFor(() => expect(visible()).toContain("Conversation with test-model"));
+
+      await submit(view, "/rewind 1");
+      await waitFor(() => expect(messages).toHaveLength(2));
+      expect(visible()).toContain("Original reply");
+      expect(visible()).not.toContain("Follow-up reply");
+
+      await submit(view, "/clear");
+      await waitFor(() => expect(messages).toHaveLength(0));
+      expect(visible()).not.toContain("Original reply");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("starts a loop whose task begins with a control-word prefix", async () => {
+    const objective = "pause-build until output changes";
+    const { deps } = makeDeps(async function* (messages) {
+      expect(messageText(messages.at(-1))).toContain(objective);
+      yield { type: "text_delta", delta: "Ran the iteration." };
+      yield {
+        type: "done",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        finish_reason: "stop",
+      };
+    });
+    const scope = { workspaceRoot, sessionId: deps.sessionId };
+    const store = new TuiStore("openai/test-model");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      await submit(view, `/loop ${objective}`);
+      await waitFor(() => expect(currentLoop(scope)?.rounds).toBe(1));
+      await waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+      expect(currentLoop(scope)).toMatchObject({ objective, deliveryPending: false });
+    } finally {
+      stopLoop(scope);
+      view.unmount();
+    }
+  });
+
   it.each([
     "before",
     "after",
@@ -176,10 +469,6 @@ describe("Root submission ownership", () => {
       return <Root store={store} deps={deps} />;
     }
     const view = render(<ExitProbe />);
-    const processExit =
-      phase === "exit during save"
-        ? vi.spyOn(process, "exit").mockReturnValue(undefined as never)
-        : undefined;
     try {
       await submit(view, "Write the draft and a follow-up");
       await waitFor(() => expect(calls).toBe(1));
@@ -189,10 +478,10 @@ describe("Root submission ownership", () => {
       await submit(view, "!echo queued input");
       await waitFor(() => expect(store.getSnapshot().queuedInputs).toBe(1));
       emitTools();
-      if (processExit) {
+      if (phase === "exit during save") {
         await waitFor(() => expect(checkpointInFlight).toBe(true));
         await submit(view, "/exit");
-        await waitFor(() => expect(processExit).toHaveBeenCalledWith(0));
+        expect(exited).toBe(false);
         expect(saveSpy.mock.calls.at(-1)?.[2]).toMatchObject({ requireLock: true });
         releaseCheckpoint();
       }
@@ -222,7 +511,6 @@ describe("Root submission ownership", () => {
       releaseCheckpoint();
       view.unmount();
       store.cancelOverlays();
-      processExit?.mockRestore();
     }
   });
 
@@ -246,23 +534,31 @@ describe("Root submission ownership", () => {
     deps.onSave = () => {
       events.push(`save:${job.status}`);
     };
-    const exited = vi.spyOn(process, "exit").mockReturnValue(undefined as never);
     const store = new TuiStore("openai/test-model");
-    const view = render(<Root store={store} deps={deps} />);
+    let exited = false;
+    function ExitProbe() {
+      useEffect(
+        () => () => {
+          exited = true;
+        },
+        [],
+      );
+      return <Root store={store} deps={deps} />;
+    }
+    const view = render(<ExitProbe />);
     try {
       await submit(view, "/exit");
       await waitFor(() => expect(events).toContain("cancel"));
-      expect(exited).not.toHaveBeenCalled();
+      expect(exited).toBe(false);
       expect(events.some((event) => event.startsWith("save:"))).toBe(false);
       release();
-      await waitFor(() => expect(exited).toHaveBeenCalled());
+      await waitFor(() => expect(exited).toBe(true));
       expect(events).toEqual(["cancel", "clean", "save:killed"]);
     } finally {
       release();
       settleJob(job, "killed", null);
       view.unmount();
       store.cancelOverlays();
-      exited.mockRestore();
       clearJobs("tui-submit");
       resetNotifications("tui-submit");
     }
@@ -384,10 +680,13 @@ describe("Root submission ownership", () => {
 
   it("does not expand file references inside a generated command prompt", async () => {
     writeFileSync(join(workspaceRoot, ".env"), "SECRET=do-not-attach");
+    writeFileSync(join(workspaceRoot, "截图.png"), await createCanvas(5, 3).encode("png"));
+    const prompt = "@.env @截图.png";
+    const readMedia = vi.spyOn(await import("../media-attachment.js"), "readMediaAttachment");
     registerCustomCommand({
       name: "prompt-file",
       description: "Prompt",
-      run: () => ({ prompt: "@.env" }),
+      run: () => ({ prompt }),
     });
     const seen: string[] = [];
     const callModel: ModelCaller = async function* (messages) {
@@ -403,10 +702,70 @@ describe("Root submission ownership", () => {
     const view = render(<Root store={store} deps={deps} />);
     try {
       await submit(view, "/prompt-file");
-      await waitFor(() => expect(seen).toEqual(["@.env"]));
-      expect(messageText(messages[0])).toBe("@.env");
-      expect(messageText(messages[0])).not.toContain("do-not-attach");
+      await waitFor(() => expect(seen).toEqual([prompt]));
+      expect(messages[0]?.content).toEqual([{ type: "text", text: prompt }]);
+      expect(readMedia).not.toHaveBeenCalled();
     } finally {
+      readMedia.mockRestore();
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
+
+  it.each([
+    "idle",
+    "queued",
+  ])("attaches literal image and text refs from a %s TUI input", async (state) => {
+    const first = await createCanvas(3, 4).encode("png");
+    const second = await createCanvas(5, 3).encode("png");
+    writeFileSync(join(workspaceRoot, "截图.png"), first);
+    writeFileSync(join(workspaceRoot, "截图 第二张.png"), second);
+    writeFileSync(join(workspaceRoot, "说明.txt"), "Expected caption from disk");
+    const prompt = '请对照 @截图.png 和 @"截图 第二张.png" 参考 @说明.txt 并总结';
+    let releaseFirst = () => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const seen: Message[] = [];
+    const { deps } = makeDeps(async function* (messages) {
+      const user = messages.at(-1);
+      if (user) seen.push(user);
+      if (state === "queued" && seen.length === 1) await gate;
+      yield { type: "text_delta", delta: "Answer." };
+      yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop" };
+    });
+    const store = new TuiStore("openai/test-model");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      if (state === "queued") {
+        await submit(view, "Hold this turn");
+        await waitFor(() => expect(seen).toHaveLength(1));
+      }
+      await submit(view, prompt);
+      if (state === "queued") {
+        await waitFor(() => expect(store.getSnapshot().queuedInputs).toBe(1));
+        releaseFirst();
+      }
+      await waitFor(() => expect(seen).toHaveLength(state === "queued" ? 2 : 1));
+      const user = seen.at(-1);
+      if (user?.role !== "user") throw new Error("Expected user input at the model boundary");
+      expect(
+        user.content.filter((block) => block.type === "image").map((block) => block.source),
+      ).toEqual(
+        [first, second].map((image) => ({
+          type: "base64",
+          media_type: "image/png",
+          data: image.toString("base64"),
+        })),
+      );
+      const text = messageText(user);
+      expect(text).toContain(prompt);
+      expect(text).toContain("Expected caption from disk");
+      expect(text).not.toContain("iVBORw0KGgo");
+      expect(JSON.stringify(store.getSnapshot().transcript)).not.toContain("iVBORw0KGgo");
+      await waitFor(() => expect(store.getSnapshot().busy).toBe(false));
+    } finally {
+      releaseFirst();
       view.unmount();
       store.cancelOverlays();
     }
@@ -425,6 +784,7 @@ describe("Root submission ownership", () => {
       };
     };
     const { deps, stats } = makeDeps(callModel);
+    deps.modelConfig.model = "gpt-4o";
     deps.makeCommandContext().ui!.showTokens = true;
     const store = new TuiStore("openai/test-model");
     const view = render(<Root store={store} deps={deps} />);
@@ -435,6 +795,7 @@ describe("Root submission ownership", () => {
       expect(stats.outputTokens).toBe(3);
       expect(stats.totalTokens).toBe(10);
       expect(stats.cacheHitRate).toBe(2 / 7);
+      expect(stats.cost("other")).toBeCloseTo(0.000045, 10);
       await waitFor(() => {
         const text = store
           .getSnapshot()

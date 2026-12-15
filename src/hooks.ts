@@ -196,7 +196,12 @@ export class HookRegistry {
       // tool name is also a valid (anchored) regex, so this is a safe superset of
       // strict equality. Invalid patterns never match.
       try {
-        return new RegExp(`^(?:${h.matcher})$`, "i").test(toolName);
+        const matcher = new RegExp(`^(?:${h.matcher})$`, "i");
+        if (toolName.toLowerCase() === "agent")
+          return matcher.test(toolName) || matcher.test("Task");
+        if (toolName.toLowerCase() === "task")
+          return matcher.test(toolName) || matcher.test("Agent");
+        return matcher.test(toolName);
       } catch {
         return false;
       }
@@ -299,7 +304,11 @@ export class HookRegistry {
     for (const hook of this.allHooks) {
       if (!hook.event) continue;
       if (hook.eventName && hook.eventName !== event) continue;
-      const matchValue = String(payload.source ?? payload.reason ?? payload.agent_type ?? event);
+      const subagentType =
+        event === "SubagentStart" || event === "SubagentStop" ? payload.agent_type : undefined;
+      const matchValue = String(
+        subagentType ?? payload.source ?? payload.reason ?? payload.agent_type ?? event,
+      );
       if (hook.matcher !== "*" && hook.matcher !== event) {
         try {
           if (!new RegExp(`^(?:${hook.matcher})$`).test(matchValue)) continue;

@@ -1,14 +1,15 @@
 // /skills — list registered skills
 import chalk from "chalk";
-import { listSkills } from "../skills.js";
+import { listUserSkills } from "../skills.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const skillsCommand: SlashCommand = {
   name: "skills",
-  description: "List registered skills (loadable via the Skill tool)",
+  description: "List skills available for manual invocation",
   run: (): undefined => {
-    const skills = listSkills();
+    const skills = listUserSkills();
     if (skills.length === 0) {
       console.log(chalk.gray("  No skills registered yet."));
       return;
@@ -19,7 +20,7 @@ export const skillsCommand: SlashCommand = {
       // name/description come from SKILL.md frontmatter in the project or user
       // directory — untrusted file content on a cloned repo.
       console.log(
-        `    ${chalk.cyan(sanitizeTerminalText(s.name).padEnd(20))} ${chalk.gray(sanitizeTerminalText(s.description))}`,
+        `    ${terminalColors.highlight(sanitizeTerminalText(s.name).padEnd(20))} ${chalk.gray(sanitizeTerminalText(s.description))}`,
       );
     }
   },

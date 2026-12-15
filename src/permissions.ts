@@ -1,4 +1,3 @@
-import { isRegisteredWorktree } from "./worktrees.js";
 // ============================================================
 // Permission System — 4 modes + dangerous pattern detection
 //                          + LLM-assisted risk classifier (M15.3)
@@ -17,6 +16,7 @@ import type {
   Tool,
   ToolContext,
 } from "./types.js";
+import { registeredWorktreeBoundary } from "./worktrees.js";
 
 // --- Debug Logging ---
 
@@ -437,16 +437,22 @@ const BLOCKED_PATTERNS = [
 ];
 
 export function isBlockedPath(filePath: string, workspaceRoot?: string): boolean {
-  if (workspaceRoot && isRegisteredWorktree(workspaceRoot) && path.isAbsolute(filePath)) {
-    for (const root of [workspaceRoot, fs.realpathSync.native(workspaceRoot)]) {
-      const relative = path.relative(root, filePath);
-      if (
-        relative !== ".." &&
-        !relative.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(relative)
-      ) {
-        filePath = relative;
-        break;
+  if (workspaceRoot && path.isAbsolute(filePath)) {
+    const boundary = registeredWorktreeBoundary(workspaceRoot);
+    if (boundary) {
+      // Strip only Git's outer .claude/worktrees/<name> path. A /cd into
+      // .git or .claude inside the checkout must not hide that component.
+      const canonical = fs.realpathSync.native(workspaceRoot);
+      for (const root of [workspaceRoot, canonical]) {
+        const relative = path.relative(root, filePath);
+        if (
+          relative !== ".." &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative)
+        ) {
+          filePath = path.join(path.relative(boundary, canonical), relative);
+          break;
+        }
       }
     }
   }
@@ -745,7 +751,15 @@ export async function checkPermission(
 
   // Read-only tools are otherwise always allowed. Pass input so data-driven
   // tools (Bash: `cat` read-only, `rm` not) decide per call (M29).
-  if (tool.isReadOnly(input) && configured !== "ask") {
+  const isReadOnly = tool.isReadOnly(input);
+  if (context.readOnly && !isReadOnly) {
+    return {
+      allowed: false,
+      reason: `Review mode permits read-only calls only. ${tool.name} was not executed.`,
+      decisionReason: "mode",
+    };
+  }
+  if (isReadOnly && configured !== "ask") {
     const result = { allowed: true as const };
     logPermissionDecision(2, tool.name, action, result);
     return result;

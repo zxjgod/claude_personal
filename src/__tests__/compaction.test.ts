@@ -22,6 +22,7 @@ import {
   TOOL_RESULT_ARCHIVE_MARKER,
 } from "../context-pipeline.js";
 import { handleModelError, isFallbackableModelError } from "../error-recovery.js";
+import { estimateTokens } from "../token-estimator.js";
 import { RestoreContextTool } from "../tools/extended/restore-context.js";
 import {
   type Message,
@@ -416,6 +417,43 @@ describe("handleModelError recovery behavior", () => {
 // ============================================================
 
 describe("M31 compaction pipeline", () => {
+  it("reclaims replaced tool results against reported usage before paying for a summary", async () => {
+    const messages = buildHistoryEndingInToolResult(20);
+    for (const message of messages) {
+      if (message.role === "tool") message.content = "same result ".repeat(260);
+    }
+    const initial = estimateTokens(messages);
+    let calls = 0;
+    const caller: ModelCaller = async function* () {
+      if (++calls === 1) {
+        yield { type: "tool_use", id: "recent", name: "missing", input: {} };
+        yield {
+          type: "done",
+          usage: { input_tokens: initial + 120, output_tokens: 20 },
+          finish_reason: "tool_calls",
+        };
+      } else {
+        yield { type: "text_delta", delta: "verified" };
+        yield {
+          type: "done",
+          usage: { input_tokens: 200, output_tokens: 1 },
+          finish_reason: "stop",
+        };
+      }
+    };
+    const events: string[] = [];
+    for await (const event of agentLoop(messages, [], caller, testConfig, {
+      systemPrompt: "sys",
+      maxTurns: 3,
+      autoCompactThreshold: initial + 125,
+    }))
+      events.push(event.type);
+    expect(events).toContain("compacted");
+    expect(events).not.toContain("compacting");
+    expect(calls).toBe(2);
+    assertNoOrphanToolMessages(messages);
+  });
+
   it("returns blocking_limit when autoCompact is disabled and over the hard limit", async () => {
     // A small caller that would succeed — but the loop should refuse to call it
     // because the prepared context exceeds contextHardLimit with autoCompact off.

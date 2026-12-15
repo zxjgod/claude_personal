@@ -13,6 +13,7 @@ import {
   takeDueLoop,
 } from "../loop-runtime.js";
 import { defaultLoopConfig } from "../loop-settings.js";
+import { SessionStats } from "../tui/session-stats.js";
 import type { ModelCaller, ModelConfig } from "../types.js";
 
 let scope: LoopScope;
@@ -42,6 +43,38 @@ function prepare(partial = {}) {
 }
 
 describe("shared loop budgets", () => {
+  it("uses full prompt traffic for tokens, split cache rates for USD, and charges once", async () => {
+    const { record, ticket } = prepare({ usdBudget: 1 });
+    const stats = new SessionStats();
+    const measured: ModelCaller = async function* () {
+      yield {
+        type: "done",
+        finish_reason: "stop",
+        usage: {
+          input_tokens: 1,
+          output_tokens: 10,
+          cache_creation_input_tokens: 10_000,
+          cache_creation: { ephemeral_5m_input_tokens: 10_000 },
+        },
+      };
+    };
+    const guarded = withLoopBudget(withLoopBudget(measured));
+    for await (const _event of guarded([], [], "", {
+      ...config,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      options: { ccrLoopExecution: ticket },
+      onModelUsage: stats.observer(),
+    })) {
+      /* drain */
+    }
+    expect(record.inputTokens).toBe(10_001);
+    expect(record.outputTokens).toBe(10);
+    expect(record.estimatedUsd).toBeCloseTo(0.037653, 10);
+    expect(stats.cost(config.model)).toBe(record.estimatedUsd);
+    expect(record.reservedTokens).toBe(0);
+    expect(record.reservedUsd).toBe(0);
+  });
   it("reserves a shared token pool for concurrent model requests", async () => {
     const { record, ticket } = prepare({ tokenBudget: 160 });
     let release = () => {};
@@ -97,11 +130,16 @@ describe("shared loop budgets", () => {
   });
   it("supports explicit third-party prices and accumulates estimated cost", async () => {
     const { record, ticket } = prepare({ usdBudget: 1, inputPrice: 2, outputPrice: 4 });
+    const stats = new SessionStats();
     await withLoopExecution(ticket, async () => {
-      for await (const _event of withLoopBudget(caller)([], [], "test", config)) {
+      for await (const _event of withLoopBudget(caller)([], [], "test", {
+        ...config,
+        onModelUsage: stats.observer(),
+      })) {
       }
     });
-    expect(record.estimatedUsd).toBeCloseTo(0.00004);
+    expect(record.estimatedUsd).toBeCloseTo(0.00004, 10);
+    expect(stats.cost(config.model)).toBe(record.estimatedUsd);
   });
   it("rejects stale calls after stopping without making another API request", async () => {
     const { ticket } = prepare();

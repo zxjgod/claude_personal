@@ -65,6 +65,14 @@ describe("buildSystemPrompt", () => {
     expect(dynamic).toContain("/home/user/my-project");
   });
 
+  it("describes the Bash tool's shell independently of the user's terminal", () => {
+    const blocks = buildSystemPrompt({ workspaceRoot: "/tmp/test", tools: [] });
+    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/bash";
+    expect(blocks.slice(boundaryIndex(blocks)).join("\n")).toContain(
+      `Shell used by Bash tool: ${shell}`,
+    );
+  });
+
   it("includes tool descriptions when tools are provided", () => {
     const mockTool = {
       name: "read",

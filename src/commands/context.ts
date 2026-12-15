@@ -2,11 +2,15 @@ import * as path from "node:path";
 import chalk from "chalk";
 import { countTokensAnthropic } from "../anthropic-adapter.js";
 import { modelContextWindow } from "../model-metadata.js";
-import { listSkills, renderSkillCatalog } from "../skills.js";
+import { prepareMultimodalMessages } from "../multimodal.js";
+import { listModelSkills, renderSkillCatalog } from "../skills.js";
 import { DYNAMIC_BOUNDARY } from "../system-prompt.js";
 import { estimateTokens } from "../token-estimator.js";
+import { discoverTools } from "../tools/discovery.js";
 import { sanitizeTerminalText, terminalColumns, visualWidth } from "../tui/terminal-width.js";
-import { palette } from "../tui/theme.js";
+import { palette, terminalColors } from "../tui/theme.js";
+import type { Message, Tool } from "../types.js";
+import { activeWorkspace } from "../worktrees.js";
 import type { CommandContext, SlashCommand } from "./types.js";
 
 function textTokens(text: string): number {
@@ -17,6 +21,65 @@ function formatTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}m`;
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
   return String(tokens);
+}
+
+function schemaSize(tool: Tool) {
+  return textTokens(
+    JSON.stringify({
+      name: tool.name,
+      description: tool.promptDescription,
+      parameters: tool.inputSchema,
+    }),
+  );
+}
+
+/** A breakdown of already-counted tokens. Never print the attached text or tool arguments. */
+function contextSources(messages: Message[], tools: Tool[]) {
+  const totals = new Map<string, number>();
+  const paths = new Map<string, string>();
+  const add = (label: string, tokens: number) =>
+    totals.set(label, (totals.get(label) ?? 0) + tokens);
+  for (const tool of tools) {
+    if (tool.name.startsWith("mcp__"))
+      add(`MCP · ${tool.mcpServer ?? tool.name.split("__")[1]}`, schemaSize(tool));
+  }
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      for (const call of message.tool_calls ?? []) {
+        if (call.function.name.toLowerCase() !== "read") continue;
+        try {
+          const input = JSON.parse(call.function.arguments);
+          const file = input?.file_path ?? input?.filePath ?? input?.path;
+          if (typeof file === "string") paths.set(call.id, file);
+        } catch {
+          /* Incomplete historical arguments are not file paths. */
+        }
+      }
+    } else if (message.role === "tool") {
+      const file = paths.get(message.tool_call_id);
+      if (file) add(`Read · ${file}`, estimateTokens([message]));
+      else if (message.name?.startsWith("mcp__"))
+        add(`MCP · ${message.name.split("__")[1]}`, estimateTokens([message]));
+    } else if (message.role === "user") {
+      let label = "";
+      for (const block of message.content) {
+        if (block.type === "text") {
+          const file = /^<file path="([^"]+)" attached_by="@file">/.exec(block.text)?.[1];
+          label = /^(?:Converted PDF attachment:|\[PDF pages )/.test(block.text)
+            ? "PDF pages"
+            : (/^Attachment ([^\r\n]+):$/.exec(block.text)?.[1] ?? "");
+          if (file) add(`File · ${file}`, textTokens(block.text));
+          else if (label) add(label, textTokens(block.text));
+        } else {
+          add(
+            label || (block.type === "image" ? "Images" : "Audio"),
+            estimateTokens([{ role: "user", content: [block] }]),
+          );
+        }
+      }
+    }
+  }
+  return [...totals.entries()].sort((a, b) => b[1] - a[1]);
 }
 
 function contextWindow(ctx: CommandContext): { tokens: number; estimated: boolean } {
@@ -68,7 +131,15 @@ export const contextCommand: SlashCommand = {
           prompt = prompt.replace(section, "");
         }
       }
-      const catalog = renderSkillCatalog();
+      const { advertised, visible, skillCatalog } = discoverTools(
+        (ctx.tools ?? []).map(({ tool }) => tool),
+        ctx.modelConfig,
+        {
+          permissionPolicy: ctx.permissionPolicy,
+          workspaceRoot: activeWorkspace(ctx.sessionId, ctx.workspaceRoot),
+        },
+      );
+      const catalog = skillCatalog.text ? skillCatalog : renderSkillCatalog();
       const skillTokens =
         catalog.text && prompt.includes(catalog.text) ? textTokens(catalog.text) : 0;
       if (skillTokens) prompt = prompt.replace(catalog.text, "");
@@ -76,24 +147,12 @@ export const contextCommand: SlashCommand = {
       const toolEnd = prompt.indexOf(DYNAMIC_BOUNDARY, toolStart);
       const toolSection =
         toolStart >= 0 && toolEnd > toolStart ? prompt.slice(toolStart, toolEnd) : "";
-      const schemaTokens = (ctx.tools ?? [])
-        .filter(({ tool }) => tool.isEnabled())
-        .reduce(
-          (sum, { tool }) =>
-            sum +
-            textTokens(
-              JSON.stringify({
-                name: tool.name,
-                description: tool.promptDescription,
-                parameters: tool.inputSchema,
-              }),
-            ),
-          0,
-        );
+      const schemaTokens = advertised.reduce((sum, tool) => sum + schemaSize(tool), 0);
+      const prepared = await prepareMultimodalMessages(ctx.messages, ctx.modelConfig);
       const memoryTokens = loadedMemory.reduce((sum, file) => sum + file.tokens, 0);
       const toolTokens = textTokens(toolSection) + schemaTokens;
       const messageTokens = estimateTokens(
-        ctx.messages.filter(
+        prepared.filter(
           (message) =>
             message.role !== "system" ||
             (ctx.systemPrompt !== undefined && message.content !== ctx.systemPrompt),
@@ -107,8 +166,8 @@ export const contextCommand: SlashCommand = {
       const apiCount = await countTokensAnthropic(
         ctx.modelConfig,
         originalPrompt,
-        ctx.messages,
-        (ctx.tools ?? []).map(({ tool }) => tool),
+        prepared,
+        advertised,
       );
       const total = apiCount ?? estimatedTotal;
       const primary = chalk.hex(palette.text);
@@ -117,7 +176,7 @@ export const contextCommand: SlashCommand = {
         { label: "System prompt", tokens: systemTokens, color: secondary },
         { label: "System tools", tokens: toolTokens, color: secondary },
         { label: "Memory files", tokens: memoryTokens, color: chalk.hex("#cc785c") },
-        { label: "Skills", tokens: skillTokens, color: chalk.yellow },
+        { label: "Skills", tokens: skillTokens, color: chalk.hex(palette.syntax.string) },
         { label: "Messages", tokens: messageTokens, color: chalk.hex("#8b80c7") },
         { label: "Free space", tokens: Math.max(0, window.tokens - total), color: secondary },
       ];
@@ -185,7 +244,7 @@ export const contextCommand: SlashCommand = {
       });
       console.log("");
       console.log(`${indent}${primary("Skills")} ${secondary("· /skills")}`);
-      const skills = listSkills();
+      const skills = listModelSkills();
       for (const [label, source] of [
         ["User", "disk"],
         ["Built-in", "builtin"],
@@ -204,13 +263,37 @@ export const contextCommand: SlashCommand = {
         });
       }
       const showDetails = args.trim() === "--details";
+      const sources = contextSources(prepared, advertised);
+      if (sources.length || visible.length > advertised.length) {
+        console.log("");
+        console.log(
+          `${indent}${primary("Largest sources")} ${secondary("· estimates included above")}`,
+        );
+        for (const [label, size] of sources.slice(0, showDetails ? 20 : 5)) {
+          console.log(
+            secondary(
+              `${indent}  ${sanitizeTerminalText(label).slice(0, 140)} · ~${formatTokens(size)} tokens`,
+            ),
+          );
+        }
+        if (visible.length > advertised.length)
+          console.log(
+            secondary(
+              `${indent}  MCP · ${visible.length - advertised.length} definitions deferred`,
+            ),
+          );
+        if (sources.some(([label]) => label === "PDF pages"))
+          console.log(secondary(`${indent}  Use a shorter PDF page range to reduce input.`));
+      }
       if (showDetails || window.estimated || total > window.tokens) console.log("");
       if (window.estimated)
         console.log(
           chalk.gray("    Unknown model context window; using an estimated 200k capacity."),
         );
       if (total > window.tokens)
-        console.log(chalk.yellow("    Context capacity exceeded. Run /compact to free space."));
+        console.log(
+          terminalColors.warning("    Context capacity exceeded. Run /compact to free space."),
+        );
       if (!showDetails) return;
       console.log(
         secondary(`${indent}Skill entries estimate discovery metadata, not unloaded skill bodies.`),
@@ -223,10 +306,10 @@ export const contextCommand: SlashCommand = {
         ),
       );
       console.log(chalk.gray(`    Compaction window: ${threshold.toLocaleString()} tokens`));
-      const conversationTokens = apiCount ?? estimateTokens(ctx.messages);
+      const conversationTokens = apiCount ?? estimateTokens(prepared);
       console.log(
         conversationTokens > threshold
-          ? chalk.yellow(
+          ? terminalColors.warning(
               "    Over the threshold — the next turn will auto-compact. Run /compact to preview.",
             )
           : chalk.gray(
@@ -235,7 +318,7 @@ export const contextCommand: SlashCommand = {
       );
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      console.log(chalk.yellow(`  Failed to estimate tokens: ${detail}`));
+      console.log(terminalColors.warning(`  Failed to estimate tokens: ${detail}`));
     }
   },
 };

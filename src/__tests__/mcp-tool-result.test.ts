@@ -4,9 +4,11 @@
 // ============================================================
 
 import { fileURLToPath } from "node:url";
+import { createCanvas } from "@napi-rs/canvas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MCPServerConfig } from "../mcp/index.js";
 import { MCPManager } from "../mcp/index.js";
+import { unpackMcpToolResult } from "../mcp/tool-result.js";
 import type { ToolContext } from "../types.js";
 
 const FIXTURE = fileURLToPath(
@@ -128,6 +130,119 @@ describe("MCP wrapped-name collisions", () => {
 });
 
 describe("MCP tool result handling", () => {
+  function pcmWave(bytes = 46): string {
+    const wave = Buffer.alloc(bytes);
+    wave.write("RIFF");
+    wave.writeUInt32LE(bytes - 8, 4);
+    wave.write("WAVEfmt ", 8);
+    wave.writeUInt32LE(16, 16);
+    wave.writeUInt16LE(1, 20);
+    wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(8000, 24);
+    wave.writeUInt32LE(16000, 28);
+    wave.writeUInt16LE(2, 32);
+    wave.writeUInt16LE(16, 34);
+    wave.write("data", 36);
+    wave.writeUInt32LE(bytes - 44, 40);
+    return wave.toString("base64");
+  }
+
+  const multimodal: ToolContext = {
+    ...ctx(),
+    modelConfig: {
+      provider: "openai",
+      model: "test",
+      apiKey: "",
+      options: { supportsAudio: true, supportsImages: true },
+    },
+  };
+
+  it("delivers validated image and sound through the wrapped tool with text and structured output", async () => {
+    const mgr = new MCPManager();
+    try {
+      await mgr.connectServer("media", config({ MOCK_MCP_TOOL: "probe" }));
+      const client = (
+        mgr as unknown as { servers: Map<string, { client: { callTool: unknown } }> }
+      ).servers.get("media")?.client;
+      if (!client) throw new Error("MCP server missing");
+      const png = (await createCanvas(1, 1).encode("png")).toString("base64");
+      const wav = pcmWave();
+      client.callTool = async () => ({
+        content: [
+          { type: "text", text: "Measurements" },
+          { type: "image", mimeType: "image/png", data: png },
+          { type: "audio", mimeType: "audio/wav", data: wav },
+        ],
+        structuredContent: { count: 2 },
+      });
+      const result = await mgr.getAllTools()[0].call({}, multimodal);
+      expect(result.images?.[0].source.data).toBe(png);
+      expect(result.audio?.[0].source.data).toBe(wav);
+      expect(result.content).toContain("Measurements");
+      expect(result.content).toContain('"count": 2');
+      expect(result.content).not.toContain(png);
+      expect(result.content).not.toContain(wav);
+    } finally {
+      await mgr.disconnectAll();
+    }
+  }, 60_000);
+
+  it("omits rejected MIME types, URLs, malformed encoding and corrupt media", async () => {
+    const url = "https://example.invalid/media";
+    const result = await unpackMcpToolResult(
+      {
+        content: [
+          { type: "image", mimeType: "image/svg+xml", data: "YWJj" },
+          { type: "image", mimeType: "image/png", data: url },
+          { type: "image", mimeType: "image/png", data: "YW!j" },
+          { type: "image", mimeType: "image/png", data: "YWJj" },
+          { type: "audio", mimeType: "audio/wav", data: "YWJj" },
+        ],
+      },
+      "media",
+      multimodal,
+    );
+    expect(result.images).toBeUndefined();
+    expect(result.audio).toBeUndefined();
+    expect(result.content.match(/omitted/g)).toHaveLength(5);
+    expect(result.content).not.toContain(url);
+    expect(result.content).not.toContain("YW");
+  });
+
+  it("honors model capabilities and omits media on protocol errors", async () => {
+    const content = [{ type: "audio" as const, mimeType: "audio/wav", data: pcmWave() }];
+    const disabled = await unpackMcpToolResult({ content }, "probe", ctx());
+    expect(disabled.audio).toBeUndefined();
+    expect(disabled.content).toContain("model does not accept");
+    const error = await unpackMcpToolResult(
+      { content, structuredContent: { why: "failed" }, isError: true },
+      "probe",
+      multimodal,
+    );
+    expect(error.audio).toBeUndefined();
+    expect(error.error).toContain("failed");
+    expect(error.content).toContain("tool reported an error");
+  });
+
+  it("bounds individual recordings, combined bytes, and media count", async () => {
+    const max = 5 * 1024 * 1024;
+    const recording = { type: "audio" as const, mimeType: "audio/wav", data: pcmWave(max) };
+    const result = await unpackMcpToolResult(
+      { content: [{ ...recording, data: `${recording.data}AAAA` }, ...Array(5).fill(recording)] },
+      "probe",
+      multimodal,
+    );
+    expect(result.audio).toHaveLength(4);
+    expect(result.content.match(/size limit exceeded/g)).toHaveLength(2);
+    const count = await unpackMcpToolResult(
+      { content: Array(10).fill({ ...recording, data: pcmWave() }) },
+      "probe",
+      multimodal,
+    );
+    expect(count.audio).toHaveLength(8);
+    expect(count.content.match(/Additional MCP media omitted/g)).toHaveLength(1);
+  });
+
   it("surfaces isError as an error result instead of a success", async () => {
     const mgr = new MCPManager();
     try {

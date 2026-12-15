@@ -2,6 +2,7 @@
 import chalk from "chalk";
 import { listChanges } from "../change-tracker.js";
 import { sanitizeTerminalText } from "../tui/terminal-width.js";
+import { terminalColors } from "../tui/theme.js";
 import type { SlashCommand } from "./types.js";
 
 export const diffCommand: SlashCommand = {
@@ -16,9 +17,10 @@ export const diffCommand: SlashCommand = {
     console.log("");
     console.log(chalk.bold(`  Files changed (${changes.length}):`));
     for (const ch of changes) {
-      const tag = ch.kind === "created" ? chalk.green("created ") : chalk.yellow("modified");
+      const tag =
+        ch.kind === "created" ? chalk.green("created ") : terminalColors.warning("modified");
       const times = ch.edits > 1 ? chalk.gray(` ×${ch.edits}`) : "";
-      console.log(`    ${tag} ${chalk.cyan(sanitizeTerminalText(ch.path))}${times}`);
+      console.log(`    ${tag} ${terminalColors.highlight(sanitizeTerminalText(ch.path))}${times}`);
     }
   },
 };

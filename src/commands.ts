@@ -7,14 +7,15 @@
 // (which threads the new `prompt` result channel back to the caller).
 // ============================================================
 
-import chalk from "chalk";
 import { getCustomCommand } from "./commands/loadCommandsDir.js";
+import { EXIT_COMMAND_NAME, isSlashCommandName } from "./commands/names.js";
 import { COMMANDS } from "./commands/registry.js";
 import type { CommandContext, CommandResult } from "./commands/types.js";
 import { activateSkill } from "./scoped-execution.js";
 import { runForkSkill } from "./skills/forkSkill.js";
 import { getSkill, resolveSkillPrompt } from "./skills.js";
 import { sanitizeTerminalText } from "./tui/terminal-width.js";
+import { terminalColors } from "./tui/theme.js";
 import type { PermissionMode } from "./types.js";
 
 export {
@@ -52,6 +53,15 @@ export async function handleSlashCommand(
   const [rawName] = input.slice(1).split(/\s+/);
   const name = rawName.toLowerCase();
   const args = input.slice(1 + rawName.length).trim();
+  if (name === EXIT_COMMAND_NAME) {
+    if (!args) return { handled: true, exit: true };
+    console.log(terminalColors.warning("  /exit takes no arguments."));
+    return { handled: true };
+  }
+  if (!isSlashCommandName(rawName)) {
+    console.log(terminalColors.warning("  Invalid command name. Try /help."));
+    return { handled: true };
+  }
   // Built-in commands take precedence; disk-defined commands are consulted
   // after them (a custom command may not shadow a built-in).
   const cmd = COMMAND_MAP.get(name) ?? getCustomCommand(name);
@@ -104,18 +114,20 @@ export async function handleSlashCommand(
         // Skill load errors can embed SKILL.md frontmatter (untrusted project
         // content) via zod messages — sanitize before print.
         console.log(
-          chalk.yellow(`  Skill /${name} failed to load: ${sanitizeTerminalText(detail)}`),
+          terminalColors.warning(
+            `  Skill /${name} failed to load: ${sanitizeTerminalText(detail)}`,
+          ),
         );
         return { handled: true };
       }
     }
-    console.log(chalk.yellow(`  Unknown command: /${name}. Try /help.`));
+    console.log(terminalColors.warning(`  Unknown command: /${name}. Try /help.`));
     return { handled: true };
   }
 
   const partial = await cmd.run(args, ctx);
   if (partial && typeof partial === "object") {
-    return { handled: true, exit: partial.exit, prompt: partial.prompt };
+    return { ...partial, handled: true };
   }
   return { handled: true };
 }

@@ -15,12 +15,16 @@ import { ccrPath } from "../workspace-config.js";
 
 const execute = promisify(execFile);
 
-it("discovers and reads an untracked test in a real SDK review", async () => {
+it("reviews untracked files without granting writes in an acceptEdits session", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-review-"));
   const testName = "new-regression.test.mjs";
   const source = "assert.deepEqual(callerState, expectedState); // untracked review evidence\n";
   const listId = "review-untracked";
   const readId = "review-read";
+  const writeId = "review-write";
+  const shellWriteId = "review-shell-write";
+  const writeFile = path.join(root, "review-write.txt");
+  const shellFile = path.join(root, "review-shell-write.txt");
   const toolResult = new Map<string, string>();
   let reviewPrompt = "";
   const server = http.createServer(async (request, response) => {
@@ -47,21 +51,28 @@ it("discovers and reads an untracked test in a real SDK review", async () => {
     const listing = toolResult.get(listId);
     const untracked = listing?.split(/\r?\n/).find((listedPath) => listedPath === testName);
     const read = toolResult.get(readId);
-    const delta =
-      read !== undefined
-        ? {
-            content: read.includes("untracked review evidence")
-              ? "Reviewed the untracked regression."
-              : "Read did not return the regression.",
-          }
-        : listing === undefined && reviewPrompt.includes("git ls-files --others --exclude-standard")
-          ? call(listId, "Bash", {
-              command: "git ls-files --others --exclude-standard",
-              description: "List untracked files",
-            })
-          : untracked
-            ? call(readId, "Read", { file_path: path.join(root, untracked) })
-            : { content: "Untracked regression was not discovered." };
+    const delta = !toolResult.has(writeId)
+      ? call(writeId, "Write", { file_path: writeFile, content: "review write" })
+      : !toolResult.has(shellWriteId)
+        ? call(shellWriteId, "Bash", {
+            command: "echo review write > review-shell-write.txt",
+            description: "Write a review fixture",
+          })
+        : read !== undefined
+          ? {
+              content: read.includes("untracked review evidence")
+                ? "Reviewed the untracked regression."
+                : "Read did not return the regression.",
+            }
+          : listing === undefined &&
+              reviewPrompt.includes("git ls-files --others --exclude-standard")
+            ? call(listId, "Bash", {
+                command: "git ls-files --others --exclude-standard",
+                description: "List untracked files",
+              })
+            : untracked
+              ? call(readId, "Read", { file_path: path.join(root, untracked) })
+              : { content: "Untracked regression was not discovered." };
     response.setHeader("Content-Type", "text/event-stream");
     response.end(
       `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: "tool_calls" in delta ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`,
@@ -78,11 +89,12 @@ it("discovers and reads an untracked test in a real SDK review", async () => {
       options: {
         cwd: root,
         cliModule: path.resolve("src/cli.ts"),
-        tools: ["Bash", "Read"],
+        tools: ["Bash", "Read", "Write"],
         signal: AbortSignal.timeout(20_000),
         env: {
           NODE_OPTIONS: `--import=${pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href}`,
           WORKSPACE_ROOT: root,
+          PERMISSION_MODE: "acceptEdits",
           LLM_PROVIDER: "custom",
           LLM_MODEL: "fixture",
           LLM_API_KEY: "fixture-unused",
@@ -97,6 +109,10 @@ it("discovers and reads an untracked test in a real SDK review", async () => {
     expect(reviewPrompt).toContain("mutations to caller-owned objects");
     expect(toolResult.get(listId)).toContain(testName);
     expect(toolResult.get(readId)).toContain("untracked review evidence");
+    expect(toolResult.get(writeId)).toMatch(/not available/i);
+    expect(toolResult.get(shellWriteId)).toContain("Review mode permits read-only");
+    expect(fs.existsSync(writeFile)).toBe(false);
+    expect(fs.existsSync(shellFile)).toBe(false);
     expect(frames).toEqual([
       expect.objectContaining({ is_error: false, result: "Reviewed the untracked regression." }),
     ]);
@@ -520,13 +536,23 @@ it("refreshes a plugin skill and agent in the next turn of a live SDK session", 
   const agent = path.join(plugin, "agents", "nested", "reviewer.md");
   fs.mkdirSync(path.dirname(skill), { recursive: true });
   fs.mkdirSync(path.dirname(agent), { recursive: true });
+  const userSkill = path.join(plugin, "skills", "manual", "SKILL.md");
+  fs.mkdirSync(path.dirname(userSkill), { recursive: true });
+  fs.writeFileSync(
+    userSkill,
+    "---\ndescription: Private alpha status\ndisable-model-invocation: true\n---\nManual instructions",
+  );
   fs.writeFileSync(path.join(plugin, "plugin.json"), '{"name":"sample","version":"1.0.0"}');
   const writeExtensions = (version: string) => {
-    fs.writeFileSync(skill, `---\ndescription: Review skill\n---\n${version} skill instructions`);
+    fs.writeFileSync(
+      skill,
+      `---\ndescription: ${version} alpha status\nuser-invocable: false\n---\n${version} skill instructions`,
+    );
     fs.writeFileSync(agent, `---\ndescription: ${version} agent catalog\n---\nReview the code.`);
   };
   writeExtensions("Original");
   const agentCatalogs: string[] = [];
+  const skillCatalogs: string[] = [];
   const skillResults: string[] = [];
   const server = http.createServer(async (request, response) => {
     let body = "";
@@ -538,6 +564,16 @@ it("refreshes a plugin skill and agent in the next turn of a live SDK session", 
     response.setHeader("Content-Type", "text/event-stream");
     const last = payload.messages.at(-1);
     if (last?.role === "user") {
+      const prompt = payload.messages.find(({ role }) => role === "system")?.content ?? "";
+      skillCatalogs.push(prompt);
+      // The mock must discover the name from this request, even after a hot reload.
+      const match = /^- (\S+): \w+ alpha status$/m.exec(prompt);
+      if (!match) {
+        response.end(
+          'data: {"choices":[{"index":0,"delta":{"content":"No skill found"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        );
+        return;
+      }
       agentCatalogs.push(
         payload.tools.find((tool) => tool.function.name === "Agent")?.function.description ?? "",
       );
@@ -545,7 +581,7 @@ it("refreshes a plugin skill and agent in the next turn of a live SDK session", 
         index: 0,
         id: `review-${agentCatalogs.length}`,
         type: "function",
-        function: { name: "skill", arguments: JSON.stringify({ skill: "sample:review" }) },
+        function: { name: "skill", arguments: JSON.stringify({ skill: match[1] }) },
       };
       response.end(
         `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [call] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`,
@@ -563,9 +599,9 @@ it("refreshes a plugin skill and agent in the next turn of a live SDK session", 
     nextTurn = resolve;
   });
   async function* prompts() {
-    yield "Inspect the catalog";
+    yield "Inspect alpha status";
     await firstCompleted;
-    yield "Inspect it again";
+    yield "Inspect alpha status again";
   }
   try {
     const results = [];
@@ -600,6 +636,13 @@ it("refreshes a plugin skill and agent in the next turn of a live SDK session", 
       results[0].session_id,
       results[0].session_id,
     ]);
+    expect(skillCatalogs).toEqual([
+      expect.stringContaining("sample:review: Original alpha status"),
+      expect.stringContaining("sample:review: Updated alpha status"),
+    ]);
+    for (const catalog of skillCatalogs) {
+      expect(catalog).not.toMatch(/sample:manual|Private alpha status|skill instructions/);
+    }
     expect(skillResults).toEqual([
       expect.stringContaining("Original skill instructions"),
       expect.stringContaining("Updated skill instructions"),

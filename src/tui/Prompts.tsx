@@ -9,7 +9,7 @@
 // ============================================================
 
 import { Box, Text, useInput } from "ink";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { t } from "./i18n.js";
 import { PromptAnswerInput, PromptOption, PromptPanel } from "./PromptPanel.js";
 import type { Overlay, TuiStore } from "./store.js";
@@ -29,8 +29,8 @@ function PermissionModeHint({ store }: { store: TuiStore }) {
  *  time — hardcoded hexes here froze the dark success/warning/error values, so
  *  the high-risk badge stayed dark-red under /theme light. */
 const RISK_LEVELS = {
-  low: { icon: "⚡", color: "success", label: "Low Risk" },
-  medium: { icon: "⚠️", color: "warning", label: "Medium Risk" },
+  low: { icon: "⚡︎", color: "success", label: "Low Risk" },
+  medium: { icon: "⚠︎", color: "warning", label: "Medium Risk" },
   high: { icon: "🔴", color: "error", label: "High Risk" },
 } as const;
 
@@ -147,7 +147,7 @@ export function PermissionPrompt({
           <Text dimColor>: {overlay.riskHint}</Text>
         </Box>
       ) : overlay.riskHint ? (
-        <Text color="#e0af68">{overlay.riskHint}</Text>
+        <Text color={palette.warning}>{overlay.riskHint}</Text>
       ) : null}
       {/* #33 diff preview: caller-built lines (already colored by
             renderDiffLine), height-capped so a huge edit can't push the
@@ -192,10 +192,18 @@ export function PermissionPrompt({
 }
 
 export function QuestionPrompt({ overlay }: { overlay: Extract<Overlay, { kind: "question" }> }) {
-  const { options, multiSelect } = overlay;
-  const [cursor, setCursor] = useState(0);
+  const { options, multiSelect, allowCustom = true } = overlay;
+  const textOnly = options.length === 0;
+  const [cursor, setCursorState] = useState(0);
+  const cursorRef = useRef(0);
+  const setCursor = (index: number) => {
+    cursorRef.current = index;
+    setCursorState(index);
+  };
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [editing, setEditing] = useState(false);
+  const visibleCount = allowCustom ? options.length : 8;
+  const start = Math.max(0, Math.min(cursor - 3, options.length - visibleCount));
 
   const toggle = (i: number) => {
     setChecked((prev) => {
@@ -207,21 +215,22 @@ export function QuestionPrompt({ overlay }: { overlay: Extract<Overlay, { kind: 
   };
 
   useInput((input, key) => {
-    if (editing) return;
-    if (key.tab) {
+    if (editing || textOnly) return;
+    if (key.tab && !key.shift && allowCustom) {
       setEditing(true);
       return;
     }
-    if (key.upArrow) setCursor((c) => (c - 1 + options.length) % options.length);
-    else if (key.downArrow) setCursor((c) => (c + 1) % options.length);
-    else if (input === " " && multiSelect) toggle(cursor);
+    const selected = cursorRef.current;
+    if (key.upArrow) setCursor((selected - 1 + options.length) % options.length);
+    else if (key.downArrow) setCursor((selected + 1) % options.length);
+    else if (input === " " && multiSelect) toggle(selected);
     else if (key.escape) overlay.resolve(null);
     else if (key.return) {
       if (multiSelect) {
         const labels = [...checked].sort((a, b) => a - b).map((i) => options[i]!.label);
         overlay.resolve(labels);
       } else {
-        overlay.resolve([options[cursor]!.label]);
+        overlay.resolve([options[selected]!.label]);
       }
     } else if (/^[1-9]$/.test(input)) {
       const idx = parseInt(input, 10) - 1;
@@ -241,16 +250,26 @@ export function QuestionPrompt({ overlay }: { overlay: Extract<Overlay, { kind: 
       title={overlay.header}
       subtitle={overlay.question}
       footer={t(
-        editing ? "ui.prompt.editHint" : multiSelect ? "ui.prompt.multiHint" : "ui.prompt.hint",
+        textOnly
+          ? "ui.prompt.submitHint"
+          : editing
+            ? "ui.prompt.editHint"
+            : multiSelect
+              ? "ui.prompt.multiHint"
+              : allowCustom
+                ? "ui.prompt.hint"
+                : "ui.prompt.cancelHint",
       )}
     >
-      {editing ? (
+      {textOnly || editing ? (
         <>
-          <Box marginTop={1}>
-            <Text>{t("ui.prompt.answer")}</Text>
-          </Box>
+          {!textOnly && (
+            <Box marginTop={1}>
+              <Text>{t("ui.prompt.answer")}</Text>
+            </Box>
+          )}
           <PromptAnswerInput
-            onCancel={() => setEditing(false)}
+            onCancel={() => (textOnly ? overlay.resolve(null) : setEditing(false))}
             onSubmit={(answer) => {
               const chosen = multiSelect
                 ? [...checked].sort((a, b) => a - b).map((i) => options[i]!.label)
@@ -261,27 +280,34 @@ export function QuestionPrompt({ overlay }: { overlay: Extract<Overlay, { kind: 
         </>
       ) : (
         <Box marginTop={1} flexDirection="column">
-          {options.map((opt, i) => (
-            <Box key={i} flexDirection="column">
-              <PromptOption
-                index={i}
-                selected={i === cursor}
-                prefix={multiSelect ? (checked.has(i) ? "[x] " : "[ ] ") : ""}
-              >
-                {opt.label}
-              </PromptOption>
-              {opt.description ? (
-                <Box paddingLeft={5}>
-                  <Text color={palette.secondary}>{sanitizeTerminalText(opt.description)}</Text>
-                </Box>
-              ) : null}
-              {i === cursor && opt.preview ? (
-                <Box paddingLeft={5} marginY={1}>
-                  <Text>{sanitizeTerminalText(opt.preview)}</Text>
-                </Box>
-              ) : null}
-            </Box>
-          ))}
+          {start > 0 && <Text dimColor>{`↑ ${start}`}</Text>}
+          {options.slice(start, start + visibleCount).map((opt, index) => {
+            const i = start + index;
+            return (
+              <Box key={i} flexDirection="column">
+                <PromptOption
+                  index={i}
+                  selected={i === cursor}
+                  prefix={multiSelect ? (checked.has(i) ? "[x] " : "[ ] ") : ""}
+                >
+                  {opt.label}
+                </PromptOption>
+                {opt.description ? (
+                  <Box paddingLeft={5}>
+                    <Text color={palette.secondary}>{sanitizeTerminalText(opt.description)}</Text>
+                  </Box>
+                ) : null}
+                {i === cursor && opt.preview ? (
+                  <Box paddingLeft={5} marginY={1}>
+                    <Text>{sanitizeTerminalText(opt.preview)}</Text>
+                  </Box>
+                ) : null}
+              </Box>
+            );
+          })}
+          {options.length > start + visibleCount && (
+            <Text dimColor>{`↓ ${options.length - start - visibleCount}`}</Text>
+          )}
         </Box>
       )}
     </PromptPanel>

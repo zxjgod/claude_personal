@@ -2,7 +2,7 @@
 import chalk from "chalk";
 import { readSettingsFileStrict } from "../settings.js";
 import { settingsWriteTarget } from "../settings-target.js";
-import { applyTheme, currentTheme, type ThemeName } from "../tui/theme.js";
+import { applyTheme, currentTheme, type ThemeName, terminalColors } from "../tui/theme.js";
 import { atomicWriteFile, withFileLock } from "../utils/file-lock.js";
 import type { SlashCommand } from "./types.js";
 
@@ -34,7 +34,7 @@ export const themeCommand: SlashCommand = {
       console.log(chalk.gray(`  Theme: ${arg}`));
       return;
     }
-    console.log(`  Theme: ${chalk.cyan(currentTheme())}`);
+    console.log(`  Theme: ${terminalColors.highlight(currentTheme())}`);
     console.log(chalk.gray("  Set with /theme dark or /theme light."));
   },
 };
