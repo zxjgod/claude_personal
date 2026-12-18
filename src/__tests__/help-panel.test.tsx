@@ -13,6 +13,7 @@ import { HelpPanel, helpLines } from "../tui/HelpPanel.js";
 import { setLanguage, t } from "../tui/i18n.js";
 import { PERMISSION_MODE_CYCLE, TuiStore } from "../tui/store.js";
 import { visualWidth } from "../tui/terminal-width.js";
+import { required } from "./fixtures/required.js";
 
 beforeAll(() => setLanguage("en"));
 afterEach(() => setLanguage("en"));
@@ -24,7 +25,7 @@ describe("HelpPanel", () => {
     const { lastFrame } = render(
       <HelpPanel currentMode="default" onClose={noop} maxHeight={100} />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Keyboard shortcuts");
     expect(frame).toContain("Global shortcuts");
     expect(frame).toContain("Permission modes (Shift+Tab to cycle)");
@@ -35,7 +36,7 @@ describe("HelpPanel", () => {
     const { lastFrame } = render(
       <HelpPanel currentMode="default" onClose={noop} maxHeight={100} />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     // The panel previously printed default→acceptEdits→bypassPermissions→plan
     // while the shortcut row directly beneath it printed the correct order.
     const order = PERMISSION_MODE_CYCLE.map((m) => frame.indexOf(m));
@@ -46,7 +47,7 @@ describe("HelpPanel", () => {
 
   it("marks the current mode and only that one", () => {
     const { lastFrame } = render(<HelpPanel currentMode="plan" onClose={noop} maxHeight={100} />);
-    const marked = lastFrame()!
+    const marked = required(lastFrame())
       .split("\n")
       .filter((l) => l.includes("❯"));
     expect(marked).toHaveLength(1);
@@ -58,7 +59,7 @@ describe("HelpPanel", () => {
     const { lastFrame } = render(
       <HelpPanel currentMode="default" onClose={noop} maxHeight={100} />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("键盘快捷键");
     expect(frame).toContain("全局快捷键");
     expect(frame).not.toContain("Keyboard shortcuts");

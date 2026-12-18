@@ -44,12 +44,15 @@ export const statusCommand: SlashCommand = {
     console.log(`    Temperature: ${valueColor(temperature ?? "(default)")}`);
     const root = activeWorkspace(ctx.sessionId, ctx.workspaceRoot);
     const shell = process.platform === "win32" ? "cmd.exe" : "/bin/bash";
-    const native = requiresNativeSandbox(loadSandboxPolicy(root));
-    const mode = native
-      ? " · native sandbox, foreground only"
-      : backgroundTasksDisabled()
-        ? " · foreground only"
-        : "";
+    const policy = loadSandboxPolicy(root);
+    const native = requiresNativeSandbox(policy);
+    const mode = policy.error
+      ? ` · ${policy.error}`
+      : native
+        ? " · native sandbox, foreground only · restricted token required"
+        : backgroundTasksDisabled()
+          ? " · foreground only"
+          : "";
     console.log(`    Workspace:   ${valueColor(sanitizeTerminalText(root))}`);
     console.log(`    Shell:       ${valueColor(shell + mode)}`);
     console.log(

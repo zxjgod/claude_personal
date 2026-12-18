@@ -66,7 +66,7 @@ export class StreamingRenderer {
     while (nlIndex !== -1) {
       const line = this.buffer.slice(0, nlIndex);
       const rest = this.buffer.slice(nlIndex + 1);
-      pending += line + "\n";
+      pending += `${line}\n`;
 
       if (/^\s*```/.test(line)) {
         this.inCodeBlock = !this.inCodeBlock;
@@ -93,7 +93,7 @@ export class StreamingRenderer {
     }
     // Official: plain assistant text carries NO ● bullet (that glyph belongs
     // to tool calls) — matches the Ink path (transcript-lines.ts).
-    process.stdout.write(renderMarkdown(sanitizeTerminalText(trimmed)) + "\n");
+    process.stdout.write(`${renderMarkdown(sanitizeTerminalText(trimmed))}\n`);
     this.wroteAnything = true;
   }
 }
@@ -107,26 +107,26 @@ export function renderWelcome(info: {
   workspaceRoot: string;
 }): void {
   const width = Math.min(terminalColumns() - 1, 100);
-  const title = ` ${CLAUDE_ORANGE("Claude Code Replica")} ${chalk.dim("v" + info.version)} `;
+  const title = ` ${CLAUDE_ORANGE("Claude Code Replica")} ${chalk.dim(`v${info.version}`)} `;
   const titleWidth = visualWidth(title);
   const dashes = Math.max(0, width - 2 - titleWidth);
   const top = CLAUDE_ORANGE("╭─") + title + CLAUDE_ORANGE("─".repeat(dashes)) + CLAUDE_ORANGE("╮");
-  const bottom = CLAUDE_ORANGE("╰" + "─".repeat(width - 2) + "╯");
+  const bottom = CLAUDE_ORANGE(`╰${"─".repeat(width - 2)}╯`);
 
   const rows = [
     chalk.bold("  Welcome back!"),
     "",
-    `  ${chalk.dim("Model:")}     ${terminalColors.highlight(info.model)} ${chalk.dim("(" + info.provider + ")")}`,
+    `  ${chalk.dim("Model:")}     ${terminalColors.highlight(info.model)} ${chalk.dim(`(${info.provider})`)}`,
     `  ${chalk.dim("Workspace:")} ${chalk.dim(info.workspaceRoot)}`,
     "",
     `  ${chalk.dim("Tips:")} ${chalk.dim("type")} ${terminalColors.highlight("/")} ${chalk.dim("for commands,")} ${terminalColors.highlight("@path")} ${chalk.dim("to attach a file")}`,
   ];
 
-  process.stdout.write(top + "\n");
+  process.stdout.write(`${top}\n`);
   for (const row of rows) {
-    process.stdout.write(welcomeBoxLine(row, width) + "\n");
+    process.stdout.write(`${welcomeBoxLine(row, width)}\n`);
   }
-  process.stdout.write(bottom + "\n");
+  process.stdout.write(`${bottom}\n`);
 }
 
 function welcomeBoxLine(content: string, width: number): string {
@@ -212,15 +212,15 @@ export function renderPermissionPrompt(
   riskHint?: string,
 ): void {
   const width = Math.min(terminalColumns() - 2, 100);
-  const top = "┌" + "─".repeat(width - 2) + "┐";
-  const bottom = "└" + "─".repeat(width - 2) + "┘";
+  const top = `┌${"─".repeat(width - 2)}┐`;
+  const bottom = `└${"─".repeat(width - 2)}┘`;
   // P3-13: title/labels/hint come from i18n so this fallback speaks the same
   // language as the interactive menu and the Ink prompt (follows LANG).
-  process.stdout.write("\n" + terminalColors.highlight(top) + "\n");
+  process.stdout.write(`\n${terminalColors.highlight(top)}\n`);
   process.stdout.write(
-    boxLine(terminalColors.highlight.bold(t("ui.permission.title")), width) + "\n",
+    `${boxLine(terminalColors.highlight.bold(t("ui.permission.title")), width)}\n`,
   );
-  process.stdout.write(boxLine("", width) + "\n");
+  process.stdout.write(`${boxLine("", width)}\n`);
 
   // Unknown tools: t() echoes the key back — detect that and use the generic
   // "{name} operation" label instead.
@@ -228,23 +228,23 @@ export function renderPermissionPrompt(
   const header = known.startsWith("ui.tool.")
     ? t("ui.tool.fallback", { name: capitalize(sanitizeTerminalText(toolName)) })
     : known;
-  process.stdout.write(boxLine("  " + chalk.bold(header), width) + "\n");
-  process.stdout.write(boxLine("", width) + "\n");
+  process.stdout.write(`${boxLine(`  ${chalk.bold(header)}`, width)}\n`);
+  process.stdout.write(`${boxLine("", width)}\n`);
 
   const detail = formatToolDetail(input);
   if (detail) {
-    process.stdout.write(boxLine("  📄 " + detail, width) + "\n");
+    process.stdout.write(`${boxLine(`  📄 ${detail}`, width)}\n`);
   }
   if (riskHint) {
-    process.stdout.write(boxLine("", width) + "\n");
+    process.stdout.write(`${boxLine("", width)}\n`);
     // riskHint can be the LLM risk classifier's reason (permissions.ts M15.3)
     // — model-produced text on the consent screen; sanitize before wrapping.
     const wrapped = wrapText(sanitizeTerminalText(riskHint), width - 6);
     for (const line of wrapped) {
-      process.stdout.write(boxLine("  " + terminalColors.warning("⚠︎ " + line), width) + "\n");
+      process.stdout.write(`${boxLine(`  ${terminalColors.warning(`⚠︎ ${line}`)}`, width)}\n`);
     }
   }
-  process.stdout.write(chalk.dim(bottom) + "\n");
+  process.stdout.write(`${chalk.dim(bottom)}\n`);
   process.stdout.write(chalk.dim(`  ${t("ui.permission.textHint")}\n`));
 }
 
@@ -254,11 +254,11 @@ function wrapText(text: string, maxWidth: number): string[] {
   const lines: string[] = [];
   let current = "";
   for (const word of words) {
-    if (visualWidth(current + " " + word) > maxWidth && current) {
+    if (visualWidth(`${current} ${word}`) > maxWidth && current) {
       lines.push(current);
       current = word;
     } else {
-      current = current ? current + " " + word : word;
+      current = current ? `${current} ${word}` : word;
     }
   }
   if (current) lines.push(current);
@@ -294,7 +294,7 @@ function renderFormattedToolOutput(text: string): string {
 // Indent every line after the first so it lines up under the ⎿ branch.
 function indentContinuation(text: string): string {
   const lines = text.split("\n");
-  return lines.map((line, i) => (i === 0 ? line : "    " + line)).join("\n");
+  return lines.map((line, i) => (i === 0 ? line : `    ${line}`)).join("\n");
 }
 
 function formatToolDetail(input?: Record<string, unknown>): string {
@@ -316,5 +316,5 @@ function truncate(value: string, max: number): string {
 }
 
 function capitalize(name: string): string {
-  return name.length === 0 ? name : name[0]!.toUpperCase() + name.slice(1);
+  return name.length === 0 ? name : name[0].toUpperCase() + name.slice(1);
 }

@@ -98,7 +98,7 @@ manifest 的 `lspServers` 可以直接列出 server，也可以指向插件内�
 
 固定入口为 `npm run test:core` 中的 `ecosystem-contract.test.ts`。覆盖独立根、设置合并与来源、env、项目覆盖、插件命名空间、同名整包优先级与禁用、workspace 重建、指令、未知顶层设置、真实 MCP 工具往返，以及插件 LSP 的实际导航和进程停用。发布包烟测另验证只用 settings 凭据进入交互 CLI。
 
-`npm run smoke:package` 在解包目录运行一项编码任务。已解包的 CLI 安装项目插件，通过显式选择的 `.claude/settings.json` 连接本地自定义模型服务。首次响应发出插件工具名后达到输出上限，SDK 此时收到的审批请求以及插件写入的收据均为零。模型随后发送完整参数 `{}`，SDK 在默认权限模式下依次审批 MCP 工具和 Write。stdio 工具生成一次性随机值，模型从工具结果取得该值并写入新的 JavaScript 模块。独立检查用 SHA-256 核对磁盘内容。整个任务发出四次回环模型请求。[发布包任务](../scripts/package-ecosystem-smoke.mjs)
+`npm run smoke:package` 在解包目录运行一项编码任务。已解包的 CLI 安装项目插件，通过显式选择的 `.claude/settings.json` 连接本地自定义模型服务。首次响应发出插件工具名后达到输出上限，SDK 此时收到的审批请求以及插件写入的收据均为零。模型随后发送完整参数 `{}`，SDK 在默认权限模式下依次审批 MCP 工具和 Write。stdio 工具生成一次性随机值，模型从工具结果取得该值并写入新的 JavaScript 模块。独立检查用 SHA-256 核对磁盘内容。整个任务发出四次回环模型请求。[发布包任务](https://github.com/zxjgod/claude_personal/blob/main/scripts/package-ecosystem-smoke.mjs)
 
 本轮回归验证了嵌套插件的 Agent、Skill 和 Command 正常加载，未知字段会指向对应磁盘路径。重复加载不会重复报告同一个字段，诊断也只包含键名和位置。九个定向测试文件 97/97，类型检查、文档同步和发布包冒烟均通过。
 

@@ -133,7 +133,7 @@ export class Spinner {
   private render(elapsedMs: number): void {
     if (!this.out.isTTY) return;
     const frame = Math.floor(elapsedMs / GLYPH_FRAME_MS) % SPINNER_FRAMES.length;
-    const glyphChar = this.reducedMotion ? TEARDROP_ASTERISK : SPINNER_FRAMES[frame]!;
+    const glyphChar = this.reducedMotion ? TEARDROP_ASTERISK : SPINNER_FRAMES[frame];
     const glyph = chalk.rgb(CLAUDE_ORANGE.r, CLAUDE_ORANGE.g, CLAUDE_ORANGE.b)(glyphChar);
 
     // Official semantics: ONE verb sampled per spinner mount (seeded by the

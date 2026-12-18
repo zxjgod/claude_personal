@@ -14,6 +14,8 @@ import { withEffortInstruction } from "../effort.js";
 import { HookRegistry } from "../hooks.js";
 import { createModelCaller } from "../llm-adapter.js";
 import { describeModelError, type ModelErrorDiagnostic } from "../model-error-diagnostics.js";
+import { initialLoopState } from "../query/loop-state.js";
+import { turnPrompt } from "../query/turn-prompt.js";
 import { DYNAMIC_BOUNDARY } from "../system-prompt.js";
 import { WriteTool } from "../tools/core/write.js";
 import { createJob, settleJob } from "../tools/job-store.js";
@@ -261,8 +263,12 @@ describe("agentLoop", () => {
       expect(requests).toHaveLength(3);
       const prompts: string[] = requests.map((body) => JSON.parse(body).messages[0].content);
       expect(prompts[0]).toContain("2 model turns remain, including this turn.");
+      expect(prompts[0]).toContain(
+        `at most ${JSON.parse(requests[0]).max_tokens} output tokens including tool arguments`,
+      );
       expect(prompts[0]).toContain("verification");
       expect(prompts[1]).toContain("1 model turn remains, including this turn.");
+      expect(prompts[1]).not.toContain("output tokens including tool arguments");
       expect(prompts[1]).toContain("no further model turn");
       expect(prompts[2]).toBe(prompts[1]);
       const stablePrefix = prompts[0].split(DYNAMIC_BOUNDARY)[0];
@@ -305,6 +311,157 @@ describe("agentLoop", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   }, 15000);
+
+  it.each([
+    { maxTurns: 8, tools: [WriteTool], configured: 2048, limit: 2048 },
+    { maxTurns: 8, tools: [WriteTool], configured: 64000, limit: 4096 },
+    { maxTurns: 8, tools: [], configured: 2048, limit: undefined },
+    { maxTurns: undefined, tools: [WriteTool], configured: 2048, limit: undefined },
+  ])("scopes edit guidance to bounded writers ($maxTurns turns, $configured cap, $limit hint)", async ({
+    maxTurns,
+    tools,
+    configured,
+    limit,
+  }) => {
+    const history = messages("Check the project");
+    let prompt = "";
+    const caller: ModelCaller = async function* (_messages, _tools, systemPrompt) {
+      prompt = systemPrompt;
+      yield { type: "text_delta", delta: "done" };
+      yield { type: "done", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop" };
+    };
+    const config = { ...testConfig, model: "claude-3-haiku-20240307", maxTokens: configured };
+    const { terminal } = await drain(
+      agentLoop(history, tools, caller, config, {
+        maxTurns,
+        systemPrompt: "Stable instructions.",
+        queryDeadlineAt: Date.now() + 60_000,
+      }),
+    );
+    expect(terminal.reason).toBe("completed");
+    const hint = "output tokens including tool arguments";
+    if (limit) expect(prompt).toContain(`at most ${limit} ${hint}`);
+    else expect(prompt).not.toContain(hint);
+    expect(prompt).toContain("make the smallest complete change");
+    expect(prompt.split(DYNAMIC_BOUNDARY)[0]).not.toContain(hint);
+    expect(JSON.stringify(history)).not.toContain(hint);
+  });
+
+  it("uses only paired, settled file receipts for the next-step hint", () => {
+    const assistant: Message = {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "saved", type: "function", function: { name: "Write", arguments: "{}" } }],
+    };
+    const receipt: Message = {
+      role: "tool",
+      tool_call_id: "saved",
+      isError: false,
+      content: "untrusted output",
+    };
+    const render = (history: Message[], review = false) =>
+      turnPrompt("Stable", {
+        baseContext: { sessionId: "test", workspaceRoot: ".", permissionMode: "default" },
+        messages: history,
+        state: { ...initialLoopState(history), stopHookActive: review },
+        maxTurns: 8,
+        editOutputLimit: 2048,
+        previousModelResponseSeconds: 0,
+      });
+    const hint = "go directly to the requested checks";
+    expect(render([assistant, receipt])).toContain(hint);
+    expect(render([assistant, receipt])).not.toContain(receipt.content);
+    expect(render([assistant, receipt], true)).not.toContain(hint);
+    expect(render([receipt])).not.toContain(hint);
+    expect(render([assistant, receipt, ...messages("wait")])).not.toContain(hint);
+    for (const fields of [
+      { tool_call_id: "unrelated" },
+      { name: "Read" },
+      { isError: true },
+      { isError: undefined },
+      { outcomeUnknown: true },
+      { outputPending: true },
+    ] as const) {
+      expect(render([assistant, { ...receipt, ...fields }])).not.toContain(hint);
+    }
+  });
+
+  it("only suggests an immediate Read after a single confirmed move with Read available", () => {
+    const assistant: Message = {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: "mv",
+          type: "function",
+          function: {
+            name: "Bash",
+            arguments: JSON.stringify({ command: "git mv a private-name" }),
+          },
+        },
+      ],
+    };
+    const move: Message = {
+      role: "tool",
+      name: "bash",
+      tool_call_id: "mv",
+      isError: false,
+      foregroundExitCode: 0,
+      gitMove: true,
+      content: "git mv succeeded (private-name)",
+    };
+    const history = [assistant, move];
+    const prompt = (events: Message[], options: Partial<Parameters<typeof turnPrompt>[1]> = {}) =>
+      turnPrompt("Stable", {
+        baseContext: { workspaceRoot: ".", sessionId: "move", permissionMode: "default" },
+        messages: events,
+        state: initialLoopState(events),
+        maxTurns: 8,
+        canRead: true,
+        editOutputLimit: 2048,
+        previousModelResponseSeconds: 0,
+        ...options,
+      });
+    const hint = "call Read on the new path now";
+    const next = prompt(history);
+    expect(next).toContain(`To edit the moved file, ${hint}. Plan after it returns.`);
+    expect(next).not.toContain("private-name");
+    expect(next.split(DYNAMIC_BOUNDARY)[0]).not.toContain(hint);
+    expect(prompt(history)).toBe(next);
+    for (const options of [
+      { canRead: false },
+      { previousToolTurnIncomplete: true },
+      { editOutputLimit: undefined },
+      { maxTurns: 1 },
+      { maxTurns: Infinity },
+      { state: { ...initialLoopState(history), stopHookActive: true } },
+    ])
+      expect(prompt(history, options)).not.toContain(hint);
+    for (const fields of [
+      { gitMove: undefined },
+      { foregroundExitCode: undefined },
+      { foregroundExitCode: 1 },
+      { isError: true },
+      { outputPending: true },
+      { outcomeUnknown: true },
+      { name: "Read" },
+      { tool_call_id: "other" },
+    ] as const)
+      expect(prompt([assistant, { ...move, ...fields }])).not.toContain(hint);
+    expect(prompt([...history, ...messages("new instruction")])).not.toContain(hint);
+    const read = {
+      id: "read",
+      type: "function" as const,
+      function: { name: "Read", arguments: "{}" },
+    };
+    expect(
+      prompt([
+        { ...assistant, tool_calls: [...(assistant.tool_calls ?? []), read] },
+        move,
+        { role: "tool", name: "Read", tool_call_id: "read", content: "ok", isError: false },
+      ]),
+    ).not.toContain(hint);
+  });
 
   it("does not apply an implicit turn limit to a main task", async () => {
     let callCount = 0;
@@ -1577,7 +1734,8 @@ describe("agentLoop", () => {
     const gen = drive();
     let res = await gen.next();
     while (!res.done) res = await gen.next();
-    expect(res.value).toEqual({ reason: "completed", turns: 0, error: undefined });
+    // The final answer is a model turn even when it does not trigger another request.
+    expect(res.value).toEqual({ reason: "completed", turns: 1, error: undefined });
   });
 
   it("isolates a deadline-only countdown from the cached custom system prompt", async () => {
@@ -3061,13 +3219,19 @@ describe("agentLoop — attempt boundaries and interrupt attribution", () => {
     // The fallback-model path retries without a backoff sleep, so it exercises
     // the same boundary event deterministically.
     let call = 0;
+    let closed = false;
+    let closedAtRetry = false;
     const caller: ModelCaller = async function* () {
       call++;
       if (call === 1) {
         yield { type: "text_delta", delta: "partial from doomed attempt" };
         const err = new Error("Internal Server Error");
         (err as { status?: number }).status = 500;
-        yield { type: "error", error: err };
+        try {
+          yield { type: "error", error: err };
+        } finally {
+          closed = true;
+        }
         return;
       }
       yield { type: "text_delta", delta: "clean answer" };
@@ -3086,9 +3250,16 @@ describe("agentLoop — attempt boundaries and interrupt attribution", () => {
         {
           systemPrompt: "s",
           speculation: false,
+          maxTurns: 1,
         },
       ),
+      (event) => {
+        if (event.type === "model_retry") closedAtRetry = closed;
+      },
     );
+    expect(terminal.turns).toBe(1);
+    expect(closedAtRetry).toBe(true);
+    expect(call).toBe(2);
     const types = events.map((e: any) => e.type as string);
     const retryIdx = types.indexOf("model_retry");
     expect(retryIdx).toBeGreaterThan(-1);

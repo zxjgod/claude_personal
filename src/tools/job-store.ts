@@ -81,7 +81,7 @@ export function restoreJobs(sessionId: string, values: unknown[]): void {
     if (
       typeof entry.id !== "string" ||
       typeof entry.command !== "string" ||
-      !["bash", "agent"].includes(String(entry.kind))
+      (entry.kind !== "bash" && entry.kind !== "agent")
     )
       continue;
     // This process may have kept running the job while the session was away.
@@ -92,7 +92,7 @@ export function restoreJobs(sessionId: string, values: unknown[]): void {
       id: entry.id,
       sessionId,
       command: entry.command,
-      kind: entry.kind!,
+      kind: entry.kind,
       loopId: entry.loopId,
       scope:
         Array.isArray(entry.scope) && entry.scope.every((part) => typeof part === "string")
@@ -101,12 +101,7 @@ export function restoreJobs(sessionId: string, values: unknown[]): void {
       description: entry.description,
       agentId: entry.agentId,
       agentName: entry.agentName,
-      status:
-        entry.status === "running"
-          ? "error"
-          : ["done", "killed", "error"].includes(String(entry.status))
-            ? entry.status!
-            : "error",
+      status: entry.status === "done" || entry.status === "killed" ? entry.status : "error",
       stdout: String(entry.stdout ?? "").slice(-1000000),
       stderr:
         entry.status === "running"

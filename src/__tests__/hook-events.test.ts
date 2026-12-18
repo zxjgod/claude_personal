@@ -200,7 +200,7 @@ describe("hook lifecycle from a command hook", () => {
       stdout: '{"ok":true}',
     });
     // One hook invocation → one stable id across both frames.
-    expect(out[0]!.hook_id).toBe(out[1]!.hook_id);
+    expect(out[0].hook_id).toBe(out[1].hook_id);
   });
 
   it("classifies a blocking hook as `blocking`", async () => {

@@ -17,6 +17,7 @@ import {
   registerHooksFromConfig,
   warnUnknownSettings,
 } from "../hooks-config.js";
+import { required } from "./fixtures/required.js";
 
 const node = JSON.stringify(process.execPath);
 
@@ -162,11 +163,11 @@ describe("parseHooksConfig", () => {
       },
     });
     expect(config.PreToolUse).toHaveLength(3);
-    expect(config.PreToolUse![0]!.matcher).toBe("Edit|Write");
-    expect(config.PreToolUse![1]!.matcher).toBe("*"); // omitted matcher → all tools
-    expect(config.PreToolUse![2]!.matcher).toBe("*"); // empty matcher → all tools
+    expect(required(config.PreToolUse)[0].matcher).toBe("Edit|Write");
+    expect(required(config.PreToolUse)[1].matcher).toBe("*"); // omitted matcher → all tools
+    expect(required(config.PreToolUse)[2].matcher).toBe("*"); // empty matcher → all tools
     expect(config.PostToolUse).toHaveLength(1);
-    expect(config.PostToolUse![0]!.hooks[0]!.timeout).toBe(30);
+    expect(required(config.PostToolUse)[0].hooks[0].timeout).toBe(30);
     expect(config.Stop).toBeUndefined();
   });
 

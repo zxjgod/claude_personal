@@ -19,6 +19,7 @@ import {
 } from "../tui/paste-chip.js";
 import { nextTipId, SPINNER_TIP_IDS } from "../tui/spinner-core.js";
 import { TuiStore } from "../tui/store.js";
+import { required } from "./fixtures/required.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 30));
 
@@ -29,9 +30,9 @@ describe("D1 — spinner tips", () => {
     const shown = new Set<string>();
     const seen: string[] = [];
     for (let i = 0; i < SPINNER_TIP_IDS.length; i++) {
-      const id = nextTipId(shown);
+      const id = required(nextTipId(shown));
       expect(id).not.toBeNull();
-      seen.push(id!);
+      seen.push(id);
     }
     expect(new Set(seen).size).toBe(seen.length); // no repeats
     expect(nextTipId(shown)).toBeNull(); // exhausted
@@ -43,17 +44,17 @@ describe("D1 — spinner tips", () => {
       <TipLine turnStartedAt={Date.now() - 1000} todos={0} pool={pool} />,
     );
     await flush();
-    expect(lastFrame()!).not.toContain("Tip:");
+    expect(required(lastFrame())).not.toContain("Tip:");
     unmount();
 
     const todos = render(<TipLine turnStartedAt={Date.now() - 30_000} todos={2} pool={pool} />);
     await flush();
-    expect(todos.lastFrame()!).not.toContain("Tip:"); // todos own the slot
+    expect(required(todos.lastFrame())).not.toContain("Tip:"); // todos own the slot
     todos.unmount();
 
     const noTurn = render(<TipLine turnStartedAt={0} todos={0} pool={pool} />);
     await flush();
-    expect(noTurn.lastFrame()!).toBe(""); // renders nothing at all
+    expect(required(noTurn.lastFrame())).toBe(""); // renders nothing at all
     noTurn.unmount();
   });
 
@@ -70,7 +71,7 @@ describe("D1 — spinner tips", () => {
     const pool = new Set<string>();
     const short = render(<TipLine turnStartedAt={Date.now() - 1000} todos={0} pool={pool} />);
     await new Promise((r) => setTimeout(r, 700)); // past at least one tick
-    expect(short.lastFrame()!).not.toContain("Tip:");
+    expect(required(short.lastFrame())).not.toContain("Tip:");
     short.unmount();
     // Mounting (and ticking below the 8s gate) must not burn a pool entry —
     // the old mount-time pick would have consumed one here.
@@ -128,7 +129,7 @@ describe("D5 — large-paste folding", () => {
     // Bracketed paste of the oversized payload.
     stdin.write(`\x1b[200~${big}\x1b[201~`);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("[Pasted text #1 +1 lines]");
     expect(frame).not.toContain("xxxx"); // raw wall never lands in the buffer
     unmount();
@@ -196,7 +197,7 @@ describe("D6 — transcript viewer completion", () => {
     const store = reviewingStore();
     const { lastFrame, unmount } = render(<App store={store} commands={[]} onSubmit={() => {}} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Showing detailed transcript");
     expect(frame).toContain("ctrl+o to toggle");
     // The action word survives any wrap position: verbose default ⇒ collapse.
@@ -214,7 +215,7 @@ describe("D6 — transcript viewer completion", () => {
     expect(lastFrame()).toContain("collapse");
     stdin.write("\x05"); // ctrl+e
     await flush();
-    const after = lastFrame()!;
+    const after = required(lastFrame());
     expect(after).toContain("expand");
     expect(after).not.toContain("collapse"); // the action word flipped
     unmount();
@@ -233,7 +234,7 @@ describe("D6 — transcript viewer completion", () => {
     await flush();
     stdin.write("\r"); // commit the search — jumps to the first match
     await flush();
-    expect(lastFrame()!).not.toContain("(1/"); // committed search leaves the
+    expect(required(lastFrame())).not.toContain("(1/"); // committed search leaves the
     // editing line; the badge shows while TYPING the query:
     unmount();
     const store2 = reviewingStore();

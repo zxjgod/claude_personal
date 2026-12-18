@@ -13,6 +13,7 @@ import type { TranscriptItem } from "../tui/store.js";
 import { TuiStore } from "../tui/store.js";
 import { stripAnsi, terminalColumns, visualWidth } from "../tui/terminal-width.js";
 import { transcriptToLines } from "../tui/transcript-lines.js";
+import { required } from "./fixtures/required.js";
 
 // Pin the UI language so literal-string assertions hold on zh-locale machines.
 beforeAll(() => setLanguage("en"));
@@ -52,7 +53,7 @@ describe("ScrollView rendering", () => {
   it("renders only the visible window of lines", () => {
     const lines = Array.from({ length: 50 }, (_, i) => `line-${i}`);
     const { lastFrame } = render(<ScrollView lines={lines} fallbackHeight={5} scrollTop={10} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("line-10");
     expect(frame).toContain("line-14");
     expect(frame).not.toContain("line-9");
@@ -62,7 +63,7 @@ describe("ScrollView rendering", () => {
   it("pads short content to the fixed viewport height", () => {
     const { lastFrame } = render(<ScrollView lines={["only"]} fallbackHeight={5} scrollTop={0} />);
     // 5 rows tall even with one line of content (4 padding rows).
-    expect(lastFrame()!.split("\n").length).toBe(5);
+    expect(required(lastFrame()).split("\n").length).toBe(5);
   });
 });
 
@@ -107,8 +108,8 @@ describe("transcriptToLines", () => {
       },
     ];
     const lines = transcriptToLines(items, "");
-    expect(lines[0]!.text.trimEnd()).toBe("> hello");
-    expect(visualWidth(lines[0]!.text)).toBe(terminalColumns() - 1);
+    expect(lines[0].text.trimEnd()).toBe("> hello");
+    expect(visualWidth(lines[0].text)).toBe(terminalColumns() - 1);
     expect(lines.some((l) => l.text.includes("hi there"))).toBe(true);
     expect(lines.some((l) => l.text.includes("Read") && l.text.includes("a.ts"))).toBe(true);
     expect(lines.some((l) => l.text.includes("file body"))).toBe(true);
@@ -132,18 +133,18 @@ describe("transcriptToLines", () => {
       { kind: "notice", id: 3, text: "system note" },
     ];
     const lines = transcriptToLines(items, "thinking…", "reasoning line");
-    const user = lines.find((l) => l.text.trimEnd() === "> hello")!;
+    const user = required(lines.find((l) => l.text.trimEnd() === "> hello"));
     expect(user.dim).toBeUndefined();
     expect(user.color).toBe("#ffffff");
     expect(user.backgroundColor).toBe("#383838");
-    const head = lines.find((l) => l.text.startsWith(`${BLACK_CIRCLE} Read`))!;
+    const head = required(lines.find((l) => l.text.startsWith(`${BLACK_CIRCLE} Read`)));
     expect(head.color).toBeUndefined(); // official: no accent tint on the head
-    const body = lines.find((l) => l.text.includes("file body"))!;
+    const body = required(lines.find((l) => l.text.includes("file body")));
     expect(body.color).toBe("#d4d4d4");
     expect(body.dim).toBeUndefined();
-    const notice = lines.find((l) => l.text === "system note")!;
+    const notice = required(lines.find((l) => l.text === "system note"));
     expect(notice.dim).toBe(true);
-    const think = lines.find((l) => l.text.includes("reasoning line"))!;
+    const think = required(lines.find((l) => l.text.includes("reasoning line")));
     expect(think.dim).toBe(true);
   });
 
@@ -158,7 +159,7 @@ describe("transcriptToLines", () => {
       },
     ];
     const lines = transcriptToLines(items, "");
-    const err = lines.find((l) => l.text.includes("exit 1"))!;
+    const err = required(lines.find((l) => l.text.includes("exit 1")));
     expect(err.color).toBe("#f7768e"); // palette.error
   });
 });
@@ -184,7 +185,7 @@ describe("full-screen App scrolling (M25.2 fix)", () => {
       />,
     );
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("line 39"); // newest visible
     expect(frame).not.toContain("line 0"); // oldest scrolled off
   });
@@ -198,7 +199,7 @@ describe("full-screen App scrolling (M25.2 fix)", () => {
     try {
       view.stdin.write("ac");
       view.stdin.write("\x1b[D");
-      await vi.waitFor(() => expect(view.lastFrame()).toContain("a" + chalk.inverse("c")));
+      await vi.waitFor(() => expect(view.lastFrame()).toContain(`a${chalk.inverse("c")}`));
       store.reportSubagent("scroll-view", {
         agentId: "worker",
         subagentName: "general",
@@ -211,7 +212,7 @@ describe("full-screen App scrolling (M25.2 fix)", () => {
         const rows = frame.split("\n");
         const promptRow = rows.findIndex((row) => stripAnsi(row).trimStart() === "> abc");
         expect(promptRow).toBeGreaterThanOrEqual(0);
-        expect(rows[promptRow]).toContain("ab" + chalk.inverse("c"));
+        expect(rows[promptRow]).toContain(`ab${chalk.inverse("c")}`);
         const footerRow = rows.findIndex((row) =>
           stripAnsi(row).includes(t("ui.footer.shortcuts")),
         );
@@ -245,7 +246,7 @@ describe("full-screen App scrolling (M25.2 fix)", () => {
       stdin.write(PAGE_UP);
       await flush();
     }
-    const scrolled = lastFrame()!;
+    const scrolled = required(lastFrame());
     expect(scrolled).toContain("line 0"); // earlier content now visible
     expect(scrolled).not.toContain("line 39"); // newest scrolled off
     // The "scrolled" hint replaces the live status line.
@@ -256,6 +257,6 @@ describe("full-screen App scrolling (M25.2 fix)", () => {
       stdin.write(PAGE_DOWN);
       await flush();
     }
-    expect(lastFrame()!).toContain("line 39");
+    expect(required(lastFrame())).toContain("line 39");
   });
 });

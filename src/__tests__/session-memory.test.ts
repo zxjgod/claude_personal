@@ -19,6 +19,7 @@ import { PersistenceManager } from "../persistence.js";
 import { SessionMemory } from "../session-memory.js";
 import { createRun, saveRun } from "../subagent-store.js";
 import { type Message, UNKNOWN_TOOL_OUTCOME } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 function userMsg(text: string): Message {
   return { role: "user", content: [{ type: "text", text }] };
@@ -50,23 +51,23 @@ describe("SessionMemory", () => {
       { role: "assistant", content: "Hi" },
     ];
     await sm.save(id, messages);
-    const loaded = await sm.load(id);
-    expect(loaded!.messages).toHaveLength(2);
-    expect(loaded!.messageCount).toBe(2);
+    const loaded = required(await sm.load(id));
+    expect(loaded.messages).toHaveLength(2);
+    expect(loaded.messageCount).toBe(2);
   });
 
   it("preserves createdAt across re-saves", async () => {
     const id = sm.generateId();
     await sm.save(id, [{ role: "user", content: [{ type: "text", text: "a" }] }]);
-    const first = await sm.load(id);
+    const first = required(await sm.load(id));
     await new Promise((r) => setTimeout(r, 5));
     await sm.save(id, [
       { role: "user", content: [{ type: "text", text: "a" }] },
       { role: "assistant", content: "b" },
     ]);
-    const second = await sm.load(id);
-    expect(second!.createdAt).toBe(first!.createdAt);
-    expect(second!.messageCount).toBe(2);
+    const second = required(await sm.load(id));
+    expect(second.createdAt).toBe(first.createdAt);
+    expect(second.messageCount).toBe(2);
   });
 
   it("lists and deletes sessions", async () => {
@@ -108,7 +109,7 @@ describe("SessionMemory", () => {
       const backups = fs.readdirSync(dir).filter((f) => f.includes(".corrupt-"));
       expect(backups).toHaveLength(1);
       expect(backups[0]).toMatch(new RegExp(`^${id}\\.corrupt-\\d+\\.json$`));
-      expect(fs.readFileSync(path.join(dir, backups[0]!), "utf-8")).toBe("{ not json");
+      expect(fs.readFileSync(path.join(dir, backups[0]), "utf-8")).toBe("{ not json");
       expect(fs.existsSync(filePath)).toBe(false);
       expect(warnSpy).toHaveBeenCalled();
 
@@ -121,8 +122,8 @@ describe("SessionMemory", () => {
 
       // The next save starts fresh; the backup is left alone.
       await sm.save(id, [userMsg("fresh")]);
-      const loaded = await sm.load(id);
-      expect(loaded!.messageCount).toBe(1);
+      const loaded = required(await sm.load(id));
+      expect(loaded.messageCount).toBe(1);
       expect(fs.readdirSync(dir).filter((f) => f.includes(".corrupt-"))).toHaveLength(1);
     } finally {
       warnSpy.mockRestore();
@@ -169,25 +170,25 @@ describe("SessionMemory", () => {
           : b.save(id, [userMsg(`b${i}`)], { taskState: "paused" }),
       ),
     );
-    const loaded = await new SessionMemory(tmpDir).load(id);
+    const loaded = required(await new SessionMemory(tmpDir).load(id));
     expect(loaded).not.toBeNull();
-    expect(loaded!.sessionId).toBe(id);
+    expect(loaded.sessionId).toBe(id);
     // Review fix ("双终端互相覆盖丢消息"): the two writers' single-message
     // snapshots share no prefix, so every successful save MERGES its message
     // in instead of replacing the other writer's. The count may be short of
     // 20 only when a save was legitimately skipped on lock exhaustion (H1)
     // — never a torn or mixed file.
-    expect(loaded!.messageCount).toBeGreaterThanOrEqual(1);
-    expect(loaded!.messageCount).toBeLessThanOrEqual(20);
-    for (const message of loaded!.messages) {
+    expect(loaded.messageCount).toBeGreaterThanOrEqual(1);
+    expect(loaded.messageCount).toBeLessThanOrEqual(20);
+    for (const message of loaded.messages) {
       const text = (message as { content: Array<{ text?: string }> }).content[0]?.text ?? "";
       expect(text).toMatch(/^[ab](\d|1\d)$/);
     }
     expect(
       new Set(
-        loaded!.messages.map((m) => (m as { content: Array<{ text?: string }> }).content[0]?.text),
+        loaded.messages.map((m) => (m as { content: Array<{ text?: string }> }).content[0]?.text),
       ).size,
-    ).toBe(loaded!.messageCount); // merged history holds each writer's line once
+    ).toBe(loaded.messageCount); // merged history holds each writer's line once
     const dir = sessionsDirOf(tmpDir);
     expect(fs.existsSync(path.join(dir, `${id}.json.lock`))).toBe(false);
     expect(fs.readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
@@ -197,7 +198,7 @@ describe("SessionMemory", () => {
     const id = sm.generateId();
     const other = new SessionMemory(tmpDir); // stands in for a second process
     await sm.save(id, [userMsg("a")]);
-    const createdAt = (await sm.load(id))!.createdAt;
+    const createdAt = required(await sm.load(id)).createdAt;
     // The other instance writes behind our back → our lastSaved cache is stale.
     await other.save(id, [userMsg("a"), assistantMsg("b")]);
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -208,9 +209,9 @@ describe("SessionMemory", () => {
       expect(warned).toBe(true);
       // ...and this save's messages won, with the ORIGINAL createdAt
       // preserved (base re-read from disk, not from the stale cache).
-      const loaded = await sm.load(id);
-      expect(loaded!.messageCount).toBe(3);
-      expect(loaded!.createdAt).toBe(createdAt);
+      const loaded = required(await sm.load(id));
+      expect(loaded.messageCount).toBe(3);
+      expect(loaded.createdAt).toBe(createdAt);
       // A subsequent in-line save does not re-warn (once per session).
       warnSpy.mockClear();
       await sm.save(id, [userMsg("a"), assistantMsg("b"), userMsg("c"), assistantMsg("d")]);
@@ -225,7 +226,7 @@ describe("SessionMemory", () => {
     const original = [userMsg("first"), assistantMsg("reply")];
     await sm.save(id, original);
     const observer = new SessionMemory(tmpDir);
-    const old = (await observer.loadForResume(id))!.messages;
+    const old = required(await observer.loadForResume(id)).messages;
     const later = [...original, userMsg("newly saved"), assistantMsg("new reply")];
     await sm.save(id, later, { completed: true, lastTerminalReason: "end_turn" });
 
@@ -482,9 +483,9 @@ describe("SessionMemory", () => {
 
     await sm.setPinned(first, true);
     const all = await sm.searchSessions("");
-    expect(all[0]!.sessionId).toBe(first);
-    expect(all[0]!.pinned).toBe(true);
-    expect(all[0]!.preview).toBe("old task");
+    expect(all[0].sessionId).toBe(first);
+    expect(all[0].pinned).toBe(true);
+    expect(all[0].preview).toBe("old task");
 
     const found = await sm.searchSessions("needle");
     expect(found.map((s) => s.sessionId)).toEqual([second]);
@@ -497,8 +498,8 @@ describe("SessionMemory", () => {
     expect(pm).toBeInstanceOf(SessionMemory);
     const id = pm.generateId();
     await pm.save(id, [{ role: "user", content: [{ type: "text", text: "compat" }] }]);
-    const loaded = await pm.load(id);
-    expect(loaded!.messageCount).toBe(1);
+    const loaded = required(await pm.load(id));
+    expect(loaded.messageCount).toBe(1);
   });
 
   it("can checkpoint immediately after resuming a session whose writer died mid-save", async () => {
@@ -538,16 +539,16 @@ describe("SessionMemory", () => {
       );
       // The file still holds the PREVIOUS content — the save was skipped,
       // not half-applied.
-      const loaded = await new SessionMemory(tmpDir).load(id);
-      expect(loaded!.messageCount).toBe(1);
+      const loaded = required(await new SessionMemory(tmpDir).load(id));
+      expect(loaded.messageCount).toBe(1);
     } finally {
       warnSpy.mockRestore();
       await release();
     }
     // Once the external lock is gone, saving works again.
     await sm.save(id, [userMsg("v1"), assistantMsg("v2")]);
-    const after = await new SessionMemory(tmpDir).load(id);
-    expect(after!.messageCount).toBe(2);
+    const after = required(await new SessionMemory(tmpDir).load(id));
+    expect(after.messageCount).toBe(2);
   }, 30_000);
 
   it("quarantines a session whose version migration fails", async () => {

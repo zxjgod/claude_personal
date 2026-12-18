@@ -10,6 +10,7 @@ import { loadSkillsDir } from "../skills/loadSkillsDir.js";
 import { getSkill, renderSkillCatalog, resetSkills } from "../skills.js";
 import { getSubagentType, resolveSubagentTools, setCoreToolsForSubagents } from "../subagents.js";
 import { buildTool } from "../tools/registry.js";
+import { required } from "./fixtures/required.js";
 
 const fixture = vi.hoisted(() => ({ models: [] as string[] }));
 vi.mock("../llm-adapter.js", () => ({
@@ -53,7 +54,7 @@ it("interprets standard YAML skill controls and uses the fork model instead of t
     "---\nname: review\ndescription: review\ndisable-model-invocation: true\nuser-invocable: true\ncontext: fork\nmodel: child-model\nallowed-tools:\n  - Read\n---\nReview $ARGUMENTS",
   );
   loadSkillsDir(root);
-  const skill = getSkill("review")!;
+  const skill = required(getSkill("review"));
   expect(renderSkillCatalog().text).not.toContain("- review:");
   expect(await skill.getPromptForCommand({ args: "fixture", workspaceRoot: root })).toBe(
     "Review fixture",
@@ -83,8 +84,8 @@ it("loads nested agents and maps official tools while preserving omitted-tool in
     isReadOnly: true,
     call: async () => ({ content: "" }),
   });
-  expect(resolveSubagentTools(getSubagentType("reader")!, [read])).toEqual([read]);
-  expect(resolveSubagentTools(getSubagentType("inherited")!, [read])).toEqual([read]);
+  expect(resolveSubagentTools(required(getSubagentType("reader")), [read])).toEqual([read]);
+  expect(resolveSubagentTools(required(getSubagentType("inherited")), [read])).toEqual([read]);
 });
 it("loads standard plugin layouts under distinct namespaces", () => {
   for (const name of ["first", "second"]) {

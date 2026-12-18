@@ -6,12 +6,7 @@ export function localMessage(
   reason = "end_turn",
   id = `msg_${randomBytes(8).toString("hex")}`,
 ) {
-  const block =
-    typeof content === "string" ? { type: "text", text: "" } : { ...content, input: {} };
-  const delta =
-    typeof content === "string"
-      ? { type: "text_delta", text: content }
-      : { type: "input_json_delta", partial_json: JSON.stringify(content.input) };
+  const blocks = Array.isArray(content) ? content : [content];
   const events = [
     [
       "message_start",
@@ -27,9 +22,20 @@ export function localMessage(
         },
       },
     ],
-    ["content_block_start", { index: 0, content_block: block }],
-    ["content_block_delta", { index: 0, delta }],
-    ["content_block_stop", { index: 0 }],
+    ...blocks.flatMap((item, index) => {
+      const text = typeof item === "string";
+      // A stream can hit max_tokens in the middle of a tool's JSON arguments.
+      // Keep the raw fragment in the delta, never in content_block_start.
+      const { partial_json, ...block } = text ? { type: "text", text: "" } : { ...item, input: {} };
+      const delta = text
+        ? { type: "text_delta", text: item }
+        : { type: "input_json_delta", partial_json: partial_json ?? JSON.stringify(item.input) };
+      return [
+        ["content_block_start", { index, content_block: block }],
+        ["content_block_delta", { index, delta }],
+        ["content_block_stop", { index }],
+      ];
+    }),
     [
       "message_delta",
       { delta: { stop_reason: reason, stop_sequence: null }, usage: { output_tokens: 1 } },

@@ -8,9 +8,22 @@ import type { ContentBlock, PermissionMode, ProviderUsage, SubagentUsage } from 
 import { terminateOwnedProcess } from "./utils/owned-process.js";
 import type { WorkflowRecoveryStatus } from "./workflow.js";
 
+/** Per-attempt counts from the partial-message stream. Absent values are unknown. */
+export interface ModelOutputMetrics {
+  first_text_ms?: number;
+  output_tokens?: number;
+  text_bytes: number;
+  thinking_bytes: number;
+  tool_calls: number;
+  tool_input_bytes: number;
+  edit_old_bytes: number;
+  incomplete_tool_input_bytes: number;
+}
+
 export interface SDKDiagnostic {
   type: string;
   at: string;
+  output_metrics?: ModelOutputMetrics;
   [field: string]: unknown;
 }
 export interface CanUseToolContext {
@@ -72,6 +85,8 @@ export interface QueryOptions {
   settings?: string;
   /** Empty disables user/project/local sources; explicit settings still apply. */
   settingSources?: string[];
+  /** Skip automatic instructions, extensions and MCP. Managed policy still applies. */
+  bare?: boolean;
   signal?: AbortSignal;
   /** Permission callback; enables the CLI's stdio control protocol. */
   canUseTool?: CanUseTool;
@@ -99,6 +114,8 @@ export interface SDKMessage {
     [field: string]: unknown;
   };
   usage_incomplete?: true;
+  /** Available on model_attempt_finished when partial messages are requested. */
+  output_metrics?: ModelOutputMetrics;
   /** Per-input provider totals on results, per-worker totals on subagent_progress. */
   usage?: ProviderUsage | SubagentUsage;
   /** Normalized cumulative input for this result, including cached tokens once. */
@@ -287,6 +304,7 @@ export function query(input: {
         argv.push(`--resume=${options.resume}`);
       else argv.push("--resume", options.resume);
     }
+    if (options.bare) argv.push("--bare");
     if (options.jsonSchema) argv.push("--json-schema", JSON.stringify(options.jsonSchema));
     if (options.includePartialMessages) argv.push("--include-partial-messages");
     if (options.includeHookEvents) argv.push("--include-hook-events");
@@ -503,6 +521,8 @@ export function query(input: {
         session_id: message.session_id,
         event_type: message.event_type ?? streamEvent?.type,
         event_count: message.event_count,
+        output_metrics:
+          message.subtype === "model_attempt_finished" ? message.output_metrics : undefined,
         last_event_at: message.last_event_at,
         attempt: message.attempt,
         provider: message.provider,
@@ -808,7 +828,11 @@ export function query(input: {
     let queryFailure: unknown;
     try {
       while (!closing) {
-        while (queue.length > 0 && !closing) yield queue.shift()!;
+        while (!closing) {
+          const frame = queue.shift();
+          if (frame === undefined) break;
+          yield frame;
+        }
         if (closing) return;
         if (readerFailed) throw readerError;
         if (readerDone) return;

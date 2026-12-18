@@ -17,6 +17,7 @@ import { ctxColor, ctxRemainingText, PromptFooter } from "../tui/PromptFooter.js
 import { PermissionPrompt } from "../tui/Prompts.js";
 import { TuiStore } from "../tui/store.js";
 import { APP_VERSION } from "../version.js";
+import { required } from "./fixtures/required.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 30));
 
@@ -72,7 +73,7 @@ describe("PromptFooter (official hint row)", () => {
     store.setBusy(true);
     const { lastFrame } = render(<PromptFooter store={store} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("esc to interrupt");
     expect(frame).toContain("⏸ plan mode on");
   });
@@ -83,7 +84,7 @@ describe("PromptFooter (official hint row)", () => {
     const { lastFrame } = render(<PromptFooter store={store} />);
     await flush();
     expect(lastFrame()).toContain("esc to interrupt");
-    expect(lastFrame()!).not.toContain("mode on");
+    expect(required(lastFrame())).not.toContain("mode on");
   });
 
   it("carries the model and official context-remaining phrasing on the right", async () => {
@@ -133,13 +134,13 @@ describe("InputBox internal scroll indicators", () => {
       />,
     );
     await flush();
-    let frame = lastFrame()!;
+    let frame = required(lastFrame());
     expect(frame).toMatch(/↑ \d+ more/); // hidden above (cursor at tail)
     expect(frame).not.toMatch(/↓ \d+ more/);
     // Walk the cursor to the top row: 29 ↑ presses cross 29 lines.
     for (let i = 0; i < 29; i++) stdin.write("\x1b[A");
     await flush();
-    frame = lastFrame()!;
+    frame = required(lastFrame());
     expect(frame).toMatch(/↓ \d+ more/); // hidden below (cursor at head)
     expect(frame).not.toMatch(/↑ \d+ more/);
     unmount();
@@ -168,7 +169,7 @@ describe("PermissionPrompt (official dialog)", () => {
     const { overlay } = makeOverlay();
     const { lastFrame } = render(<PermissionPrompt overlay={overlay} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toMatch(/─{20,}/); // thin lavender divider, open panel
     expect(frame).toContain("1. Yes");
     expect(frame).toContain("2. Yes, and don't ask again this session");

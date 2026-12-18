@@ -114,7 +114,7 @@ export function TranscriptReview({ store }: { store: TuiStore }) {
     if (!q) return [];
     const out: number[] = [];
     for (let i = 0; i < lines.length; i++) {
-      if (stripAnsi(lines[i]!.text).toLowerCase().includes(q)) out.push(i);
+      if (stripAnsi(lines[i].text).toLowerCase().includes(q)) out.push(i);
     }
     return out;
   }, [lines, query]);
@@ -142,7 +142,7 @@ export function TranscriptReview({ store }: { store: TuiStore }) {
   const jumpToPrompt = (dir: -1 | 1): void => {
     const userIdx: number[] = [];
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i]!.role === "user") userIdx.push(i);
+      if (lines[i].role === "user") userIdx.push(i);
     }
     if (userIdx.length === 0) return;
     const from = scrollTopRef.current;

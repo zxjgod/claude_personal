@@ -10,6 +10,7 @@ import { registerCustomCommand, resetCustomCommands } from "../commands.js";
 import { currentLoop, stopLoop } from "../loop-runtime.js";
 import { PersistenceManager } from "../persistence.js";
 import { EnterPlanModeTool, ExitPlanModeTool } from "../tools/breadth/interactive.js";
+import { ReadTool } from "../tools/core/read.js";
 import { WriteTool } from "../tools/core/write.js";
 import { clearJobs, createJob, settleJob } from "../tools/job-store.js";
 import { resetNotifications } from "../tools/notifications.js";
@@ -18,6 +19,7 @@ import { Root, type TuiDeps } from "../tui/run.js";
 import { SessionStats } from "../tui/session-stats.js";
 import { TuiStore } from "../tui/store.js";
 import type { Message, ModelCaller } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 35));
 
@@ -106,6 +108,46 @@ async function submit(view: ReturnType<typeof render>, value: string): Promise<v
 }
 
 describe("Root submission ownership", () => {
+  it.each([
+    undefined,
+    1,
+    2,
+  ])("honors CCR_MAX_TURNS=1 with an explicit cap of %s after a tool result", async (explicit) => {
+    const limit = explicit ?? 1;
+    const file = join(workspaceRoot, "turn.txt");
+    writeFileSync(file, "real tool result");
+    let calls = 0;
+    const { deps } = makeDeps(async function* () {
+      if (++calls === 1)
+        yield { type: "tool_use", id: "turn-test", name: "Read", input: { file_path: file } };
+      else yield { type: "text_delta", delta: "second response" };
+      yield {
+        type: "done",
+        usage: { input_tokens: 1, output_tokens: 1 },
+        finish_reason: calls === 1 ? "tool_calls" : "stop",
+      };
+    });
+    deps.maxTurns = explicit;
+    deps.tools = [ReadTool];
+    const store = new TuiStore("openai/test-model");
+    const view = render(<Root store={store} deps={deps} />);
+    try {
+      vi.stubEnv("CCR_MAX_TURNS", "1");
+      await submit(view, "read turn.txt");
+      await waitFor(() =>
+        expect(view.lastFrame()).toContain(
+          limit === 1 ? "Maximum turns reached" : "second response",
+        ),
+      );
+      expect(calls).toBe(limit);
+      expect(deps.messages.find((m) => m.role === "tool")?.content).toContain("real tool result");
+    } finally {
+      vi.unstubAllEnvs();
+      view.unmount();
+      store.cancelOverlays();
+    }
+  });
+
   it("opens command options when selected with arrows from the bare slash menu", async () => {
     const callModel = vi.fn(() => {
       throw new Error("local command must not query a model");
@@ -785,7 +827,7 @@ describe("Root submission ownership", () => {
     };
     const { deps, stats } = makeDeps(callModel);
     deps.modelConfig.model = "gpt-4o";
-    deps.makeCommandContext().ui!.showTokens = true;
+    required(deps.makeCommandContext().ui).showTokens = true;
     const store = new TuiStore("openai/test-model");
     const view = render(<Root store={store} deps={deps} />);
     try {

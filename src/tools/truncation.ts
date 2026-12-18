@@ -74,7 +74,6 @@ function preview(content: string, budget: number, note: string, failedShell = fa
     const window = Math.min(4000, Math.floor(headLen / 3));
     const headEnd = headLen - window;
     const omittedEnd = content.length - tailLen;
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: test reporters colorize failure labels with ANSI SGR sequences.
     const failure =
       /^[ \t]*(?:\x1b\[[\d;]*m)*(?:(not ok\b[^\r\n]*)|AssertionError\b|E[ \t]+(?:assert\b|AssertionError\b)|FAIL[ \t]+\S|[✖×][ \t]+\S)/gm;
     failure.lastIndex = headEnd;

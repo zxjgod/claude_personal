@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { expect, it } from "vitest";
 import { type QueryOptions, query } from "../sdk.js";
+import { required } from "./fixtures/required.js";
 
 it("feeds prompts and yields protocol messages from a local CLI module", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-"));
@@ -63,6 +64,7 @@ for await (const line of readline.createInterface({input:process.stdin})) {
     const cases: QueryOptions[] = [
       {},
       { additionalDirectories: [] },
+      { bare: true, settingSources: [] },
       { additionalDirectories: directories },
       { agents },
       { resume: "prior-session", agents, additionalDirectories: directories },
@@ -84,7 +86,13 @@ for await (const line of readline.createInterface({input:process.stdin})) {
       const resumeArgs = extra.resume ? ["--resume", extra.resume] : [];
       const agentArgs =
         extra.agents === undefined ? [] : ["--agents", JSON.stringify(extra.agents)];
-      expect(results).toEqual([[...baseArgs, ...resumeArgs, ...agentArgs, ...directoryArgs]]);
+      const bareArgs = extra.bare ? ["--bare"] : [];
+      const settingsArgs = extra.settingSources
+        ? ["--setting-sources", extra.settingSources.join(",")]
+        : [];
+      expect(results).toEqual([
+        [...baseArgs, ...resumeArgs, ...bareArgs, ...agentArgs, ...directoryArgs, ...settingsArgs],
+      ]);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -243,8 +251,8 @@ it("round-trips can_use_tool through the canUseTool callback", async () => {
     expect(output.some((m) => m.type === "control_request" || m.type === "control_response")).toBe(
       false,
     );
-    const result = output.find((m) => m.type === "result");
-    expect(JSON.parse(result!.result!)).toEqual({
+    const result = required(output.find((m) => m.type === "result"));
+    expect(JSON.parse(required(result.result))).toEqual({
       behavior: "allow",
       updatedInput: { command: "pwd" },
     });
@@ -403,7 +411,7 @@ it("delivers a deny decision and fails closed when the callback throws", async (
       },
     }))
       output.push(message);
-    expect(JSON.parse(output.find((m) => m.type === "result")!.result!)).toEqual({
+    expect(JSON.parse(required(output.find((m) => m.type === "result")?.result))).toEqual({
       behavior: "deny",
       message: "not allowed",
     });
@@ -420,7 +428,7 @@ it("delivers a deny decision and fails closed when the callback throws", async (
       },
     }))
       errored.push(message);
-    const errorFrame = JSON.parse(errored.find((m) => m.type === "result")!.result!);
+    const errorFrame = JSON.parse(required(errored.find((m) => m.type === "result")?.result));
     expect(errorFrame.subtype).toBe("error");
     expect(errorFrame.error).toContain("callback exploded");
   } finally {

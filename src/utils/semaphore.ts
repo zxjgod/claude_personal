@@ -76,7 +76,8 @@ export class Semaphore {
    */
   release(): void {
     while (this.waitQueue.length > 0) {
-      const next = this.waitQueue.shift()!;
+      const next = this.waitQueue.shift();
+      if (!next) break;
       if (next.signal?.aborted) {
         if (next.onAbort && next.signal) next.signal.removeEventListener("abort", next.onAbort);
         next.reject(new Error(`${this.label} aborted while waiting for a slot`));

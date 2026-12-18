@@ -14,10 +14,15 @@ import { invalidateToolWritableScopes } from "../../utils/fs-cache.js";
 import { InputValidator } from "../../utils/input-validator.js";
 import { buildTool } from "../registry.js";
 import { formatSize } from "../utils/file.js";
-import { relForDisplay, resolveInWorkspace, statMtimeMs } from "../utils/path.js";
+import {
+  FILE_PATH_DESCRIPTION,
+  relForDisplay,
+  resolveInWorkspace,
+  statMtimeMs,
+} from "../utils/path.js";
 
 const WriteSchema = z.strictObject({
-  filePath: z.string().describe("The absolute path where to write the file"),
+  filePath: z.string().describe(FILE_PATH_DESCRIPTION),
   content: z.string().describe("Content to write to the file"),
 });
 
@@ -25,14 +30,10 @@ const fileWrite = buildTool({
   name: "write",
   description: "Create or overwrite a file",
   promptDescription:
-    "Create or overwrite a file at the specified absolute path. " +
-    "Creates parent directories automatically if they don't exist. " +
-    "Parameters: file_path (required, absolute path where to write; `filePath` " +
-    "is also accepted), " +
-    "Specify content (the text to write), or content_from_tool_use_id when retrying " +
-    "a missing-path Write that explicitly offered its body for reuse. Supply exactly one. " +
-    "Use for creating new files or replacing entire file contents. " +
-    "For partial edits, use the edit tool instead.",
+    "Create or replace a whole file and create missing parent directories. " +
+    "Required file_path, preferably workspace-relative. Supply exactly one of content " +
+    "or content_from_tool_use_id (only if a missing-path Write explicitly offered reuse). " +
+    "Use Edit for partial changes.",
   schema: WriteSchema,
   isReadOnly: false,
   isConcurrencySafe: false, // Same file writes must be serial
@@ -78,7 +79,7 @@ const fileWrite = buildTool({
         if (existed) {
           const gate = checkReadBeforeEdit(context.sessionId, filePath, statMtimeMs(filePath));
           if (!gate.ok) {
-            return { content: "", error: gate.reason! };
+            return { content: "", error: gate.reason };
           }
         }
 
@@ -130,7 +131,7 @@ const fileWrite = buildTool({
       context.allowedDirectories,
     );
     if (danger.dangerous) {
-      return { allowed: false, reason: danger.reason! };
+      return { allowed: false, reason: danger.reason };
     }
     return { allowed: true };
   },

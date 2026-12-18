@@ -47,7 +47,7 @@ export class InputQueue {
    * was typed last, official semantics). Null when empty.
    */
   popLast(): string | null {
-    return this.items.length > 0 ? this.items.pop()! : null;
+    return this.items.pop() ?? null;
   }
 
   /** Discard everything without returning it. */

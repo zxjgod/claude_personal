@@ -5,6 +5,7 @@ import { headlessInputs, runHeadless } from "../headless.js";
 import type { TaskState } from "../session-memory.js";
 import { ReadTool } from "../tools/core/read.js";
 import type { ContentBlock, Message, ModelCaller, ToolContext } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 afterEach(() => {
   process.exitCode = 0;
@@ -56,6 +57,7 @@ it("emits stable session results, validates structured output, and saves the con
     type: "result",
     session_id: "headless-probe",
     is_error: false,
+    num_turns: 1,
     structured_output: { count: 2 },
   });
   expect(snapshots).toEqual([
@@ -283,11 +285,11 @@ it("routes a single focused /compact input to the summary caller and commits bef
   const deps = headlessDeps({
     argv: ["-p", "--input-format", "stream-json", "--output-format", "stream-json"],
     input: Readable.from([
-      JSON.stringify({
+      `${JSON.stringify({
         type: "user",
         input_id: "focus-input",
         message: { role: "user", content: [{ type: "text", text: `/compact ${focus}` }] },
-      }) + "\n",
+      })}\n`,
     ]),
     emitted,
   });
@@ -300,7 +302,7 @@ it("routes a single focused /compact input to the summary caller and commits bef
   const callModel = vi.fn(okCaller);
   await runHeadless({ ...deps, callModel });
   expect(callModel).toHaveBeenCalledTimes(1);
-  const [history, tools] = callModel.mock.calls[0]!;
+  const [history, tools] = callModel.mock.calls[0];
   expect(tools).toEqual([]);
   expect(history.at(-1)).toMatchObject({
     role: "user",
@@ -452,7 +454,7 @@ it("reports a pending batch save and a storage failure without claiming a succes
   }
   expect(progress()[2]).toMatchObject({ phase: "save_finished", checkpoint_failures: 1 });
   expect(progress().at(-1)).toMatchObject({ phase: "finished", checkpoint_failures: 1 });
-  expect(JSON.parse(emitted.at(-1)!)).toMatchObject({ type: "result", is_error: false });
+  expect(JSON.parse(required(emitted.at(-1)))).toMatchObject({ type: "result", is_error: false });
 });
 
 it("passes the remaining query time to the model and skips a retry past the deadline", async () => {
@@ -509,7 +511,7 @@ it("completes when a Stop hook allows within the query deadline", async () => {
       hooks: { runPre: async () => ({}), runPost: async () => ({}), runStop },
     });
     expect(runStop).toHaveBeenCalledOnce();
-    expect(JSON.parse(emitted.at(-1)!)).toMatchObject({ type: "result", is_error: false });
+    expect(JSON.parse(required(emitted.at(-1)))).toMatchObject({ type: "result", is_error: false });
   } finally {
     vi.unstubAllEnvs();
     vi.useRealTimers();
@@ -846,6 +848,13 @@ it.each([
       event_type: "done",
       last_event_at: expect.any(String),
       outcome: "done:stop",
+      output_metrics: {
+        first_text_ms: expect.any(Number),
+        text_bytes: 2,
+        thinking_bytes: 0,
+        tool_calls: 0,
+        output_tokens: 1,
+      },
     });
     expect(partial).toHaveLength(1);
     expect(partial[0].event.delta).toEqual({ type: "text_delta", text: "ok" });
@@ -862,6 +871,42 @@ it.each([
     expect(diagnostics).toEqual([]);
     expect(partial).toEqual([]);
     expect(workerProgress).toEqual([]);
+  }
+});
+
+it("times the first visible text separately from reasoning and later answer chunks", async () => {
+  const emitted: string[] = [];
+  const deps = headlessDeps({
+    argv: ["-p", "hi", "--output-format", "stream-json", "--include-partial-messages"],
+    input: Readable.from([]),
+    emitted,
+  });
+  let elapsed = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  deps.callModel = async function* () {
+    elapsed = 120;
+    yield { type: "thinking", delta: "内部" };
+    yield { type: "text_delta", delta: "" };
+    elapsed = 360;
+    yield { type: "text_delta", delta: "修复" };
+    elapsed = 480;
+    yield { type: "text_delta", delta: "完成" };
+    yield { type: "done", usage: { input_tokens: 10, output_tokens: 8 }, finish_reason: "stop" };
+  };
+  try {
+    await runHeadless(deps);
+    const finished = emitted
+      .map((line) => JSON.parse(line))
+      .find((event) => event.subtype === "model_attempt_finished");
+    expect(finished.output_metrics).toMatchObject({
+      first_text_ms: 360,
+      text_bytes: Buffer.byteLength("修复完成"),
+      thinking_bytes: Buffer.byteLength("内部"),
+      output_tokens: 8,
+    });
+    expect(JSON.stringify(finished)).not.toMatch(/内部|修复|完成/);
+  } finally {
+    clock.mockRestore();
   }
 });
 
@@ -896,7 +941,13 @@ it("records the last model event before a late stream error without treating the
       event_type: "thinking",
       last_event_at: lastEvent.toISOString(),
       outcome: "error",
+      output_metrics: {
+        thinking_bytes: Buffer.byteLength("private thinking textsecond private delta"),
+        text_bytes: 0,
+      },
     });
+    expect(diagnostics.at(-1).output_metrics).not.toHaveProperty("output_tokens");
+    expect(diagnostics.at(-1).output_metrics).not.toHaveProperty("first_text_ms");
     expect(JSON.stringify(diagnostics)).not.toContain("private");
   } finally {
     vi.useRealTimers();
@@ -968,7 +1019,7 @@ it.each([
 it("reports missing provider usage without declaring a zero-cost turn", async () => {
   const emitted: string[] = [];
   const deps = headlessDeps({
-    argv: ["-p", "hi", "--output-format", "stream-json"],
+    argv: ["-p", "hi", "--output-format", "stream-json", "--include-partial-messages"],
     input: Readable.from([]),
     emitted,
   });
@@ -983,6 +1034,10 @@ it("reports missing provider usage without declaring a zero-cost turn", async ()
     };
   };
   await runHeadless(deps);
+  const finished = emitted
+    .map((line) => JSON.parse(line))
+    .find((event) => event.subtype === "model_attempt_finished");
+  expect(finished.output_metrics).not.toHaveProperty("output_tokens");
   expect(JSON.parse(emitted.at(-1) ?? "{}")).toMatchObject({
     type: "result",
     is_error: false,
@@ -1170,7 +1225,7 @@ it("json output mode emits ONE document even with multiple prompts", async () =>
     }),
   );
   expect(emitted.length).toBe(1);
-  const doc = JSON.parse(emitted[0]!);
+  const doc = JSON.parse(emitted[0]);
   expect(Array.isArray(doc)).toBe(true);
   expect(doc).toHaveLength(2);
   expect(doc[0]).toMatchObject({ type: "result", is_error: false });
@@ -1186,7 +1241,7 @@ it("json output mode with a single prompt stays a bare object", async () => {
     }),
   );
   expect(emitted.length).toBe(1);
-  const doc = JSON.parse(emitted[0]!);
+  const doc = JSON.parse(emitted[0]);
   expect(doc).toMatchObject({ type: "result", is_error: false, result: "ok" });
 });
 
@@ -1271,4 +1326,33 @@ describe("headlessInputs — text stdin with a -p prompt (review fix)", () => {
     expect(await inputs.next()).toEqual({ value: expected, done: false });
     expect((await inputs.next()).done).toBe(true);
   });
+});
+
+it("reports the configured environment ceiling when no explicit cap was supplied", async () => {
+  vi.stubEnv("CCR_MAX_TURNS", "1");
+  try {
+    const emitted: string[] = [];
+    const deps = headlessDeps({
+      argv: ["-p", "hi", "--output-format", "json"],
+      emitted,
+      input: Readable.from([]),
+    });
+    const callModel = vi.fn(okCaller);
+    await runHeadless({
+      ...deps,
+      callModel,
+      hooks: {
+        runPre: async () => ({}),
+        runPost: async () => ({}),
+        runStop: vi.fn().mockResolvedValueOnce({ blockingError: "continue" }).mockResolvedValue({}),
+      },
+    });
+    expect(callModel).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(emitted.join(""))).toMatchObject({
+      is_error: true,
+      subtype: "error_max_turns",
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

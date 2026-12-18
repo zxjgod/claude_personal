@@ -142,6 +142,7 @@ export function applyProfile(modelConfig: ModelConfig, profile: ProviderProfile)
   const resolved = resolveProviderConfig({
     provider,
     apiKey: profile.apiKey ?? modelConfig.apiKey,
+    getSessionId: modelConfig.getSessionId,
     model: profile.model,
     // Keep the current baseURL unless the profile overrides it — a model-only
     // profile must not snap back to the provider's default endpoint.
@@ -195,6 +196,7 @@ export function resolveFastModelConfig(modelConfig: ModelConfig): ModelConfig | 
     apiKey,
     model,
     baseURL: process.env.CCR_FAST_MODEL_BASE_URL?.trim() || undefined,
+    getSessionId: modelConfig.getSessionId,
     maxTokens: modelConfig.maxTokens,
     temperature: modelConfig.temperature,
     // options deliberately NOT inherited: gateway routing belongs to the

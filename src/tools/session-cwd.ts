@@ -54,7 +54,7 @@ export function parseCdTarget(command: string): string | undefined {
   if (/[;&|<>]/.test(trimmed)) return undefined;
   const match = /^cd\s+(.+)$/i.exec(trimmed);
   if (!match) return undefined;
-  let target = match[1]!.trim();
+  let target = match[1].trim();
   if (
     target.length >= 2 &&
     ((target.startsWith('"') && target.endsWith('"')) ||

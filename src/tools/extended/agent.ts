@@ -481,13 +481,13 @@ export const AgentTool: Tool = buildTool({
           (context.interactiveSubagents &&
             forkDepth === 0 &&
             process.env.CLAUDE_CODE_FORK_SUBAGENT !== "0")));
-    const runRecord = isFork
+    const runRecord = !subagentType
       ? undefined
       : (resumeRecord ??
         createRun(
           context.workspaceRoot,
           context.sessionId,
-          subagentType!.name,
+          subagentType.name,
           input.description || "Sub-agent task",
           input.prompt,
         ));
@@ -665,16 +665,18 @@ export const AgentTool: Tool = buildTool({
         let systemPrompt: string;
         let tools: Tool[];
 
-        if (isFork) {
-          systemPrompt = context.parentSystemPrompt!;
+        if (!subagentType) {
+          if (!isFork || !context.parentSystemPrompt)
+            throw new Error("Missing parent system prompt for fork");
+          systemPrompt = context.parentSystemPrompt;
           tools = context.getParentTools?.() ?? availableTools;
         } else {
           const rolePrompt = buildSubagentSystemPrompt(
-            subagentType!,
+            subagentType,
             [
-              subagentType!.systemPrompt,
+              subagentType.systemPrompt,
               "",
-              await preloadAgentSkills(subagentType!, effectiveWorkspaceRoot, context.askUser),
+              await preloadAgentSkills(subagentType, effectiveWorkspaceRoot, context.askUser),
               ...(agentHooks.note ? ["", agentHooks.note] : []),
             ].join("\n"),
             { workspaceRoot: effectiveWorkspaceRoot },
@@ -687,7 +689,7 @@ export const AgentTool: Tool = buildTool({
           ]);
           tools = delegatedTools(
             [
-              ...resolveSubagentTools(subagentType!, availableTools),
+              ...resolveSubagentTools(subagentType, availableTools),
               ...(agentMcpHandle?.tools ?? []),
             ],
             {
@@ -814,9 +816,9 @@ export const AgentTool: Tool = buildTool({
               jobScopeKey: `subagent:${agentId}`,
               subagentExecution: scheduled.run,
               subagentFork: isFork ? true : undefined,
-              allowedSubagentTypes: isFork
+              allowedSubagentTypes: !subagentType
                 ? context.allowedSubagentTypes
-                : allowedSubagentTypes(subagentType!),
+                : allowedSubagentTypes(subagentType),
               modelConfig,
               // Worktree isolation moves the worker's cwd.
               workspaceRoot: effectiveWorkspaceRoot,

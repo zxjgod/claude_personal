@@ -10,6 +10,7 @@ import { collectToolResultArchives } from "../context-pipeline.js";
 import { PersistenceManager } from "../persistence.js";
 import { query, type SDKMessage, type SDKPrompt } from "../sdk.js";
 import type { ContentBlock, Message, ToolResultMessage } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 it("stops an already resumed CLI after another process rewinds its conversation", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-rewind-"));
@@ -390,11 +391,11 @@ it("recovers completed tool results when another CLI compacts the in-progress ba
 it("recovers a single oversized tool batch and reads its exact original result", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-sdk-tool-archive-"));
   const source = path.join(root, "source.txt");
-  const required = "checkpoint from the middle of the original output";
+  const checkpointText = "checkpoint from the middle of the original output";
   fs.writeFileSync(
     source,
     Array.from({ length: 200 }, (_, index) =>
-      index === 99 ? required : `record ${index} ${"details ".repeat(18)}`,
+      index === 99 ? checkpointText : `record ${index} ${"details ".repeat(18)}`,
     ).join("\n"),
   );
   let fullOriginal = "";
@@ -479,7 +480,7 @@ it("recovers a single oversized tool batch and reads its exact original result",
             ? compactSummary
             : compacting
               ? "history compacted"
-              : recovered?.role === "tool" && recovered.content.includes(required)
+              : recovered?.role === "tool" && recovered.content.includes(checkpointText)
                 ? "original output recovered"
                 : "original output unavailable",
         };
@@ -512,14 +513,14 @@ it("recovers a single oversized tool batch and reads its exact original result",
     }))
       if (message.type === "result") results.push(message);
     expect(results).toEqual([expect.objectContaining({ is_error: false, result: expected })]);
-    return results[0]!.session_id!;
+    return required(results[0].session_id);
   }
   try {
     const sessionId = await run("Find the checkpoint in the source file");
     expect(await run("Check the stored result", sessionId)).toBe(sessionId);
     expect(overflow).toBe(2);
     expect(archives).toEqual([expect.any(String), archives[0]]);
-    expect(fs.readFileSync(archives[0]!, "utf8")).toBe(fullOriginal);
+    expect(fs.readFileSync(archives[0], "utf8")).toBe(fullOriginal);
     expect(fs.readFileSync(source, "utf8")).toBe("source changed after the read\n");
     const saved = await new PersistenceManager(root).load(sessionId);
     expect(saved?.messages).toContainEqual(
@@ -669,7 +670,7 @@ it("recovers exact character pages of a long archived line in a new CLI process"
     const prior = saved?.messages.find((m) => m.role === "tool" && m.tool_call_id === "previous-0");
     expect(prior).toMatchObject({ content: expect.stringContaining("[evicted:") });
     expect(observedArchive).toEqual(expect.any(String));
-    expect(fs.readFileSync(observedArchive!, "utf8")).toBe(original);
+    expect(fs.readFileSync(required(observedArchive), "utf8")).toBe(original);
     observedArchive = undefined;
     resume = true;
     await run("Read the previous exact diagnostic", "exact diagnostic recovered");

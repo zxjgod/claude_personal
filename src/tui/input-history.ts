@@ -30,7 +30,7 @@ function historyDir(workspaceRoot: string): string {
 function historyFile(workspaceRoot: string): string {
   let h = 0;
   for (const ch of workspaceRoot) {
-    h = (Math.imul(h, 31) + ch.codePointAt(0)!) | 0;
+    h = (Math.imul(h, 31) + (ch.codePointAt(0) ?? 0)) | 0;
   }
   return path.join(historyDir(workspaceRoot), `${(h >>> 0).toString(36)}.jsonl`);
 }
@@ -84,7 +84,7 @@ function readLastEntry(file: string): string | null {
     // line may be truncated by the 8KB window — a parse failure there just
     // ends the scan.)
     for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]!.trim();
+      const line = lines[i].trim();
       if (!line) continue;
       try {
         const entry = JSON.parse(line) as { v?: unknown };

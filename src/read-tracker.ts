@@ -93,10 +93,7 @@ export function markRead(
   readState.set(key(sessionId, resolvedPath), { mtimeMs, ...extra });
 }
 
-export interface ReadCheck {
-  ok: boolean;
-  reason?: string;
-}
+export type ReadCheck = { ok: true; reason?: never } | { ok: false; reason: string };
 
 /**
  * Verify a file may be edited: it must have been read this session, its

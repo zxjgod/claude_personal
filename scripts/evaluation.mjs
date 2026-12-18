@@ -30,6 +30,9 @@ import {
   loadPinnedUpstream,
   writePinnedUpstream,
 } from "./evaluation-upstream.mjs";
+import { createRepositoryToolGuard } from "./repository-tool-scope.mjs";
+
+export const EVALUATOR_VERSION = 25;
 
 const require = createRequire(import.meta.url);
 const authoredPaths = [".", ":(exclude).claude", ":(exclude,top).ccr/tool-results"];
@@ -57,22 +60,10 @@ export function externalCommandEnvironment(command, config = {}) {
 }
 
 function removeFixtureDirectory(path) {
-  try {
-    rmSync(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
-    return;
-  } catch (failure) {
-    if (process.platform !== "win32") throw failure;
-    try {
-      execFileSync("cmd.exe", ["/d", "/c", "rmdir", "/s", "/q", path], {
-        stdio: "pipe",
-        timeout: 5000,
-        windowsHide: true,
-      });
-      return;
-    } catch (fallback) {
-      throw new Error(`${String(failure)}; native cleanup also failed: ${String(fallback)}`);
-    }
-  }
+  // Only remove this run's direct mkdtemp child, never a caller-supplied workspace.
+  if (dirname(resolve(path)) !== resolve(tmpdir()) || !/^ccr-eval-[\w-]+$/.test(basename(path)))
+    throw new Error("Invalid temporary evaluation directory");
+  rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
 
 function inside(root, path) {
@@ -201,6 +192,9 @@ function capturePatch(cwd, initialTree, env) {
     [
       "diff",
       "--binary",
+      "--no-color",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       "--no-ext-diff",
       "--no-textconv",
       "--find-renames",
@@ -580,6 +574,13 @@ function createCompletionReviewAudit(review, cwd, spec) {
       );
     },
   };
+}
+
+// Keep machine-readable verifier causes separate from stderr and Git setup errors.
+function verifierFailure(failure) {
+  if (failure?.code === "ETIMEDOUT") return { verifier_timed_out: true };
+  if (Number.isInteger(failure?.status)) return { verifier_exit_code: failure.status };
+  return {};
 }
 
 function errorDetails(failure) {
@@ -1037,7 +1038,10 @@ export async function runEvaluation(suite, options) {
       const started = Date.now();
       const temporary = fixture ? mkdtempSync(join(tmpdir(), "ccr-eval-")) : undefined;
       let cwd = temporary ? join(temporary, "workspace") : resolve(entry.cwd ?? ".");
-      const gitEnv = upstream || repositories ? evaluationGitEnvironment() : undefined;
+      // An ambient Git index, ignore file or diff format can change the patch
+      // for an otherwise identical isolated fixture. Use the same environment
+      // for capture and replay as for an offline audit of a recorded patch.
+      const gitEnv = fixture ? evaluationGitEnvironment() : undefined;
       let multiRepo;
       let repositoryPatches;
       let final;
@@ -1433,6 +1437,23 @@ export async function runEvaluation(suite, options) {
               if (attemptFinished) {
                 attempt.ended_at = at;
                 attempt.outcome = event.outcome ?? null;
+                // Older CLIs omit these counters. Never copy arbitrary payloads
+                // from a custom SDK or CLI into the attempt record.
+                const metrics = {};
+                for (const key of [
+                  "output_tokens",
+                  "first_text_ms",
+                  "text_bytes",
+                  "thinking_bytes",
+                  "tool_calls",
+                  "tool_input_bytes",
+                  "edit_old_bytes",
+                  "incomplete_tool_input_bytes",
+                ]) {
+                  const value = event.output_metrics?.[key];
+                  if (Number.isSafeInteger(value) && value >= 0) metrics[key] = value;
+                }
+                if (Object.keys(metrics).length) attempt.output_metrics = metrics;
               }
             }
             if (typeof event.text_delta === "string" && event.text_delta) {
@@ -1491,11 +1512,24 @@ export async function runEvaluation(suite, options) {
             }
           };
           let processFailure;
+          let toolScopeFailure;
           let interruptionRequested = false;
           final = undefined;
           try {
             const activeQuery = options.query({
               prompt,
+              // A catalog relay checks the entire response before forwarding it.
+              // Keep the callback local to the query, outside the SDK request.
+              ...(suite.version === "repository-tasks-v3" &&
+                fixture && {
+                  checkToolBatch: createRepositoryToolGuard((detail) => {
+                    queryRecord.tool_scope_rejection = detail;
+                    const { gate, reason, phase, request, call_index, tool } = detail;
+                    toolScopeFailure = new Error(
+                      `${gate} [${reason}] ${phase}, request ${request ?? "?"}, call ${call_index} (${tool})`,
+                    );
+                  }),
+                }),
               options: {
                 ...(resume && { resume }),
                 cwd,
@@ -1564,6 +1598,7 @@ export async function runEvaluation(suite, options) {
                   hook_event: message.hook_event,
                   event_type: message.event_type ?? streamEvent?.type,
                   event_count: message.event_count,
+                  output_metrics: message.output_metrics,
                   last_event_at: message.last_event_at,
                   attempt: message.attempt,
                   provider: message.provider,
@@ -1705,6 +1740,7 @@ export async function runEvaluation(suite, options) {
                 processFailure ? { cause: new Error(processFailure) } : undefined,
               );
             }
+            if (toolScopeFailure) throw toolScopeFailure;
             if (processFailure && !officialInterruption) throw new Error(processFailure);
             if (!final) throw new Error("no result frame — the CLI exited without reporting");
             const expectedInterruption =
@@ -1779,8 +1815,11 @@ export async function runEvaluation(suite, options) {
                   : Date.now() >= queryDeadline
                     ? "query_phase"
                     : "external";
-            queryRecord.error = errorDetails(failure);
-            throw failure;
+            // A relay may close the transport or throw after refusing the batch.
+            // Prefer the allowlisted diagnostic over its raw exception text.
+            const queryFailure = toolScopeFailure ?? failure;
+            queryRecord.error = errorDetails(queryFailure);
+            throw queryFailure;
           } finally {
             reviewAudit?.capture();
             queryRecord.ended_at = new Date().toISOString();
@@ -1838,7 +1877,11 @@ export async function runEvaluation(suite, options) {
               const answer = join(temporary, "answer.json");
               const verifierRoot = verifierRoots.get(assertion) ?? fixture;
               const verifierPath = inside(verifierRoot, assertion.path);
-              const verifierEnv = { ...(gitEnv ?? process.env), ...toolchainEnv };
+              // The basic coding verifiers import the model's edits. They need
+              // read access to the candidate and fixture, but no provider credentials.
+              const verifierEnv = options.restrictVerifier
+                ? { ...(process.platform === "win32" && { SystemRoot: process.env.SystemRoot }) }
+                : { ...(gitEnv ?? process.env), ...toolchainEnv };
               const verify = (workspace, phase) => {
                 writeFileSync(
                   answer,
@@ -1853,13 +1896,23 @@ export async function runEvaluation(suite, options) {
                     ...(entry.resumePrompt && { evaluation_queries: queries }),
                   }),
                 );
-                execFileSync(process.execPath, [verifierPath, workspace, answer, phase], {
-                  cwd: verifierRoot,
-                  timeout: assertion.timeoutMs ?? 5000,
-                  windowsHide: true,
-                  stdio: "pipe",
-                  env: verifierEnv,
-                });
+                const permissions = options.restrictVerifier
+                  ? [
+                      "--permission",
+                      ...[verifierRoot, workspace, answer].map((p) => `--allow-fs-read=${p}`),
+                    ]
+                  : [];
+                execFileSync(
+                  process.execPath,
+                  [...permissions, verifierPath, workspace, answer, phase],
+                  {
+                    cwd: verifierRoot,
+                    timeout: assertion.timeoutMs ?? 5000,
+                    windowsHide: true,
+                    stdio: "pipe",
+                    env: verifierEnv,
+                  },
+                );
               };
               verify(cwd, "workspace");
               if (patchReplay) replayChecks.push({ index: assertions.length, verify });
@@ -1872,6 +1925,7 @@ export async function runEvaluation(suite, options) {
               passed: false,
               phase: "workspace",
               workspace_passed: false,
+              ...(assertion.type === "verifier" && verifierFailure(failure)),
               error: String(failure),
             });
           }
@@ -1893,7 +1947,7 @@ export async function runEvaluation(suite, options) {
                 prepareFixture(fixture, replayRoot, initialEdits, upstream, gitEnv);
               else {
                 copyFixtureWorkspace(join(fixture, "workspace"), replayRoot);
-                initializeGit(replayRoot);
+                initializeGit(replayRoot, gitEnv);
               }
               applyCandidatePatch(replayRoot, patch, gitEnv);
               replay = replayRoot;
@@ -1912,6 +1966,7 @@ export async function runEvaluation(suite, options) {
                 passed: false,
                 phase: "patch-replay",
                 workspace_passed: true,
+                ...(replay ? verifierFailure(failure) : { replay_setup_failed: true }),
                 error: String(failure),
               };
             }
@@ -2013,7 +2068,7 @@ export async function runEvaluation(suite, options) {
   }
   return {
     date: new Date().toISOString(),
-    evaluator_version: 24,
+    evaluator_version: EVALUATOR_VERSION,
     patch_scope:
       "workspace tracked and unignored new files, excluding .claude runtime and .ccr/tool-results archives",
     suite_version: suite.version ?? "unversioned",

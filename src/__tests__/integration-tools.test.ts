@@ -297,14 +297,14 @@ describe("Scheduling flow", () => {
     await ScheduleCronTool.call({ cron: "0 9 * * 1-5", prompt: "weekday nine" }, ctx());
     const jobs = listScheduledJobs();
     expect(jobs).toHaveLength(2);
-    const byId = getScheduledJob(jobs[0]!.id);
+    const byId = getScheduledJob(jobs[0].id);
     expect(byId).toBeDefined();
     expect(jobs.map((j) => j.prompt).sort()).toEqual(["five", "weekday nine"]);
   });
 
   it("removes a job by id and reports whether it existed", async () => {
     await ScheduleCronTool.call({ cron: "*/5 * * * *", prompt: "x" }, ctx());
-    const id = listScheduledJobs()[0]!.id;
+    const id = listScheduledJobs()[0].id;
     expect(removeScheduledJob(id)).toBe(true);
     expect(listScheduledJobs()).toHaveLength(0);
     // Removing again is a no-op false.
@@ -316,7 +316,7 @@ describe("Scheduling flow", () => {
       { cron: "30 14 28 2 *", prompt: "one shot", recurring: false, durable: true },
       ctx(),
     );
-    const job = listScheduledJobs()[0]!;
+    const job = listScheduledJobs()[0];
     expect(job.recurring).toBe(false);
     expect(job.durable).toBe(true);
     expect(job.cron).toBe("30 14 28 2 *");
@@ -336,9 +336,9 @@ describe("Scheduling flow", () => {
     expect(r.content).toContain("200s");
     const jobs = listScheduledJobs();
     expect(jobs).toHaveLength(1);
-    expect(jobs[0]!.recurring).toBe(false);
-    expect(jobs[0]!.cron).toBe("+200");
-    expect(jobs[0]!.prompt).toBe("re-check CI");
+    expect(jobs[0].recurring).toBe(false);
+    expect(jobs[0].cron).toBe("+200");
+    expect(jobs[0].prompt).toBe("re-check CI");
   });
 
   it("Sleep without a prompt registers no job and clamps the delay", async () => {

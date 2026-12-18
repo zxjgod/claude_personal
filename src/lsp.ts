@@ -14,7 +14,7 @@
 // tsserver process per workspace, with a teardown hook for the CLI.
 // ============================================================
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
@@ -83,7 +83,7 @@ interface TsDiagnostic {
  * syntacticDiagnosticsSync / semanticDiagnosticsSync requests.
  */
 export class LspClient {
-  private proc: ChildProcess | null = null;
+  private proc: ChildProcessWithoutNullStreams | null = null;
   private nextSeq = 1;
   private pending = new Map<number, PendingRequest>();
   private buffer = "";
@@ -154,8 +154,8 @@ export class LspClient {
         this.pending.clear();
       });
 
-      this.proc.stdout!.setEncoding("utf-8");
-      this.proc.stdout!.on("data", (chunk: string) => {
+      child.stdout.setEncoding("utf-8");
+      child.stdout.on("data", (chunk: string) => {
         if (this.proc === child) this.onData(chunk);
       });
 
@@ -231,7 +231,7 @@ export class LspClient {
       hover: "quickinfo",
       symbols: "navtree",
     };
-    return this.request(commands[operation]!, { file: resolution.path, line, offset: column });
+    return this.request(commands[operation], { file: resolution.path, line, offset: column });
   }
 
   /**
@@ -415,7 +415,7 @@ export class LspClient {
       this.buffer = this.buffer.slice(headerEnd + 4);
       return null;
     }
-    const len = parseInt(m[1]!, 10);
+    const len = parseInt(m[1], 10);
     const bodyStart = headerEnd + 4;
     if (Buffer.byteLength(this.buffer, "utf-8") < bodyStart + len) return null;
     // Slice by byte length, not character length, to handle multibyte.
@@ -597,7 +597,7 @@ function pickProjectAnchor(root: string, walked: string[]): string {
     const anchor = anchorFromConfig(path.join(root, name), root);
     if (anchor) return anchor;
   }
-  return walked[0]!;
+  return walked[0];
 }
 
 function anchorFromConfig(cfgPath: string, root: string): string | null {
@@ -724,7 +724,7 @@ function toDiagnostic(filePath: string, d: TsDiagnostic): Diagnostic {
     line: start.line,
     column: start.offset,
     severity: category === "warning" ? "warning" : "error",
-    code: "TS" + (d.code ?? 0),
+    code: `TS${d.code ?? 0}`,
     message: d.text ?? "diagnostic",
   };
 }

@@ -91,7 +91,7 @@ interface Notebook {
 function toSourceLines(source: string): string[] {
   if (source === "") return [];
   const parts = source.split("\n");
-  return parts.map((line, i) => (i < parts.length - 1 ? line + "\n" : line));
+  return parts.map((line, i) => (i < parts.length - 1 ? `${line}\n` : line));
 }
 
 /**
@@ -155,7 +155,7 @@ export const NotebookEditTool: Tool = buildTool({
       return withCheckpointedFileEdit(context, filePath, (write): ToolResult => {
         const statBefore = statMtimeMs(filePath);
         const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
-        if (!gate.ok) return { content: "", error: gate.reason! };
+        if (!gate.ok) return { content: "", error: gate.reason };
 
         const raw = fs.readFileSync(filePath, "utf-8");
         let nb: Notebook;
@@ -243,7 +243,7 @@ export const NotebookEditTool: Tool = buildTool({
           }
         }
 
-        const out = JSON.stringify(nb, null, 1) + "\n";
+        const out = `${JSON.stringify(nb, null, 1)}\n`;
         write(out);
 
         const rel = relForDisplay(filePath, context.workspaceRoot);
@@ -538,6 +538,8 @@ export function createMcpResourceTools(provider: MCPResourceProvider): Tool[] {
 
   const promptTools: Tool[] = [];
   if (provider.listPrompts && provider.getPrompt) {
+    const list = provider.listPrompts.bind(provider);
+    const render = provider.getPrompt.bind(provider);
     const listPrompts = buildTool({
       name: "mcp_list_prompts",
       description: "List prompts exposed by connected MCP servers",
@@ -547,7 +549,7 @@ export function createMcpResourceTools(provider: MCPResourceProvider): Tool[] {
       isReadOnly: true,
       isConcurrencySafe: true,
       async call(): Promise<ToolResult> {
-        const prompts = await provider.listPrompts!();
+        const prompts = await list();
         return {
           content: prompts.length
             ? prompts
@@ -568,7 +570,7 @@ export function createMcpResourceTools(provider: MCPResourceProvider): Tool[] {
       isReadOnly: true,
       isConcurrencySafe: true,
       async call(input): Promise<ToolResult> {
-        const text = await provider.getPrompt!(input.name, input.arguments);
+        const text = await render(input.name, input.arguments);
         return text === null
           ? { content: "", error: `MCP prompt not found: ${input.name}` }
           : { content: text };

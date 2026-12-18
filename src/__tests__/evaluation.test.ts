@@ -1317,7 +1317,7 @@ it.each([
     expect(settingsPaths[0]).toBe(settingsPaths[1]);
     expect(report.cases[0].shell_enforcement).toBe("official-pretool-hook-v1+trace-audit-v1");
   }
-  expect(report.evaluator_version).toBe(24);
+  expect(report.evaluator_version).toBe(25);
   expect(report.cases[0].queries).toEqual([
     expect.objectContaining({
       session_id: "fixture-session",
@@ -1685,6 +1685,7 @@ it.each([
             session_id: message.session_id,
             event_type: message.event_type ?? message.event?.type,
             event_count: message.event_count,
+            output_metrics: message.output_metrics,
             last_event_at: message.last_event_at,
             attempt: message.attempt,
             provider: message.provider,
@@ -1802,6 +1803,14 @@ it.each([
                   subtype: "model_attempt_finished",
                   attempt: 1,
                   event_count: lastEventAt ? 2 : 0,
+                  output_metrics: lastEventAt
+                    ? {
+                        thinking_bytes: 15,
+                        output_tokens: -1,
+                        tool_input_bytes: "9",
+                        text: "private",
+                      }
+                    : undefined,
                   event_type: lastEventAt ? "thinking" : undefined,
                   last_event_at: lastEventAt,
                   outcome: "aborted",
@@ -1891,6 +1900,7 @@ it.each([
       ],
     });
     const [attempt] = second.model_attempts;
+    expect(attempt.output_metrics).toEqual({ thinking_bytes: 15 });
     expect(second.last_model_activity_at).toBe(attempt.last_activity_at);
     expect(Date.parse(attempt.ended_at) - Date.parse(attempt.last_activity_at)).toBeGreaterThan(20);
   } else {
@@ -2134,6 +2144,7 @@ it("bounds verifier execution and refuses assertion paths outside the workspace"
   );
   expect(report.passed).toBe(0);
   expect(report.cases[0].assertions[0].error).toMatch(/ETIMEDOUT/);
+  expect(report.cases[0].assertions[0].verifier_timed_out).toBe(true);
   expect(report.cases[0].assertions[1].error).toContain("Path escapes workspace");
 });
 

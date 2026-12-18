@@ -26,8 +26,7 @@ export function parseFrontmatter(raw: string): ParsedFrontmatter {
   const m = text.match(/^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*\r?\n?([\s\S]*)$/);
   if (!m) return { frontmatter: {}, body: text.trim() };
   const document = parseDocument(m[1] ?? "", { uniqueKeys: true });
-  if (document.errors.length)
-    throw new Error(`Invalid frontmatter: ${document.errors[0]!.message}`);
+  if (document.errors.length) throw new Error(`Invalid frontmatter: ${document.errors[0].message}`);
   const value: unknown = document.toJS({ maxAliasCount: 0 });
   const frontmatter =
     value && typeof value === "object" && !Array.isArray(value)

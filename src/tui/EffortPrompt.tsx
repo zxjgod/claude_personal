@@ -24,7 +24,7 @@ export function EffortPrompt({ overlay }: { overlay: Extract<Overlay, { kind: "e
   // the tier the arrows actually moved to, not the render-time selection.
   const idxRef = useRef(idx);
 
-  const active = ORDER[idx]!;
+  const active = ORDER[idx];
   const reducedMotion = isReducedMotion();
   const animated =
     !reducedMotion && (active === "xhigh" || active === "max" || active === "ultracode");

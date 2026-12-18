@@ -127,7 +127,7 @@ describe("line REPL command lifecycle", () => {
       },
       askUser: async () => false,
       askUserQuestion: async () => null,
-      readInput: async () => (inputs.length > 0 ? inputs.shift()! : null),
+      readInput: async () => inputs.shift() ?? null,
       closeInput: () => {},
       injectInput: () => {},
       getPendingPromptCount: () => 0,
@@ -170,7 +170,7 @@ describe("line REPL command lifecycle", () => {
       await started;
       const turnListeners = process.listeners("SIGINT").filter((fn) => !idleListeners.includes(fn));
       expect(turnListeners).toHaveLength(1);
-      turnListeners[0]!("SIGINT");
+      turnListeners[0]("SIGINT");
       await repl;
 
       expect(localAborted).toBe(true);

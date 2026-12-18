@@ -19,6 +19,7 @@ import { resetChangeTracker } from "../change-tracker.js";
 import { SessionMemory } from "../session-memory.js";
 import { buildTool } from "../tools/registry.js";
 import type { Message, ModelCaller, ModelConfig, StreamEvent, Tool } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 // ============================================================================
 // Test Fixtures
@@ -258,9 +259,9 @@ describe("Session lifecycle", () => {
       await sessionStore.save(sessionId, messages);
 
       // Resume in a new session
-      const resumed = await sessionStore.load(sessionId);
+      const resumed = required(await sessionStore.load(sessionId));
       expect(resumed).not.toBeNull();
-      expect(resumed!.messages.length).toBeGreaterThan(1);
+      expect(resumed.messages.length).toBeGreaterThan(1);
 
       // Continue the resumed session
       const caller2 = makeMockCaller([
@@ -270,9 +271,9 @@ describe("Session lifecycle", () => {
         ],
       ]);
 
-      resumed!.messages.push({ role: "user", content: [{ type: "text", text: "Second turn" }] });
+      resumed.messages.push({ role: "user", content: [{ type: "text", text: "Second turn" }] });
 
-      for await (const _ of agentLoop(resumed!.messages, [], caller2, testConfig, {
+      for await (const _ of agentLoop(resumed.messages, [], caller2, testConfig, {
         systemPrompt: "You are helpful.",
         maxTurns: 5,
         speculation: false,
@@ -281,7 +282,7 @@ describe("Session lifecycle", () => {
       }
 
       // Session continued successfully
-      const assistantMsgs = resumed!.messages.filter((m) => m.role === "assistant");
+      const assistantMsgs = resumed.messages.filter((m) => m.role === "assistant");
       expect(assistantMsgs.length).toBe(2);
     });
 
@@ -337,10 +338,10 @@ describe("Session lifecycle", () => {
 
       // Save and restore
       await sessionStore.save(sessionId, messages);
-      const restored = await sessionStore.load(sessionId);
+      const restored = required(await sessionStore.load(sessionId));
 
       // Tool results preserved
-      const restoredToolResults = restored!.messages.filter((m) => m.role === "tool");
+      const restoredToolResults = restored.messages.filter((m) => m.role === "tool");
       expect(restoredToolResults.length).toBe(1);
       expect(restoredToolResults[0].content).toContain("42");
     });

@@ -28,6 +28,7 @@ import {
 } from "../subagents.js";
 import { ReadTool, ResearchReadTool } from "../tools/core/read.js";
 import type { Message, ModelConfig, Tool } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 function fakeTool(name: string): Tool {
   return {
@@ -53,14 +54,14 @@ describe("subagent registry", () => {
   });
 
   it("code-reviewer is read-only (no write/edit/bash)", () => {
-    const type = getSubagentType("code-reviewer")!;
+    const type = required(getSubagentType("code-reviewer"));
     expect(type.toolNames).not.toContain("write");
     expect(type.toolNames).not.toContain("edit");
     expect(type.toolNames).not.toContain("bash");
   });
 
   it('general inherits everything like official general-purpose (tools ["*"])', () => {
-    const type = getSubagentType("general")!;
+    const type = required(getSubagentType("general"));
     expect(type.inheritTools).toBe(true);
     expect(type.disallowedTools ?? []).toEqual([]);
     const available = [fakeTool("write"), fakeTool("edit"), fakeTool("bash")];
@@ -72,7 +73,7 @@ describe("subagent registry", () => {
   });
 
   it("code-explorer (denylist, like official Explore) drops write/edit/spawn, keeps the rest", () => {
-    const type = getSubagentType("code-explorer")!;
+    const type = required(getSubagentType("code-explorer"));
     const available = [
       fakeTool("read"),
       fakeTool("grep"),
@@ -114,7 +115,7 @@ describe("subagent registry", () => {
       fakeTool("mcp__db__query"),
       fakeTool("write"), // not declared → excluded
     ];
-    const resolved = resolveSubagentTools(getSubagentType("mcp-worker")!, available);
+    const resolved = resolveSubagentTools(required(getSubagentType("mcp-worker")), available);
     expect(resolved.map((t) => t.name).sort()).toEqual([
       "mcp__db__query",
       "mcp__github__create_issue",
@@ -134,7 +135,7 @@ describe("subagent registry", () => {
       fakeTool("mcp__github__list_prs"),
       fakeTool("mcp__db__query"),
     ];
-    const resolved = resolveSubagentTools(getSubagentType("gh-worker")!, available);
+    const resolved = resolveSubagentTools(required(getSubagentType("gh-worker")), available);
     expect(resolved.map((t) => t.name).sort()).toEqual([
       "mcp__github__create_issue",
       "mcp__github__list_prs",
@@ -148,7 +149,9 @@ describe("subagent registry", () => {
       toolNames: ["mcp__*"],
       systemPrompt: "Empty.",
     });
-    expect(resolveSubagentTools(getSubagentType("mcp-none")!, [fakeTool("read")])).toEqual([]);
+    expect(resolveSubagentTools(required(getSubagentType("mcp-none")), [fakeTool("read")])).toEqual(
+      [],
+    );
   });
 
   it("supports registering a custom type", () => {
@@ -159,7 +162,7 @@ describe("subagent registry", () => {
       systemPrompt: "You run tests.",
     });
     expect(listSubagentNames()).toContain("tester");
-    expect(getSubagentType("tester")!.toolNames).toEqual(["bash"]);
+    expect(required(getSubagentType("tester")).toolNames).toEqual(["bash"]);
   });
 
   it("returns undefined for unknown types", () => {
@@ -241,9 +244,9 @@ describe("enhanceSystemPromptWithEnvDetails (M34)", () => {
 describe("listSubagentSelectionHints (M34)", () => {
   it("exposes a whenToUse hint per built-in type", () => {
     const hints = listSubagentSelectionHints();
-    const explorer = hints.find((h) => h.name === "code-explorer");
+    const explorer = required(hints.find((h) => h.name === "code-explorer"));
     expect(explorer).toBeDefined();
-    expect(explorer!.whenToUse.length).toBeGreaterThan(0);
+    expect(explorer.whenToUse.length).toBeGreaterThan(0);
   });
 });
 

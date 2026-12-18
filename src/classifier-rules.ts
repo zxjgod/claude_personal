@@ -101,7 +101,7 @@ export function parseClassifierRules(json: string | undefined): Partial<Classifi
   try {
     const parsed = JSON.parse(json) as Record<string, unknown>;
     const pick = (k: string): string[] | undefined =>
-      Array.isArray(parsed[k]) && parsed[k]!.every((x) => typeof x === "string")
+      Array.isArray(parsed[k]) && parsed[k].every((x) => typeof x === "string")
         ? (parsed[k] as string[])
         : undefined;
     return { allow: pick("allow"), soft_deny: pick("soft_deny"), environment: pick("environment") };

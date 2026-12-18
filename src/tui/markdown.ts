@@ -155,11 +155,11 @@ function renderTable(token: Tokens.Table): string {
     columnWidths = idealWidths;
   } else if (totalMin <= availableWidth) {
     const extraSpace = availableWidth - totalMin;
-    const overflows = idealWidths.map((ideal, i) => ideal - minWidths[i]!);
+    const overflows = idealWidths.map((ideal, i) => ideal - minWidths[i]);
     const totalOverflow = overflows.reduce((s, o) => s + o, 0);
     columnWidths = minWidths.map((min, i) => {
       if (totalOverflow === 0) return min;
-      return min + Math.floor((overflows[i]! / totalOverflow) * extraSpace);
+      return min + Math.floor((overflows[i] / totalOverflow) * extraSpace);
     });
   } else {
     const scale = availableWidth / totalMin;
@@ -168,7 +168,7 @@ function renderTable(token: Tokens.Table): string {
 
   const rowLines = (cells: Array<{ tokens?: Token[] }>, isHeader: boolean): string[] => {
     const cellLines = cells.map((cell, col) =>
-      wrapText(formatCell(cell.tokens), columnWidths[col]!),
+      wrapText(formatCell(cell.tokens), columnWidths[col]),
     );
     const maxLines = Math.max(...cellLines.map((l) => l.length), 1);
     const offsets = cellLines.map((l) => Math.floor((maxLines - l.length) / 2));
@@ -181,11 +181,11 @@ function renderTable(token: Tokens.Table): string {
       // column than borderLine's ┐/┤/┘ and leaving the table misaligned.
       for (let col = 0; col < numCols; col++) {
         const lines = cellLines[col] ?? [""];
-        const idx = lineIdx - offsets[col]!;
-        let cellText = idx >= 0 && idx < lines.length ? lines[idx]! : "";
+        const idx = lineIdx - offsets[col];
+        let cellText = idx >= 0 && idx < lines.length ? lines[idx] : "";
         const align = isHeader ? "center" : (token.align?.[col] ?? "left");
         if (isHeader) cellText = chalk.hex(palette.text).bold(cellText);
-        line += " " + padAligned(cellText, visualWidth(cellText), columnWidths[col]!, align) + " │";
+        line += ` ${padAligned(cellText, visualWidth(cellText), columnWidths[col], align)} │`;
       }
       result.push(line);
     }
@@ -210,11 +210,11 @@ function renderTable(token: Tokens.Table): string {
   const maxRowLines = (() => {
     let m = 1;
     for (let i = 0; i < token.header.length; i++) {
-      m = Math.max(m, wrapText(formatCell(token.header[i]!.tokens), columnWidths[i]!).length);
+      m = Math.max(m, wrapText(formatCell(token.header[i].tokens), columnWidths[i]).length);
     }
     for (const row of token.rows) {
       for (let i = 0; i < row.length; i++) {
-        m = Math.max(m, wrapText(formatCell(row[i]?.tokens), columnWidths[i]!).length);
+        m = Math.max(m, wrapText(formatCell(row[i]?.tokens), columnWidths[i]).length);
       }
     }
     return m;
@@ -233,7 +233,7 @@ function renderTable(token: Tokens.Table): string {
           .replace(/\n+/g, " ")
           .replace(/\s+/g, " ")
           .trim();
-        out.push(`${chalk.bold(label + ":")} ${value}`);
+        out.push(`${chalk.bold(`${label}:`)} ${value}`);
       });
     });
     return out.join(EOL);
@@ -301,7 +301,7 @@ function parseHljsOutput(html: string): string {
       // a TypeError through the render path. Emit the tag literally instead.
       const entry = stack.pop();
       if (!entry) {
-        if (stack.length > 0) stack[stack.length - 1]![1] += "</span>";
+        if (stack.length > 0) stack[stack.length - 1][1] += "</span>";
         else result += "</span>";
         i += 7;
         continue;
@@ -309,7 +309,7 @@ function parseHljsOutput(html: string): string {
       const [colorFn, content] = entry;
       const colored = colorFn(content);
       if (stack.length > 0) {
-        stack[stack.length - 1]![1] += colored;
+        stack[stack.length - 1][1] += colored;
       } else {
         result += colored;
       }
@@ -322,13 +322,13 @@ function parseHljsOutput(html: string): string {
     if (openTagMatch) {
       let colorFn: ChalkInstance;
       if (openTagMatch[1] !== undefined) {
-        const cls = openTagMatch[2]!;
+        const cls = openTagMatch[2];
         colorFn = syntaxColor(cls);
       } else {
-        colorFn = stack.length > 0 ? stack[stack.length - 1]![0] : chalk.hex(palette.text);
+        colorFn = stack.length > 0 ? stack[stack.length - 1][0] : chalk.hex(palette.text);
       }
       stack.push([colorFn, ""]);
-      i += openTagMatch[0]!.length;
+      i += openTagMatch[0].length;
       continue;
     }
 
@@ -339,7 +339,7 @@ function parseHljsOutput(html: string): string {
     if (entityMatch) {
       const decoded = decodeHtmlEntities(entityMatch[0]);
       if (stack.length > 0) {
-        stack[stack.length - 1]![1] += decoded;
+        stack[stack.length - 1][1] += decoded;
       } else {
         result += decoded;
       }
@@ -348,9 +348,9 @@ function parseHljsOutput(html: string): string {
     }
 
     // Regular character — add to current span (or result)
-    const char = html[i]!;
+    const char = html[i];
     if (stack.length > 0) {
-      stack[stack.length - 1]![1] += char;
+      stack[stack.length - 1][1] += char;
     } else {
       result += char;
     }
@@ -359,10 +359,12 @@ function parseHljsOutput(html: string): string {
 
   // Drain any unclosed spans defensively (malformed hljs output).
   while (stack.length > 0) {
-    const [colorFn, content] = stack.pop()!;
+    const top = stack.pop();
+    if (!top) break;
+    const [colorFn, content] = top;
     const colored = colorFn(content);
     if (stack.length > 0) {
-      stack[stack.length - 1]![1] += colored;
+      stack[stack.length - 1][1] += colored;
     } else {
       result += colored;
     }
@@ -389,7 +391,7 @@ export function parseError(error: string): ParsedError {
   // TypeScript errors: TS\d+
   const tsMatch = error.match(/TS(\d+):\s*(.+)/s);
   if (tsMatch) {
-    return { type: `TypeScript ${tsMatch[1]}`, message: tsMatch[2]!.trim() };
+    return { type: `TypeScript ${tsMatch[1]}`, message: tsMatch[2].trim() };
   }
 
   // ENOENT: file not found
@@ -412,7 +414,7 @@ export function parseError(error: string): ParsedError {
   // Generic error with code
   const codeMatch = error.match(/\[Error (-?\d+)\]:\s*(.+)/s);
   if (codeMatch) {
-    return { type: `Error ${codeMatch[1]}`, message: codeMatch[2]!.trim() };
+    return { type: `Error ${codeMatch[1]}`, message: codeMatch[2].trim() };
   }
 
   // Default: extract last meaningful line

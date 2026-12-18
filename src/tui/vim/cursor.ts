@@ -105,7 +105,7 @@ export class Cursor {
     const start = this.startOfLogicalLine().offset;
     const end = this.endOfLogicalLine().offset;
     let i = start;
-    while (i < end && isVimWhitespace(this.text[i]!)) i++;
+    while (i < end && isVimWhitespace(this.text[i])) i++;
     return new Cursor(this.text, i);
   }
   upLogicalLine(): Cursor {

@@ -332,7 +332,7 @@ export async function gatherDiffSummary(
   }
   if (comparisonRef) {
     const prStatus = await read(
-      ["diff", "--name-status", comparisonRef + "...HEAD"],
+      ["diff", "--name-status", `${comparisonRef}...HEAD`],
       "upstream-diff",
     );
     const upstreamLines = (prStatus ?? "")
@@ -345,7 +345,7 @@ export async function gatherDiffSummary(
       return { status: status ?? "M", path: rest.join(" -> ") };
     });
     const commitsRaw = await read(
-      ["log", comparisonRef + "..HEAD", "--pretty=format:%s"],
+      ["log", `${comparisonRef}..HEAD`, "--pretty=format:%s"],
       "upstream-log",
     );
     const commitLines = (commitsRaw ?? "")
@@ -391,15 +391,15 @@ export function suggestCommitSubject(summary: GitDiffSummary): string {
   for (const d of dirs) counts.set(d, (counts.get(d) ?? 0) + 1);
   let scope = "";
   if (counts.size > 0) {
-    scope = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]![0];
+    scope = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
   }
 
   // Subject: count + the first changed path as a hint.
-  const first = summary.files[0]!.path.replace(/^.*\//, "");
+  const first = summary.files[0].path.replace(/^.*\//, "");
   const n = summary.files.length;
-  const scopePart = scope ? "(" + scope + ")" : "";
+  const scopePart = scope ? `(${scope})` : "";
   const plural = n > 1 ? "s" : "";
   const hint = n > 1 ? ", …" : "";
-  const subject = type + scopePart + ": update " + n + " file" + plural + " (" + first + hint + ")";
+  const subject = `${type + scopePart}: update ${n} file${plural} (${first}${hint})`;
   return subject;
 }

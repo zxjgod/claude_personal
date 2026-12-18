@@ -74,7 +74,7 @@ export function StreamingMarkdown({ children }: { children: string }) {
   let lastContentIdx = tokens.length - 1;
   while (
     lastContentIdx >= 0 &&
-    (tokens[lastContentIdx]!.type === "space" || tokens[lastContentIdx]!.type === "hr")
+    (tokens[lastContentIdx].type === "space" || tokens[lastContentIdx].type === "hr")
   ) {
     lastContentIdx--;
   }
@@ -93,7 +93,7 @@ export function StreamingMarkdown({ children }: { children: string }) {
   // Calculate how much of the tail has settled
   let advance = 0;
   for (let i = 0; i < lastContentIdx; i++) {
-    advance += tokens[i]!.raw.length;
+    advance += tokens[i].raw.length;
   }
 
   // Advance the stable boundary (monotonic, so this is always safe)

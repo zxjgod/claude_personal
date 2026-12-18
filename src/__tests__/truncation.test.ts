@@ -15,6 +15,7 @@ import {
   spillIfLarge,
   spillToolResultPreview,
 } from "../tools/truncation.js";
+import { required } from "./fixtures/required.js";
 
 describe("spillIfLarge (M30)", () => {
   let workspaceRoot: string;
@@ -54,9 +55,11 @@ describe("spillIfLarge (M30)", () => {
     ).not.toContain("RestoreContext");
     expect(modelToolResultText({ ...result, isError: false }, [BashTool])).not.toContain(evidence);
     expect(modelToolResultText({ ...result, name: "Other" }, [BashTool])).not.toContain(evidence);
-    const archive = spillToolResultPreview(content, opts({ maxChars: 2048, isError: true }));
+    const archive = required(
+      spillToolResultPreview(content, opts({ maxChars: 2048, isError: true })),
+    );
     expect(archive?.preview).toContain(evidence);
-    expect(fs.readFileSync(archive!.path, "utf8")).toBe(content);
+    expect(fs.readFileSync(archive.path, "utf8")).toBe(content);
   });
 
   it("returns content unchanged when under the budget", () => {
@@ -98,10 +101,10 @@ describe("spillIfLarge (M30)", () => {
     expect(files).toHaveLength(1);
     expect(files[0]).toContain("sess1");
     expect(files[0]).toContain("bash");
-    const written = fs.readFileSync(path.join(dir, files[0]!), "utf-8");
+    const written = fs.readFileSync(path.join(dir, files[0]), "utf-8");
     expect(written).toBe(content);
     // The model-facing notice names the path.
-    expect(out).toContain(fs.realpathSync.native(path.join(dir, files[0]!)));
+    expect(out).toContain(fs.realpathSync.native(path.join(dir, files[0])));
     expect(spillIfLarge(content, opts({ maxChars: 1000 }))).toBe(out);
     expect(fs.readdirSync(dir)).toEqual(files);
   });

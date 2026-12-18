@@ -197,7 +197,7 @@ export class SessionTranscript {
           const lines = buf.toString("utf-8").split("\n").filter(Boolean);
           for (let i = lines.length - 1; i >= 0; i--) {
             try {
-              const parsed = JSON.parse(lines[i]!) as { seq?: unknown };
+              const parsed = JSON.parse(lines[i]) as { seq?: unknown };
               if (typeof parsed.seq === "number") return parsed.seq;
             } catch {}
           }

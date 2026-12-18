@@ -10,6 +10,7 @@ import {
 } from "../prompt-cache.js";
 import { createTool } from "../tools/registry.js";
 import type { Tool } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 function makeTool(name: string): Tool {
   return createTool({
@@ -51,25 +52,25 @@ describe("prompt cache break detection", () => {
     recordPromptState(snapshot([makeTool("read")]));
     checkResponseForCacheBreak(50_000, 0);
     recordPromptState(snapshot([makeTool("read")]));
-    const r = checkResponseForCacheBreak(40_000, 0); // drop 10k (>5% and >2000)
+    const r = required(checkResponseForCacheBreak(40_000, 0)); // drop 10k (>5% and >2000)
     expect(r).not.toBeNull();
-    expect(r!.reason).toContain("prompt unchanged");
+    expect(r.reason).toContain("prompt unchanged");
   });
 
   it("attributes a break to a model change", () => {
     recordPromptState(snapshot([makeTool("read")], "model-a"));
     checkResponseForCacheBreak(50_000, 0);
     recordPromptState(snapshot([makeTool("read")], "model-b"));
-    const r = checkResponseForCacheBreak(40_000, 0);
-    expect(r!.reason).toContain("model changed (model-a → model-b)");
+    const r = required(checkResponseForCacheBreak(40_000, 0));
+    expect(r.reason).toContain("model changed (model-a → model-b)");
   });
 
   it("attributes a break to a tool-set change", () => {
     recordPromptState(snapshot([makeTool("read")]));
     checkResponseForCacheBreak(50_000, 0);
     recordPromptState(snapshot([makeTool("read"), makeTool("write")]));
-    const r = checkResponseForCacheBreak(40_000, 0);
-    expect(r!.reason).toContain("tools changed (+1/-0)");
+    const r = required(checkResponseForCacheBreak(40_000, 0));
+    expect(r.reason).toContain("tools changed (+1/-0)");
   });
 
   it("ignores the dynamic suffix (boundary below) when hashing", () => {

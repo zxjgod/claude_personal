@@ -18,6 +18,7 @@ import { PromptFooter } from "../tui/PromptFooter.js";
 import { QueuedMessages } from "../tui/QueuedMessages.js";
 import { TuiStore } from "../tui/store.js";
 import { TodoList } from "../tui/TodoList.js";
+import { required } from "./fixtures/required.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 30));
 
@@ -46,7 +47,7 @@ describe("Batch B — inputAction dispatch pipeline", () => {
       />,
     );
     await flush();
-    expect(lastFrame()!).not.toContain("draft text");
+    expect(required(lastFrame())).not.toContain("draft text");
     unmount();
   });
 
@@ -70,7 +71,7 @@ describe("Batch B — inputAction dispatch pipeline", () => {
     );
     await flush();
     expect(lastFrame()).toContain("stashed");
-    expect(lastFrame()!).not.toContain("keep me");
+    expect(required(lastFrame())).not.toContain("keep me");
     // The paste note clears on next keypress; stash#2 with an empty buffer restores.
     rerender(<InputBox {...props} pendingAction={{ kind: "stash", seq: 2 }} />);
     await flush();
@@ -166,7 +167,7 @@ describe("Review fixes — ghost actions & ↑↓ priority (2026-09-07)", () => 
     // Dispatch the clear action post-mount (as the hotkey would): fires once.
     first.rerender(<InputBox {...props} pendingAction={{ kind: "clear", seq: 1 }} />);
     await flush();
-    expect(first.lastFrame()!).not.toContain("keep this draft");
+    expect(required(first.lastFrame())).not.toContain("keep this draft");
     first.unmount();
     // Re-edit, then remount with the SAME residue still sitting in the prop —
     // the old bug re-ran `clear` here and wiped the new draft.
@@ -283,7 +284,7 @@ describe("Batch B — bash & memory echo markers", () => {
       />,
     );
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("! echo hi");
     expect(frame).not.toContain("! !echo");
     unmount();
@@ -311,7 +312,7 @@ describe("Batch B — queue visualization (B6)", () => {
     const { lastFrame, unmount } = render(
       <QueuedMessages messages={["first", "!ls -la", "third", "fourth"]} />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("> first");
     expect(frame).toContain("! ls -la");
     expect(frame).toContain("+1"); // overflow beyond MAX_SHOWN=3
@@ -362,7 +363,7 @@ describe("Batch B — exit hint & todos collapse (B4/B5)", () => {
     store.armExitHint();
     const { lastFrame, unmount } = render(<PromptFooter store={store} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Press ctrl+c again to exit");
     expect(frame).not.toContain("esc to interrupt");
     expect(frame).not.toContain("plan mode on");
@@ -408,7 +409,7 @@ describe("Batch B — model picker overlay (B8)", () => {
     const { overlay, done } = makeOverlay();
     const { lastFrame, stdin, unmount } = render(<ModelPicker overlay={overlay} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("m-current");
     expect(frame).toContain("m-alt");
     stdin.write("\x1b[B"); // ↓ to the second row

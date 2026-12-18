@@ -106,7 +106,7 @@ describe("rewind operations", () => {
     expect((await persistence.load(session.id))?.messages).toHaveLength(2);
     expect(fs.readFileSync(file, "utf-8")).toBe("second edit");
     expect(store.getSnapshot().draft.text).toBe("second prompt");
-    expect(turnOfMessage(deps.messages[0]!, session.id)).toBe(1);
+    expect(turnOfMessage(deps.messages[0], session.id)).toBe(1);
     __clearCheckpointMemoryForTests();
     bindCheckpointSession(session.id, root);
     bindCheckpointSession(deps.sessionId, root);

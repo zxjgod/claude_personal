@@ -8,7 +8,11 @@
 //   cli-config.ts   provider config, workspace, permission mode, maxTurns
 //   cli-session.ts  persistence / transcript / stats / telemetry, resume
 //   cli-tools.ts    ToolRegistry assembly: core tools, skills, MCP
+//   cli-startup.ts  early dispatch checks, PR and session agent selection
+//   cli-hooks.ts    session hook services, trust and plugin loaders
+//   cli-model.ts    model selection, permission classifier and prefetch
 //   cli-prompts.ts  trust y/N, permission + structured-question prompts
+//   cli-interaction.ts  terminal input and MCP forms
 //   cli-repl.ts     line-based REPL: signals, cleanup, turn rendering
 // cli-env must be imported first — it performs dotenv loading at module
 // evaluation time, before any other module can read process.env.
@@ -16,26 +20,11 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as readline from "node:readline";
 import chalk from "chalk";
-import { agentLoop } from "./agent-loop.js";
-import { registerInlineAgents } from "./agents/inlineAgents.js";
 import { betaWarnings, resolveBetas } from "./api-betas.js";
 import { isAxScreenReaderEnabled } from "./ax-screen-reader.js";
-import {
-  BG_SUBCOMMAND_USAGE,
-  BG_SUPERVISOR_NOUN,
-  resolveBgStartup,
-  resolveJobIdArg,
-} from "./bg-startup.js";
 import { bindCheckpointSession, setCheckpointWorkspaceRootResolver } from "./checkpoint.js";
-import {
-  DEFAULT_CLASSIFIER_RULES,
-  mergeClassifierRules,
-  parseClassifierRules,
-} from "./classifier-rules.js";
-import { cliOutputOptions, parseCliArgs } from "./cli-args.js";
-import { resolveCliCommand } from "./cli-commands.js";
+import { cliOutputOptions, parseCliArgs, resolveMaxTurns } from "./cli-args.js";
 import {
   confirmProjectAllowRules,
   getPermissionMode,
@@ -44,9 +33,10 @@ import {
   loadClaudeMd,
   loadConfig,
 } from "./cli-config.js";
-import { checkOrCreateEnv, maybeHandleInfoFlags } from "./cli-env.js";
+import { checkOrCreateEnv, maybeHandleInfoFlags, readPackageVersion } from "./cli-env.js";
 import { formatCliError } from "./cli-errors.js";
-import { createCliInputReader, type ReplInput } from "./cli-input.js";
+import { setupSessionHooks } from "./cli-hooks.js";
+import { createSessionModels } from "./cli-model.js";
 import {
   createInteractiveToolCheckpoint,
   createResumeSession,
@@ -56,11 +46,9 @@ import {
   parseBetaTokens,
   parseDebugFlags,
   parseFileSpecTokens,
-  parseFromPrFlag,
-  parseInlineAgentsJson,
-  parseSessionAgent,
   parseWorktreeFlag,
 } from "./cli-session-flags.js";
+import { resolveLinkedSession, resolveSessionAgents, validateStartup } from "./cli-startup.js";
 import { reloadWorkspaceExtensions, setupTools, workspaceExtensionRevision } from "./cli-tools.js";
 import type { CommandCatalogEntry } from "./commands/types.js";
 // commands.js (full slash-command graph) and cli-prompts.js (TUI render
@@ -68,67 +56,34 @@ import type { CommandCatalogEntry } from "./commands/types.js";
 // imports: headless `-p` runs return before either is needed, so both are
 // dynamic-imported at their interactive-only use sites below.
 import { debugLogger } from "./debug-logger.js";
-import { handleUrlElicitation, openExternalUrl } from "./external-url.js";
-import { resolveFastPath } from "./fast-path.js";
-import {
-  describePullRequest,
-  lookupPullRequestSession,
-  PullRequestLookupError,
-  type PullRequestRef,
-  parsePullRequestRef,
-} from "./from-pr.js";
 import { formatGitContext, gatherGitContext } from "./git-context.js";
 import { releaseSessionGoal, sessionGoal } from "./goal-runtime.js";
 import { installHookEventStream, runHeadless, sessionErrorFrame } from "./headless.js";
 import { clearHookLifecycleSink } from "./hook-events.js";
-import { HookRegistry } from "./hooks.js";
-import {
-  configureHookServices,
-  loadHooksConfigTrusted,
-  loadHooksFromSettingsTrusted,
-  parseHooksConfig,
-  readSettings,
-  registerHooksFromConfig,
-  warnUnknownSettings,
-} from "./hooks-config.js";
+import { readSettings, warnUnknownSettings } from "./hooks-config.js";
 import { confirmProjectLspConfig, disposePluginLanguageServers } from "./language-servers.js";
-import { createModelCaller } from "./llm-adapter.js";
 import { disposeAllLspClients } from "./lsp.js";
 import { initMemoryApproval } from "./memory-approval.js";
-import { autoExtractProjectMemories, listWorkspaceMemories } from "./memory-extract.js";
+import { autoExtractProjectMemories } from "./memory-extract.js";
 import { savePersistentAlwaysAllow } from "./permission-policy.js";
-import { PersistenceManager } from "./persistence.js";
-import { pluginDirs, pluginHookSettings } from "./plugins.js";
-import { renderPrefetchAttachment, startPrefetch } from "./prefetch.js";
 import { memoryIndex, memoryProjectRoot } from "./project-memory.js";
-import { resolveFastModelConfig } from "./provider-profiles.js";
 import { normalizeFinishReason } from "./session-memory.js";
 import { saveBackgroundJobRuntime } from "./session-runtime.js";
-import { settingSources } from "./settings.js";
 import {
   describeFileResult,
   downloadFileResources,
   type FileResourceResult,
   parseFileSpecs,
 } from "./startup-files.js";
-import { getSubagentType, listSubagentNames, type SubagentType } from "./subagents.js";
 import { buildSystemPrompt, renderSystemPrompt, renderToolDiscovery } from "./system-prompt.js";
-import { resolveTmuxStartup } from "./tmux.js";
 import { discoverTools } from "./tools/discovery.js";
 import { loadDurableJobs } from "./tools/extended/cron-shared.js";
 import { releaseSessionSchedules } from "./tools/extended/scheduler.js";
 import { killOwnedSessionJobs } from "./tools/job-store.js";
-import { registerNotificationHook, resetNotifications } from "./tools/notifications.js";
-import { createRawInputReader } from "./tui/cli-interactive.js";
+import { resetNotifications } from "./tools/notifications.js";
 import { detectLanguage } from "./tui/i18n.js";
 import { applyTheme, terminalColors } from "./tui/theme.js";
-import type {
-  Message,
-  ModelCaller,
-  ModelConfig,
-  PermissionClassifier,
-  PermissionMode,
-} from "./types.js";
+import type { Message, PermissionMode } from "./types.js";
 import {
   activeWorkspace,
   createIsolatedWorktree,
@@ -155,8 +110,15 @@ async function main() {
   const failSession = (error: unknown, id?: string) => {
     process.exitCode = 1;
     const message = formatCliError(error);
-    const { print, outputFormat } = cliOutputOptions(process.argv);
-    if (print && outputFormat !== "text") {
+    // Invalid output options cannot themselves define an error protocol.
+    let output: ReturnType<typeof cliOutputOptions>;
+    try {
+      output = cliOutputOptions(process.argv);
+    } catch {
+      console.error(`Error: ${message}`);
+      return;
+    }
+    if (output.print && output.outputFormat !== "text") {
       process.stdout.write(`${JSON.stringify(sessionErrorFrame(message, id))}\n`);
     } else console.error(`Error: ${message}`);
   };
@@ -182,14 +144,21 @@ async function main() {
 
   if (verbose) {
     console.log("╔══════════════════════════════════════╗");
-    console.log("║   Claude Code Replica — v1.0.0      ║");
+    console.log(`${(`║   Claude Code Replica — v${readPackageVersion()}`).padEnd(39)}║`);
     console.log("║   Local AI Coding Assistant         ║");
     console.log("╚══════════════════════════════════════╝");
     console.log("");
   }
 
   // Load configuration
+  const previousMaxTurns = process.env.CCR_MAX_TURNS;
   const modelConfig = loadConfig();
+  // Trusted settings can supply environment defaults during loadConfig.
+  try {
+    if (previousMaxTurns !== process.env.CCR_MAX_TURNS) cliArgs.maxTurns = resolveMaxTurns();
+  } catch (error) {
+    return failSession(error);
+  }
   applyTheme(String(modelConfig.options?.theme ?? "dark"));
   // loadConfig sets process.exitCode = 1 and returns {} when LLM_API_KEY is
   // missing. Bail out cleanly here instead of limping on with an empty config
@@ -222,84 +191,7 @@ async function main() {
   // sessionStorageRoot stays on the ORIGINAL checkout: sessions and checkpoints
   // keep living in one place instead of scattering per worktree, and /cd back
   // to the main checkout still finds them.
-  // Official `--tmux`: tmux pane backend for the worktree. Checked BEFORE
-  // the worktree is created because official serves this flag from a fast
-  // path that runs ahead of commander entirely, so on Windows a rejected
-  // `--tmux` never touches the filesystem. This project has no tmux pane
-  // backend, so every reachable outcome is a failure — which makes
-  // failing loudly the only honest option.
-  const tmuxDecision = await resolveTmuxStartup(process.argv);
-  if (tmuxDecision.kind !== "absent") {
-    console.error(tmuxDecision.message);
-    process.exitCode = 1;
-    return;
-  }
-
-  // Official's hidden fast-path: the internal worker entry points, the
-  // Remote-Control bridge aliases, and the --cloud / --remote backend flags.
-  // These dispatch ahead of the background path in official, so this check
-  // runs first; every reachable outcome is a named refusal.
-  const fastPathDecision = resolveFastPath(process.argv.slice(2), {
-    isTTY: process.stdout.isTTY === true,
-  });
-  if (fastPathDecision.kind === "reject") {
-    console.error(fastPathDecision.message);
-    process.exitCode = 1;
-    return;
-  }
-
-  // Official `--bg` / `--background` and the six background subcommands it
-  // advertises. Placed ahead of the worktree/tmux work on purpose: official's
-  // fast path runs before everything else, and a background job must never
-  // touch a worktree or a tmux pane on its way to being refused. Same reason
-  // it sits below the trust check and nothing else that writes.
-  const bgDecision = resolveBgStartup(process.argv.slice(2), {
-    settings: readSettings(workspaceRoot),
-  });
-  if (bgDecision.kind === "reject") {
-    console.error(bgDecision.message);
-    process.exitCode = 1;
-    return;
-  }
-  if (bgDecision.kind === "subcommand") {
-    const { usage, summary } = BG_SUBCOMMAND_USAGE[bgDecision.name];
-    // Reproduce the branches of official's shared id resolver that are
-    // reachable without a job store, then refuse with the gap named. `rm`
-    // alone drops the agents hint — official's inline resolver does too.
-    const resolved = resolveJobIdArg(bgDecision.arg, usage, [], {
-      agentsHint: bgDecision.name !== "rm",
-    });
-    console.error(
-      resolved.kind === "id"
-        ? `'${bgDecision.name}' is recognised but not implemented in this project: ${usage} needs a ${BG_SUPERVISOR_NOUN} that this CLI does not run. Nothing was touched.`
-        : resolved.message,
-    );
-    if (resolved.kind !== "id") console.error(summary);
-    process.exitCode = 1;
-    return;
-  }
-
-  // Official's eleven non-background top-level subcommands (auth, doctor,
-  // mcp, plugin, update, ...). Commander dispatches these after the
-  // pre-commander fast path, so this check sits below the bg block and above
-  // everything that builds a session. Each is a named refusal, never a prompt.
-  const cliCommandDecision = resolveCliCommand(process.argv.slice(2));
-  if (cliCommandDecision.kind === "reject") {
-    console.error(cliCommandDecision.message);
-    process.exitCode = 1;
-    return;
-  }
-
-  // --permission-prompt-tool only exists for headless stream-json sessions;
-  // runHeadless validates its value. In the interactive TUI it would be
-  // silently dead config — reject instead so the caller knows it did nothing.
-  if (cliArgs.permissionPromptTool !== undefined && !cliArgs.print) {
-    console.error(
-      "--permission-prompt-tool only applies to headless runs (-p/--print with stream-json input and output).",
-    );
-    process.exitCode = 1;
-    return;
-  }
+  if (!(await validateStartup(cliArgs, workspaceRoot))) return;
 
   const worktreeFlag = parseWorktreeFlag(process.argv);
   let worktreeEntry: WorktreeInfo | undefined;
@@ -362,79 +254,9 @@ async function main() {
     console.log("");
   }
 
-  // --- Official `--from-pr [value]` — resume the session linked to a PR ---
-  //
-  // Resolved BEFORE initSession so the linked session id flows into the
-  // normal startup-resume path rather than being swapped in afterwards
-  // (the checkpoint binding and the runtime restore both key off the id
-  // that initSession settles on).
-  let pullRequestSessionId: string | undefined;
-  let pullRequest: PullRequestRef | undefined;
-  {
-    const fromPr = parseFromPrFlag(process.argv);
-    if (fromPr) {
-      // Official pairs these two explicitly in its mutual-exclusion
-      // check: both select which stored session to load, so accepting
-      // both would silently drop one of the two requests.
-      if (cliArgs.resume || cliArgs.continue) {
-        console.error("--from-pr cannot be combined with --resume or --continue.");
-        process.exitCode = 1;
-        return;
-      }
-      if (fromPr.picker) {
-        // The interactive picker is not implemented. Say so instead of
-        // opening an unrelated fresh session that looks like it worked.
-        console.error(
-          "Error: --from-pr without a value opens the official interactive PR picker, which is not implemented. Pass a PR number or URL instead, e.g. --from-pr 42.",
-        );
-        process.exitCode = 1;
-        return;
-      }
-      let ref: PullRequestRef;
-      try {
-        ref = parsePullRequestRef(fromPr.raw);
-      } catch (error) {
-        console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
-        process.exitCode = 1;
-        return;
-      }
-      try {
-        // A throwaway reader: the lookup is read-only and initSession
-        // builds its own manager on the same sessions directory.
-        const sessions = await new PersistenceManager(sessionStorageRoot).listSessions();
-        const lookup = await lookupPullRequestSession(ref, workspaceRoot, sessions);
-        pullRequest = lookup.ref;
-        if (lookup.kind === "resumed") {
-          pullRequestSessionId = lookup.session.sessionId;
-          console.log(
-            chalk.gray(
-              `--from-pr ${describePullRequest(lookup.ref)} → session ${lookup.session.sessionId.slice(0, 8)}...`,
-            ),
-          );
-        } else {
-          // Official falls through to a plain fresh session here, silently.
-          // Reported AND linked instead: the user asked for a specific PR,
-          // and an unlinked session is exactly the thing a later
-          // `--from-pr <same>` is supposed to find.
-          console.log(
-            chalk.gray(
-              `No session linked to ${describePullRequest(lookup.ref)} yet — starting a new one and linking it to that PR.`,
-            ),
-          );
-        }
-      } catch (error) {
-        // Every path out of the lookup is fatal by construction: an
-        // unresolved PR must not degrade into an unrelated session.
-        const message =
-          error instanceof PullRequestLookupError || error instanceof Error
-            ? error.message
-            : String(error);
-        console.error(`Error: ${message}`);
-        process.exitCode = 1;
-        return;
-      }
-    }
-  }
+  const linkedSession = await resolveLinkedSession(cliArgs, workspaceRoot, sessionStorageRoot);
+  if (!linkedSession) return;
+  const { pullRequestSessionId, pullRequest } = linkedSession;
 
   // --- Persistence / session ---
 
@@ -453,6 +275,8 @@ async function main() {
     return failSession(error, cliArgs.resume ?? cliArgs.sessionId ?? pullRequestSessionId);
   }
   const { persistence, session, telemetry } = state;
+  // /resume and session rotation change the identity without replacing the model config.
+  modelConfig.getSessionId = () => session.id;
   const ownedSessionIds = session.ownedIds ?? new Set([session.id]);
   const persistOwnedBackgroundJobs = () => {
     if (cliArgs.noSessionPersistence) return;
@@ -520,44 +344,10 @@ async function main() {
     commandCatalog.splice(0, commandCatalog.length, ...commands);
   };
 
-  // --- Session agent (official `--agents` / `--agent`) ---
-  //
-  // Registered AFTER setupTools so an inline definition overrides a same-named
-  // disk or plugin agent: a definition typed on the command line is the most
-  // explicit statement of intent available.
-  const inlineAgentsJson = parseInlineAgentsJson(process.argv);
-  const sessionInlineAgents: SubagentType[] = [];
-  if (inlineAgentsJson !== undefined) {
-    const inline = registerInlineAgents(inlineAgentsJson);
-    for (const warning of inline.warnings)
-      console.warn(terminalColors.warning(`Warning: ${warning}`));
-    if (inline.errors.length > 0) {
-      for (const error of inline.errors) console.error(chalk.red(`Error: ${error}`));
-      process.exitCode = 1;
-      return;
-    }
-    console.log(chalk.gray(`Session agents: ${inline.agents.map((a) => a.name).join(", ")}`));
-    sessionInlineAgents.push(...inline.agents);
-  }
-
-  const sessionAgentName = parseSessionAgent(process.argv);
-  let agentPersona: { name: string; prompt: string } | undefined;
-  if (sessionAgentName) {
-    const type = getSubagentType(sessionAgentName);
-    if (!type) {
-      // A typo that silently fell back to the default persona would look
-      // exactly like the flag having worked.
-      console.error(
-        chalk.red(
-          `Unknown --agent "${sessionAgentName}". Available agents: ${listSubagentNames().join(", ")}`,
-        ),
-      );
-      process.exitCode = 1;
-      return;
-    }
-    agentPersona = { name: type.name, prompt: type.systemPrompt };
-    console.log(chalk.gray(`Session agent: ${type.name} — ${type.description}`));
-  }
+  // Register inline agents after plugin discovery to honor explicit overrides.
+  const agents = resolveSessionAgents();
+  if (!agents) return;
+  const { sessionInlineAgents, agentPersona } = agents;
 
   // --- System Prompt ---
 
@@ -696,265 +486,46 @@ async function main() {
 
   const systemPrompt = buildTurnSystemPrompt();
 
-  // --- Model Caller ---
+  const { callModel, getFastModel, prefetchMemories, summarizeToolBatch, permissionClassifier } =
+    createSessionModels(modelConfig, permissionMode, liveWorkspace);
 
-  // Dispatch by provider at *call* time, not once at startup. createModelCaller
-  // binds Anthropic vs OpenAI-compatible by `provider`; resolving it per call
-  // means /model --profile can switch provider
-  // families — including to/from Anthropic — without rebuilding the closure.
-  // The branch is a cheap function-ref lookup, so per-turn cost is negligible.
-  const callModel: ModelCaller = (messages, tools, systemPrompt, cfg, abortSignal) =>
-    createModelCaller(cfg)(messages, tools, systemPrompt, cfg, abortSignal);
-
-  // Skill discovery now shares one budget with headless and SDK requests.
-  // Keep memory prefetch separate so no second copy of a skill is injected.
-  const prefetchMemories = (latestUserText: string): Promise<string | null> =>
-    startPrefetch({
-      query: latestUserText,
-      memories: () => listWorkspaceMemories(liveWorkspace()),
-    }).then(renderPrefetchAttachment);
-
-  // M5: optional fast-model side channel (CCR_FAST_MODEL, "provider/model").
-  // Resolved lazily per call so /model switches mid-session are
-  // picked up. Null when unset — callers then use the main model.
-  const getFastModel = (): { callModel: ModelCaller; modelConfig: ModelConfig } | null => {
-    const fastConfig = resolveFastModelConfig(modelConfig);
-    if (fastConfig && modelConfig.onModelUsage) fastConfig.onModelUsage = modelConfig.onModelUsage;
-    if (fastConfig && modelConfig.options?.ccrBudget)
-      fastConfig.options = { ...fastConfig.options, ccrBudget: modelConfig.options.ccrBudget };
-    return fastConfig
-      ? {
-          callModel: (m, t, s, c, a) => createModelCaller(c)(m, t, s, c, a),
-          modelConfig: fastConfig,
-        }
-      : null;
-  };
-
-  // M36: fast-model digest of a finished tool batch (kernel §9). OFF by default
-  // — it fires a concurrent model call per large batch — so enable explicitly
-  // with CCR_TOOL_SUMMARY=1. When a fast model is configured (M5) the digest
-  // rides it instead of the main model.
-  const summarizeToolBatch =
-    process.env.CCR_TOOL_SUMMARY === "1"
-      ? async (prompt: string): Promise<string | null> => {
-          try {
-            const fast = getFastModel();
-            let text = "";
-            for await (const event of (fast?.callModel ?? callModel)(
-              [{ role: "user", content: [{ type: "text", text: prompt }] }],
-              [],
-              "",
-              fast?.modelConfig ?? modelConfig,
-            )) {
-              if (event.type === "text_delta") text += event.delta;
-            }
-            return text.trim() || null;
-          } catch {
-            return null;
-          }
-        }
-      : undefined;
-
-  // M15.3: LLM-assisted permission classifier. OFF by default — enable with
-  // --llm-perm-classifier or CCR_PERM_CLASSIFIER=1. When enabled, tool calls
-  // the regex dangerous-pattern detector already flags get a model-assessed
-  // risk hint (or outright block) before the approval prompt. It never relaxes
-  // the prompt for ordinary tools, and degrades fail-safe (still prompts with
-  // the regex reason) on any API/timeout/unavailable error.
-  const llmPermClassifierEnabled =
-    process.argv.includes("--llm-perm-classifier") || process.env.CCR_PERM_CLASSIFIER === "1";
-  // Auto mode needs the LLM classifier as its background safety check, so
-  // starting in auto mode implies the classifier is on. (Switching to auto at
-  // runtime without the flag still works — but conservatively denies anything
-  // the classifier can't clear, since no classifier is available.)
-  // Rule layer for the classifier: sensible defaults + user overrides from
-  // CCR_CLASSIFIER_RULES (JSON: {"allow":[...],"soft_deny":[...],"environment":[...]}).
-  const classifierRules = mergeClassifierRules(
-    DEFAULT_CLASSIFIER_RULES,
-    parseClassifierRules(process.env.CCR_CLASSIFIER_RULES) ?? {},
-  );
-  const permissionClassifier: PermissionClassifier | undefined =
-    llmPermClassifierEnabled || permissionMode === "auto"
-      ? {
-          callModel,
-          modelConfig,
-          // Bound classifier latency so a slow/hung provider can't stall the
-          // approval flow; on timeout we defer to the regex reason.
-          timeoutMs: 4000,
-          rules: classifierRules,
-          // Session-level verdict cache: repeat flagged calls skip the model.
-          cache: new Map(),
-        }
-      : undefined;
-
-  // --- Hooks ---
-  // Empty by default. Register PreToolUse/PostToolUse hooks here (or load
-  // them from project config) to intercept, block, or rewrite tool calls.
-  // Config-driven hooks are loaded from .claude/settings.json (+ settings.local.json).
-  //
-  // SECURITY: project hooks execute arbitrary shell commands with our full
-  // environment, so an untrusted repo must never auto-enable them. The gated
-  // loader only registers hooks whose config fingerprint was previously
-  // trusted, or that the user confirms right now (interactive only — piped/CI
-  // sessions skip untrusted hooks, fail-closed).
-  const hooks = new HookRegistry();
-  const customizations = !process.argv.includes("--safe-mode") && !process.argv.includes("--bare");
-  configureHookServices({
-    async evaluate(prompt, payload, useAgent, abortSignal) {
-      const input = prompt.replaceAll("$ARGUMENTS", JSON.stringify(payload));
-      const hookMessages: Message[] = [{ role: "user", content: [{ type: "text", text: input }] }];
-      const config = getFastModel()?.modelConfig ?? modelConfig;
-      let response = "";
-      if (useAgent) {
-        const readonly = tools.filter((tool) => ["read", "glob", "grep"].includes(tool.name));
-        for await (const event of agentLoop(hookMessages, readonly, callModel, config, {
-          systemPrompt:
-            'Evaluate the hook condition. Return only JSON {"ok":true} or {"ok":false,"reason":"..."}.',
-          maxTurns: 8,
-          askUser: async () => false,
-          abortSignal,
-          toolContext: {
-            workspaceRoot,
-            sessionId: `${session.id}-hook`,
-            permissionMode: "plan",
-            permissionPolicy,
-          },
-        }))
-          if (event.type === "text_delta") response += event.delta;
-      } else
-        for await (const event of callModel(
-          hookMessages,
-          [],
-          'Return only JSON {"ok":true} or {"ok":false,"reason":"..."}.',
-          config,
-          abortSignal,
-        ))
-          if (event.type === "text_delta") response += event.delta;
-      return JSON.parse(response.replace(/^```(?:json)?\s*|\s*```$/g, "")) as Record<
-        string,
-        unknown
-      >;
-    },
-    async callMcpTool(name, input, abortSignal) {
-      const tool = mcpManager.getAllTools().find((candidate) => candidate.name === name);
-      if (!tool) throw new Error(`Unknown hook MCP tool: ${name}`);
-      const result = await tool.call(input, {
-        workspaceRoot,
-        sessionId: session.id,
-        permissionMode,
-        permissionPolicy,
-        abortSignal,
-      });
-      if (result.error) throw new Error(result.error);
-      return JSON.parse(result.content) as Record<string, unknown>;
-    },
-  });
-  const unregisterNotificationHook = registerNotificationHook(async (payload) => {
-    await hooks.runEvent("Notification", payload);
-  });
-  // Session context for the official hook stdin envelope (session_id /
-  // transcript_path / cwd) and the directory hook commands run in.
-  const hookContext = (root?: string) => ({
-    get sessionId() {
-      return session.id;
-    },
-    get workspaceRoot() {
-      return root ?? liveWorkspace();
-    },
-    transcriptRoot: sessionStorageRoot,
-  });
-  if (customizations)
-    registerHooksFromConfig(
-      hooks,
-      parseHooksConfig(
-        readSettings(workspaceRoot, settingSources().includes("user") ? ["user"] : []),
-      ),
-      hookContext(),
-    );
-  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  const confirmHooks = (label: string) => {
-    const ask = async (descriptions: string[]): Promise<boolean> => {
-      console.log(
-        terminalColors.warning(`\n${label} defines hooks that execute shell commands on tool use:`),
-      );
-      for (const d of descriptions) console.log(chalk.gray(`   ${d}`));
-      return (await import("./cli-prompts.js")).askYesNo("Trust and enable these hooks? [y/N] ");
-    };
-    return ask;
-  };
-  const loadProjectHooks = async (root: string, canPrompt: boolean): Promise<HookRegistry> => {
-    const registry = new HookRegistry();
-    if (!customizations) return registry;
-    try {
-      const hookResult = await loadHooksFromSettingsTrusted(
-        root,
-        registry,
-        canPrompt ? confirmHooks("This project") : null,
-        hookContext(root),
-      );
-      if (hookResult.loaded > 0 && verbose) {
-        console.log(`Hooks loaded: ${hookResult.loaded} from .claude/settings.json`);
-      }
-      if (hookResult.skippedUntrusted) {
-        console.error(
-          "Warning: project hooks were NOT loaded (untrusted). Run interactively to review " +
-            "and trust them, or remove the hooks block from .claude/settings.json.",
-        );
-      }
-    } catch {
-      // Hooks are optional; a malformed settings.json never blocks startup.
-    }
-    return registry;
-  };
-  const loadPluginHooks = async (root: string, canPrompt: boolean): Promise<HookRegistry> => {
-    const pluginHooks = new HookRegistry();
-    const context = hookContext(root);
-    for (const pluginDir of customizations ? pluginDirs(root) : []) {
-      try {
-        // Plugin hooks get the SAME trust gate as project hooks. The confirm
-        // callback used to be null, so a plugin shipping hooks could never be
-        // trusted — silently dead config (same failure class as the inert
-        // remote-plugin manifest fixed in a9e50bc).
-        const name = path.basename(pluginDir);
-        const result = await loadHooksFromSettingsTrusted(
-          pluginDir,
-          pluginHooks,
-          canPrompt ? confirmHooks(`Plugin ${name}`) : null,
-          context,
-        );
-        const standard = await loadHooksConfigTrusted(
-          pluginDir,
-          parseHooksConfig(pluginHookSettings(pluginDir)),
-          pluginHooks,
-          canPrompt ? confirmHooks(`Plugin ${name}`) : null,
-          context,
-        );
-        if (result.skippedUntrusted || standard.skippedUntrusted) {
-          console.error(
-            `Warning: hooks from plugin ${name} were NOT loaded (untrusted). ` +
-              "Run interactively to review and trust them.",
-          );
-        }
-      } catch {
-        /* isolated plugin */
-      }
-    }
-    return pluginHooks;
-  };
-  hooks.replaceProjectHooks(await loadProjectHooks(workspaceRoot, interactive));
-  hooks.replacePluginHooks(await loadPluginHooks(workspaceRoot, interactive));
-  const startupHook = await hooks.runEvent("SessionStart", {
-    session_id: session.id,
-    workspace_root: workspaceRoot,
-    source: "startup",
-  });
-  if (startupHook?.additionalContext)
-    messages.push({ role: "system", content: startupHook.additionalContext });
+  const { hooks, unregisterNotificationHook, loadProjectHooks, loadPluginHooks } =
+    await setupSessionHooks({
+      tools,
+      mcpManager,
+      modelConfig,
+      callModel,
+      getFastModel,
+      session,
+      liveWorkspace,
+      sessionStorageRoot,
+      messages,
+      verbose,
+      current: () => ({ workspaceRoot, permissionMode, permissionPolicy }),
+    });
 
   // Official-compatible one-shot/headless mode. It deliberately uses the same
   // agent loop and permission policy as the interactive clients, while never
   // opening an approval prompt (unsafe calls are denied in CI).
   const allowedDirectories = cliArgs.addDirs.map((dir) => path.resolve(workspaceRoot, dir));
+  // The line REPL owns its signal-aware shutdown. The other clients
+  // release each resource once, even when a provider or renderer throws.
+  const finishSession = async () => {
+    await hooks
+      .runEvent("SessionEnd", { session_id: session.id, workspace_root: workspaceRoot })
+      .catch(() => {});
+    if (cliArgs.print) clearHookLifecycleSink();
+    unregisterNotificationHook();
+    try {
+      const pendingJobs = await killOwnedSessionJobs(ownedSessionIds, "session exited");
+      if (pendingJobs.length)
+        console.warn(`Background jobs did not stop: ${pendingJobs.join(", ")}`);
+      persistOwnedBackgroundJobs();
+    } finally {
+      await Promise.all([mcpManager.disconnectAll(), disposeAllLspClients()]);
+    }
+  };
+
   if (cliArgs.print) {
     try {
       await runHeadless({
@@ -984,126 +555,28 @@ async function main() {
         saveCompaction: (saved, signal) => persistence.saveCompaction(session.id, saved, signal),
       });
     } finally {
-      const pendingJobs = await killOwnedSessionJobs(ownedSessionIds, "session exited");
-      if (pendingJobs.length)
-        console.warn(`Background jobs did not stop: ${pendingJobs.join(", ")}`);
-      persistOwnedBackgroundJobs();
-      await mcpManager.disconnectAll();
-      await disposeAllLspClients();
+      await finishSession();
     }
-    await hooks
-      .runEvent("SessionEnd", { session_id: session.id, workspace_root: workspaceRoot })
-      .catch(() => {});
-    // Detached here rather than in runHeadless: the SessionEnd hook above is
-    // the last thing that can report lifecycle events on the stream.
-    clearHookLifecycleSink();
-    await mcpManager.disconnectAll();
-    await disposeAllLspClients();
-    unregisterNotificationHook();
     return;
   }
 
   // Account for interactive commands, evaluators and fast-model calls too.
   modelConfig.onModelUsage = state.stats.observer();
 
-  // --- Input ---
-  // Interactive (raw-mode) input when attached to a TTY: bordered input box,
-  // "/" autocomplete, and selectable permission menus. Otherwise fall back to
-  // the line-based readline reader (pipes, CI, non-TTY).
-  let rl: readline.Interface | null = null;
-  let askQuestion: (prompt: string, signal?: AbortSignal) => Promise<string | null>;
-  let readInput: () => Promise<ReplInput | null>;
-  let closeInput: () => void;
-  /** Scheduler delivery: inject a synthetic user line (idle REPL only). */
-  let injectInput: (line: ReplInput) => void;
-
+  // Keep the terminal input and rendering graph off the headless path.
   await refreshCommandCatalog();
+  const { createSessionInput, lineElicitation, tuiElicitation } = await import(
+    "./cli-interaction.js"
+  );
+  const {
+    askQuestion,
+    readInput,
+    close: closeInput,
+    inject: injectInput,
+  } = createSessionInput(isInteractive, commandCatalog);
+  mcpManager.setElicitationHandler(lineElicitation(askQuestion));
 
-  if (isInteractive) {
-    const reader = createRawInputReader({
-      commands: commandCatalog,
-    });
-    askQuestion = reader.askQuestion;
-    readInput = reader.readInput;
-    closeInput = reader.close;
-    injectInput = reader.inject;
-  } else {
-    rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-    });
-    const inputReader = createCliInputReader(rl);
-    askQuestion = inputReader.askQuestion;
-    readInput = inputReader.readInput;
-    closeInput = () => rl?.close();
-    injectInput = inputReader.inject;
-  }
-
-  // MCP elicitation bridge. The same callback serves TTY and non-TTY modes:
-  // TUI/raw readers already own the terminal, while piped CI sessions receive
-  // deterministic line prompts. Invalid or incomplete answers are declined.
-  mcpManager.setElicitationHandler(async (request) => {
-    if (request.mode === "url")
-      return handleUrlElicitation(request, {
-        confirmOpen: async (url) =>
-          /^y(?:es)?$/i.test(
-            (await askQuestion(`\n${request.message}\nOpen ${url}? [y/N] `))?.trim() ?? "",
-          ),
-        open: openExternalUrl,
-        confirmComplete: async () =>
-          (await askQuestion("After completing authentication, type accept (or cancel): "))
-            ?.trim()
-            .toLowerCase() === "accept",
-      });
-    const schema = request.requestedSchema ?? {};
-    const properties = (
-      schema.properties && typeof schema.properties === "object" ? schema.properties : {}
-    ) as Record<
-      string,
-      {
-        type?: string;
-        title?: string;
-        description?: string;
-        enum?: string[];
-        minimum?: number;
-        maximum?: number;
-      }
-    >;
-    const required = Array.isArray(schema.required)
-      ? schema.required.filter((x): x is string => typeof x === "string")
-      : [];
-    console.log(`\nMCP request: ${request.message}`);
-    const content: Record<string, string | number | boolean | string[]> = {};
-    for (const [name, field] of Object.entries(properties)) {
-      const hint = field.enum?.length ? ` [${field.enum.join("/")}]` : "";
-      const raw = await askQuestion(`${field.title ?? name}${hint}: `);
-      if (raw === null || raw.trim().toLowerCase() === "cancel") return { action: "cancel" };
-      const value = raw.trim();
-      if (!value && required.includes(name)) return { action: "decline" };
-      if (!value) continue;
-      if (field.enum && !field.enum.includes(value)) return { action: "decline" };
-      if (field.type === "boolean") content[name] = /^(true|yes|y)$/i.test(value);
-      else if (field.type === "number" || field.type === "integer") {
-        const n = Number(value);
-        if (
-          !Number.isFinite(n) ||
-          (field.minimum !== undefined && n < field.minimum) ||
-          (field.maximum !== undefined && n > field.maximum)
-        )
-          return { action: "decline" };
-        content[name] = n;
-      } else if (field.type === "array")
-        content[name] = value
-          .split(",")
-          .map((x) => x.trim())
-          .filter(Boolean);
-      else content[name] = value;
-    }
-    return { action: "accept", content };
-  });
-
-  // Permission + structured-question prompts, sharing one serialization chain.
-  const { createUserPrompters } = await import("./cli-prompts.js");
+  const { createUserPrompters, permissionKey } = await import("./cli-prompts.js");
   const { alwaysAllow, askUser, askUserQuestion, getPendingPromptCount } = createUserPrompters({
     isInteractive,
     askQuestion,
@@ -1239,6 +712,30 @@ async function main() {
           taskState: "waiting_for_model",
           waitForLock: true,
         });
+  // Both interactive paths share limit resolution, checkpoints, tool
+  // selection and live policy lookups across /cd and /resume.
+  const turnDeps = {
+    maxTurns: cliArgs.maxTurns,
+    messages,
+    tools,
+    callModel,
+    modelConfig,
+    buildTurnSystemPrompt,
+    refreshWorkspaceExtensions,
+    getWorkspaceRoot: liveWorkspace,
+    permissionClassifier,
+    permissionPolicy,
+    getPermissionPolicy: () => permissionPolicy,
+    allowedDirectories,
+    prefetch: prefetchMemories,
+    summarizeToolBatch,
+    fastModelFactory: getFastModel,
+    hooks,
+    makeCommandContext,
+    toolCheckpoint,
+    saveModelContinuation,
+  };
+
   if (isInteractive && !tuiDisabled) {
     // Official announces the mode on the TTY only, and not under --print
     // (`if (!M && process.stdout.isTTY && qP())`). Reaching here already means
@@ -1261,119 +758,49 @@ async function main() {
       );
     }
     const { runTui } = await import("./tui/run.js");
-    const { permissionKey } = await import("./cli-prompts.js");
     tuiActive = true;
-    await runTui({
-      ownedSessionIds,
-      messages,
-      tools,
-      callModel,
-      modelConfig,
-      systemPrompt,
-      // B1: live per-turn rebuild (memoized, so cheap) — MCP servers that
-      // connect mid-session and /memory or git refreshes now reach the model
-      // in the TUI path too, instead of being frozen at startup.
-      buildTurnSystemPrompt,
-      refreshWorkspaceExtensions,
-      workspaceRoot,
-      getWorkspaceRoot: liveWorkspace,
-      sessionId: session.id,
-      // Live reader: /resume rewrites session.id in place (cli-session.ts);
-      // the captured string above would go stale and split checkpoint buckets
-      // away from /rewind's (live) ctx.sessionId.
-      getSessionId: () => session.id,
-      permissionMode,
-      commands: commandCatalog,
-      hooks,
-      makeCommandContext,
-      alwaysAllow,
-      permissionKey,
-      fullscreen,
-      // M15.3: opt-in LLM permission classifier, threaded into the TUI's
-      // agent loop the same way as the line-based REPL path.
-      permissionClassifier,
-      permissionPolicy,
-      // Live policy — /cd reloads it for the new workspace mid-session.
-      getPermissionPolicy: () => permissionPolicy,
-      allowedDirectories,
-      setupElicitation: (store) => {
-        mcpManager.setElicitationHandler(async (request) => {
-          if (request.mode === "url")
-            return handleUrlElicitation(request, {
-              confirmOpen: (url) => store.askConfirmation(`${request.message}\nOpen ${url}?`),
-              open: openExternalUrl,
-              confirmComplete: () =>
-                store.askConfirmation("After completing authentication in the browser, continue?"),
+    try {
+      await runTui({
+        ...turnDeps,
+        ownedSessionIds,
+        systemPrompt,
+        workspaceRoot,
+        sessionId: session.id,
+        getSessionId: () => session.id,
+        permissionMode,
+        commands: commandCatalog,
+        alwaysAllow,
+        permissionKey,
+        fullscreen,
+        setupElicitation: (store) => mcpManager.setElicitationHandler(tuiElicitation(store)),
+        assertCurrentHistory: () => persistence.assertCurrentHistory(session.id),
+        // Explicit exit waits for the final save before unmounting the TUI.
+        onSave: (taskState, lastTerminalReason) => {
+          if (toolCheckpoint?.failure) return;
+          return persistence
+            .save(session.id, messages, {
+              taskState,
+              lastTerminalReason: normalizeFinishReason(lastTerminalReason),
+              waitForLock: true,
+            })
+            .catch((err) => {
+              console.error("Warning: TUI save failed:", formatCliError(err));
             });
-          const schema = request.requestedSchema ?? {};
-          const properties = (
-            schema.properties && typeof schema.properties === "object" ? schema.properties : {}
-          ) as Record<
-            string,
-            {
-              type?: string;
-              title?: string;
-              description?: string;
-              enum?: string[];
-              minimum?: number;
-              maximum?: number;
-            }
-          >;
-          const fields = Object.entries(properties).map(([name, field]) => ({
-            ...field,
-            name,
-            required: Array.isArray(schema.required) && schema.required.includes(name),
-          }));
-          return store.askElicitation(request.message, fields);
-        });
-      },
-      // M36: background memory/skill prefetch + (opt-in) tool-batch digest.
-      prefetch: prefetchMemories,
-      summarizeToolBatch,
-      fastModelFactory: getFastModel,
-      assertCurrentHistory: () => persistence.assertCurrentHistory(session.id),
-      // Explicit exit waits for the final save before unmounting the TUI.
-      onSave: (taskState, lastTerminalReason) => {
-        if (toolCheckpoint?.failure) return;
-        return persistence
-          .save(session.id, messages, {
-            taskState,
-            lastTerminalReason: normalizeFinishReason(lastTerminalReason),
+        },
+        onScheduledTurnSave: (scheduledInputKey) =>
+          persistence.save(session.id, messages, {
+            taskState: "waiting_for_model",
             waitForLock: true,
-          })
-          .catch((err) => {
-            console.error("Warning: TUI save failed:", formatCliError(err));
-          });
-      },
-      toolCheckpoint,
-      saveModelContinuation,
-      onScheduledTurnSave: (scheduledInputKey) =>
-        persistence.save(session.id, messages, {
-          taskState: "waiting_for_model",
-          waitForLock: true,
-          scheduledInputKey,
-        }),
-    });
-    if (toolCheckpoint?.failure) {
-      process.exitCode = 1;
-      console.error(formatCliError(toolCheckpoint.failure));
+            scheduledInputKey,
+          }),
+      });
+      if (toolCheckpoint?.failure) {
+        process.exitCode = 1;
+        console.error(formatCliError(toolCheckpoint.failure));
+      }
+    } finally {
+      await finishSession();
     }
-    // Review fix ("正常 TUI 退出不触发 SessionEnd"): every other surface
-    // (headless, line REPL) fires the SessionEnd hook — the TUI path skipped
-    // it, silently breaking exit-time hook workflows.
-    await hooks
-      .runEvent("SessionEnd", { session_id: session.id, workspace_root: workspaceRoot })
-      .catch(() => {});
-    await mcpManager.disconnectAll();
-    await disposeAllLspClients();
-    // The TUI ended (exit/EOF): running background jobs must not keep the
-    // process or their TTL timers alive past the user's exit (review fix).
-    const pendingJobs = await killOwnedSessionJobs(ownedSessionIds, "session exited");
-    if (pendingJobs.length) console.warn(`Background jobs did not stop: ${pendingJobs.join(", ")}`);
-
-    // The TUI may have saved before its normal Ink unmount cleanup ran.
-    persistOwnedBackgroundJobs();
-
     await extractOnExit();
     return;
   }
@@ -1382,40 +809,26 @@ async function main() {
   // Dynamic import: the REPL pulls the markdown/highlight.js render chain
   // (~200 files); headless runs return above without paying for it.
   const { runRepl } = await import("./cli-repl.js");
-  await runRepl({
-    toolCheckpoint,
-    saveModelContinuation,
-    onJobShutdown: persistOwnedBackgroundJobs,
-    messages,
-    tools,
-    callModel,
-    modelConfig,
-    buildTurnSystemPrompt,
-    refreshWorkspaceExtensions,
-    getWorkspaceRoot: liveWorkspace,
-    permissionModeState,
-    permissionClassifier,
-    permissionPolicy,
-    // Live policy — /cd reloads it for the new workspace mid-session.
-    getPermissionPolicy: () => permissionPolicy,
-    allowedDirectories,
-    prefetch: prefetchMemories,
-    summarizeToolBatch,
-    fastModelFactory: getFastModel,
-    hooks,
-    mcpManager,
-    state,
-    askUser,
-    askUserQuestion,
-    readInput,
-    closeInput,
-    injectInput,
-    getPendingPromptCount,
-    makeCommandContext,
-    isInteractive,
-    quiet,
-    getShowTokens: () => uiState.showTokens,
-  });
+  try {
+    await runRepl({
+      ...turnDeps,
+      onJobShutdown: persistOwnedBackgroundJobs,
+      permissionModeState,
+      mcpManager,
+      state,
+      askUser,
+      askUserQuestion,
+      readInput,
+      closeInput,
+      injectInput,
+      getPendingPromptCount,
+      isInteractive,
+      quiet,
+      getShowTokens: () => uiState.showTokens,
+    });
+  } finally {
+    unregisterNotificationHook();
+  }
 
   await extractOnExit();
 }

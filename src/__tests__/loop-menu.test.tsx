@@ -46,7 +46,7 @@ describe("loop secondary menu", () => {
       expect((menu.lastFrame() ?? "").split("\n").length).toBeLessThanOrEqual(24);
       menu.stdin.write("1");
       await flush();
-      menu.stdin.write("\x1b[200~" + "很长的任务描述".repeat(100) + "\x1b[201~");
+      menu.stdin.write(`\x1b[200~${"很长的任务描述".repeat(100)}\x1b[201~`);
       await flush();
       expect(
         (menu.lastFrame() ?? "").split("\n").every((line) => visualWidth(line) <= columns),

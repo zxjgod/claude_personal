@@ -14,6 +14,7 @@
 
 import { describe, expect, it } from "vitest";
 import { deriveSubContext, type ToolContext } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 /** A parent context carrying every field that could leak authority. */
 function richParent(): ToolContext {
@@ -112,7 +113,7 @@ describe("deriveSubContext", () => {
     expect(deriveSubContext(parent).hooks).toBeUndefined();
     expect(deriveSubContext(parent).onSubAgentProgress).toBeUndefined();
 
-    const hooks = parent.hooks!;
+    const hooks = required(parent.hooks);
     const onSubAgentProgress = () => {};
     const wired = deriveSubContext(parent, { hooks, onSubAgentProgress });
     expect(wired.hooks).toBe(hooks);

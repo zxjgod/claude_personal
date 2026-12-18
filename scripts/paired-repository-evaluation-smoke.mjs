@@ -345,7 +345,7 @@ try {
         request_max_tokens: evidence.request_max_tokens,
       }),
     );
-    assert.equal(report.evaluator_version, 24);
+    assert.equal(report.evaluator_version, 25);
     matchingInput ??= result.input_hash;
     assert.equal(result.input_hash, matchingInput);
     verifyResult(result, scenario, evidence);

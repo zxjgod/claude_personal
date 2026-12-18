@@ -19,6 +19,7 @@ import {
   updateActiveLoop,
 } from "../loop-runtime.js";
 import { defaultLoopConfig, loopConfig, persistLoopConfig } from "../loop-settings.js";
+import { required } from "./fixtures/required.js";
 
 let scope: LoopScope;
 beforeEach(() => {
@@ -274,18 +275,18 @@ describe("managed loop — durable progress file (progress anchor)", () => {
       progressPath(),
       "# Loop Progress\n\n## Done\n- round 1: collected all sources\n\n## Next iteration plan\n- draft the report",
     );
-    const prompt = takeDueLoop(scope);
+    const prompt = required(takeDueLoop(scope));
     expect(prompt).toContain("[Loop progress file — current durable state]");
     expect(prompt).toContain("collected all sources");
     // Objective still leads; the first line stays the stable round marker.
-    expect(prompt!.split("\n")[0]).toMatch(/^\[Managed loop [0-9a-f-]+:\d+\]$/);
+    expect(prompt.split("\n")[0]).toMatch(/^\[Managed loop [0-9a-f-]+:\d+\]$/);
     const controller = new AbortController();
-    const ticket = beginLoopRound(scope, prompt!, controller);
+    const ticket = beginLoopRound(scope, prompt, controller);
     expect(ticket).toBeTruthy();
 
     // The display echo hides the re-injected bulk.
-    expect(displayLoopInput(prompt!)).not.toContain("collected all sources");
-    expect(displayLoopInput(prompt!)).not.toContain("[Loop progress file");
+    expect(displayLoopInput(prompt)).not.toContain("collected all sources");
+    expect(displayLoopInput(prompt)).not.toContain("[Loop progress file");
   });
 
   it("instructs the model to maintain the file, and the final round demands a written report", () => {
@@ -325,10 +326,10 @@ describe("managed loop — durable progress file (progress anchor)", () => {
       progressFile: false,
     });
     expect(() => readFileSync(progressPath())).toThrow();
-    const prompt = takeDueLoop(scope);
+    const prompt = required(takeDueLoop(scope));
     expect(prompt).not.toContain("[Loop progress file");
     const controller = new AbortController();
-    const ticket = beginLoopRound(scope, prompt!, controller);
-    expect(loopSystemInstruction(ticket!)).not.toContain("Durable state:");
+    const ticket = required(beginLoopRound(scope, prompt, controller));
+    expect(loopSystemInstruction(ticket)).not.toContain("Durable state:");
   });
 });

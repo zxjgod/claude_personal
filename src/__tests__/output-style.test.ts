@@ -43,8 +43,12 @@ describe("system-prompt integration", () => {
     );
 
     expect(base).toContain("Be concise");
+    expect(base).toContain("three short lines");
+    expect(base).toContain("Follow any requested");
     expect(explanatory).toContain("Explain your reasoning");
     expect(explanatory).not.toContain("Be concise");
+    expect(explanatory).not.toContain("three short lines");
+    expect(outputStylePrompt("learning")).not.toContain("three short lines");
   });
 
   it("keeps the OUTPUT STYLE section inside the static prefix (above the boundary)", () => {

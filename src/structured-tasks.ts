@@ -42,7 +42,10 @@ export function restoreStructuredTasks(sessionId: string, values: unknown[]): vo
     if (
       typeof entry.id !== "string" ||
       typeof entry.subject !== "string" ||
-      !["pending", "in_progress", "completed", "deleted"].includes(String(entry.status))
+      (entry.status !== "pending" &&
+        entry.status !== "in_progress" &&
+        entry.status !== "completed" &&
+        entry.status !== "deleted")
     )
       continue;
     const task: StructuredTask = {
@@ -50,7 +53,7 @@ export function restoreStructuredTasks(sessionId: string, values: unknown[]): vo
       subject: entry.subject,
       description: entry.description ?? "",
       activeForm: entry.activeForm,
-      status: entry.status === "in_progress" ? "pending" : entry.status!,
+      status: entry.status === "in_progress" ? "pending" : entry.status,
       blocks: Array.isArray(entry.blocks)
         ? entry.blocks.filter((id) => typeof id === "string")
         : [],
@@ -84,7 +87,8 @@ function wouldCreateCycle(
   const seen = new Set<string>();
   const stack = [blockedId];
   while (stack.length > 0) {
-    const current = stack.pop()!;
+    const current = stack.pop();
+    if (current === undefined) break;
     if (current === blockerId) return true;
     if (seen.has(current)) continue;
     seen.add(current);

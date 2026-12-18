@@ -204,6 +204,13 @@ describe("Anthropic stream tool arguments at the output limit", () => {
       finish();
       const remaining = [(await first).value];
       for await (const event of stream) remaining.push(event);
+      const last = remaining.at(-1);
+      expect(last?.type === "done" ? last.incompleteToolInputBytes : undefined).toBe(
+        fallback
+          ? undefined
+          : Buffer.byteLength('{"filePath":"initial-replaced.txt"') +
+              Buffer.byteLength('{"filePath":"tail.txt"'),
+      );
       const terminal = expect.objectContaining({
         type: "done",
         finish_reason: stopReason === "max_tokens" ? "length" : "tool_use",

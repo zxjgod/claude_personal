@@ -13,6 +13,7 @@ import { PersistenceManager } from "../persistence.js";
 import { query, type SDKMessage } from "../sdk.js";
 import { listRuns } from "../subagent-store.js";
 import type { Message } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const execute = promisify(execFile);
 
@@ -788,7 +789,7 @@ await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
   try {
     if (compacts)
       child.stdin.write(
-        JSON.stringify({
+        `${JSON.stringify({
           type: "user",
           message: {
             role: "user",
@@ -800,7 +801,7 @@ await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
               },
             ],
           },
-        }) + "\n",
+        })}\n`,
       );
     await Promise.race([
       completedBatch,
@@ -912,7 +913,7 @@ await import(${JSON.stringify(pathToFileURL(path.resolve("src/cli.ts")).href)});
     if (compacts) {
       expect(summaryCalls).toBe(3);
       expect(
-        summaryInputs.slice(1).every((messages) => messages.length < summaryInputs[0]!.length),
+        summaryInputs.slice(1).every((messages) => messages.length < summaryInputs[0].length),
       ).toBe(true);
       expect(JSON.stringify(summaryInputs[2])).toContain(firstSection);
       expect(JSON.stringify(resumedHistory)).toContain(finalSummary);
@@ -1281,7 +1282,7 @@ it.each([
   try {
     if (interrupt)
       child.stdin.write(
-        JSON.stringify({ type: "user", message: { role: "user", content: correction } }) + "\n",
+        `${JSON.stringify({ type: "user", message: { role: "user", content: correction } })}\n`,
       );
     let draftTimer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1303,11 +1304,11 @@ it.each([
     expect([...staged].sort()).toEqual([...roles]);
     if (interrupt) {
       child.stdin.write(
-        JSON.stringify({
+        `${JSON.stringify({
           type: "control_request",
           request_id: "interrupt-draft",
           request: { subtype: "interrupt" },
-        }) + "\n",
+        })}\n`,
       );
       await expect.poll(() => stdout.includes('"type":"result"'), { timeout: 8000 }).toBe(true);
       expect(await terminal).toMatchObject({ is_error: true });
@@ -1333,7 +1334,7 @@ it.each([
     const persistence = new PersistenceManager(root);
     const snapshot = await persistence.load(sessionId);
     for (const role of roles) {
-      const record = interrupted.find(({ prompt }) => prompt === `DRAFT_${role}`)!;
+      const record = required(interrupted.find(({ prompt }) => prompt === `DRAFT_${role}`));
       expect(record.status).toBe(interrupt ? "completed" : "interrupted");
       expect(snapshot?.messages).toContainEqual(
         expect.objectContaining({
@@ -1356,7 +1357,7 @@ it.each([
             }),
         }),
       );
-      expect(fs.readFileSync(path.join(record.worktree!.path, source(role)), "utf8")).toBe(
+      expect(fs.readFileSync(path.join(required(record.worktree).path, source(role)), "utf8")).toBe(
         draftText(role),
       );
     }
@@ -1439,8 +1440,8 @@ it.each([
     const completed = listRuns(root, sessionId);
     expect(completed).toHaveLength(roles.length);
     for (const role of roles) {
-      const original = interrupted.find(({ prompt }) => prompt === `DRAFT_${role}`)!;
-      const record = completed.find(({ agentId }) => agentId === original.agentId)!;
+      const original = required(interrupted.find(({ prompt }) => prompt === `DRAFT_${role}`));
+      const record = required(completed.find(({ agentId }) => agentId === original.agentId));
       expect(parentHistory).toContainEqual(
         expect.objectContaining({
           role: "tool",
@@ -1467,7 +1468,7 @@ it.each([
         }),
       );
       expect(record).toMatchObject({ status: "completed", worktree: original.worktree });
-      expect(fs.readFileSync(path.join(record.worktree!.path, source(role)), "utf8")).toBe(
+      expect(fs.readFileSync(path.join(required(record.worktree).path, source(role)), "utf8")).toBe(
         compact ? `${contents(correctedMode)}${receipt}\n` : contents(`${role}-verified`),
       );
       expect(fs.readFileSync(path.join(root, source(role)), "utf8")).toBe(base);
@@ -1696,7 +1697,7 @@ asyncio.run(asyncio.wait_for(main(), 20))
           },
         ]);
         if (pythonRecovery !== undefined) expect(pythonRecovery).toEqual(frame.workflow_recovery);
-        const checkpoint = frame.workflow_recovery![0];
+        const checkpoint = required(frame.workflow_recovery)[0];
         sendPrompt(
           `RECOVER_WORKFLOW ${checkpoint.checkpoint_id} ${checkpoint.unconfirmed_workers[0].invocation_id}`,
         );

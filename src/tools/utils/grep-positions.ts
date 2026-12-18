@@ -33,10 +33,12 @@ export function* parseRipgrepPositions(
     let filePath = stdout.slice(start, separator);
     start = end + 1;
     // A binary-file notice can precede the next NUL-terminated filename.
-    while (!versions.has(filePath)) {
+    let version = versions.get(filePath);
+    while (version === undefined) {
       const newline = filePath.indexOf("\n");
       if (newline < 0) throw new Error("Unrecognized path in ripgrep match coordinates.");
       filePath = filePath.slice(newline + 1);
+      version = versions.get(filePath);
     }
 
     const recordEnd = stdout[end - 1] === "\r" ? end - 1 : end;
@@ -54,7 +56,7 @@ export function* parseRipgrepPositions(
       lineStart,
       byteOffset,
       match: fields[4],
-      version: versions.get(filePath)!,
+      version,
     };
   }
 }

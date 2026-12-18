@@ -51,7 +51,7 @@ export const rewindCommand: SlashCommand = {
     // user turn (1-based). Its checkpoint tag — read straight off the message
     // object — identifies the boundary to restore, including resumed turns.
     // Untagged legacy messages can only rewind the conversation.
-    const cutAt = userIdx[Math.max(0, userIdx.length - n)]!;
+    const cutAt = userIdx[Math.max(0, userIdx.length - n)];
     const cpTurn = turnOfMessage(messages[cutAt] as Message, ctx.sessionId);
     let restored = 0;
     let deleted = 0;

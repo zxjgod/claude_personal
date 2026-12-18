@@ -179,7 +179,8 @@ function mergeTeam(
   }
   for (const member of local) {
     const prior = before?.get(member.id);
-    const current = revisions.get(member.id)!;
+    const current = revisions.get(member.id);
+    if (!current) throw new Error(`Team revision missing for ${member.id}`);
     if (prior?.fingerprint === current.fingerprint || held.has(member.id)) continue;
     const persisted = merged.get(member.id);
     // An edit to an old member can't replace a newer instance or undo deletion.
@@ -204,7 +205,8 @@ function bindPersistentTeamTurns(file: string, sessionId: string): void {
       const disk = readRuntime(file);
       const persisted = storedTeam(disk?.team).get(agent.id);
       if (!persisted || teamMemberInstance(persisted) !== teamMemberInstance(agent)) return;
-      const member = readTeamMember(persisted)!;
+      const member = readTeamMember(persisted);
+      if (!member) return;
       const owner = teamTurnOwners(disk?.teamTurnOwners).get(agent.id);
       if (persisted.status === "running" && owner && processIsAlive(owner.pid)) {
         member.status = "running";
@@ -256,8 +258,9 @@ function bindPersistentTeamTurns(file: string, sessionId: string): void {
         const { scope: _scope, ...local } = agent;
         const member =
           persisted && teamMemberInstance(persisted) === instance
-            ? readTeamMember(persisted)!
+            ? readTeamMember(persisted)
             : local;
+        if (!member) throw new Error(`Invalid stored team member: ${agent.id}`);
         const running: StoredTeamMember = {
           ...member,
           messages: [...member.messages, input],

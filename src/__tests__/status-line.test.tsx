@@ -5,6 +5,7 @@
 import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { StatusLine, shimmerParts } from "../tui/StatusLine.js";
+import { required } from "./fixtures/required.js";
 
 describe("shimmerParts", () => {
   it("reconstructs the original label from its three spans", () => {
@@ -37,7 +38,7 @@ describe("StatusLine", () => {
     const { lastFrame } = render(
       <StatusLine label="Thinking" startedAt={Date.now()} tokens={0} activityAt={Date.now()} />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Thinking");
     expect(frame).not.toContain("tokens");
   });
@@ -52,7 +53,7 @@ describe("StatusLine", () => {
         cycleVerbs
       />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     // The verb is deterministic for the seed; whatever it is, it ends with the
     // official ellipsis and is NOT the static label.
     expect(frame).toContain("…");

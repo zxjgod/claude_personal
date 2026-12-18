@@ -18,6 +18,7 @@ import {
 import { PersistenceManager } from "../persistence.js";
 import { MemorySaveTool } from "../tools/extended/memory-save.js";
 import type { Message, ModelCaller, ToolContext } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 let tmpDir: string;
 
@@ -73,7 +74,7 @@ it("extracts only tagged turns into visited projects after resume, including opt
     content: "legacy response",
   });
   await persistence.save(id, messages);
-  const restored = (await persistence.loadForResume(id))!;
+  const restored = required(await persistence.loadForResume(id));
   const prompts: string[] = [];
   const callModel: ModelCaller = async function* (history) {
     prompts.push(JSON.stringify(history));
@@ -125,8 +126,8 @@ describe("MemorySaveTool", () => {
     expect(result.metadata?.summary).toBe("Memory saved");
     const stored = new MemoryStore(tmpDir).list();
     expect(stored).toHaveLength(1);
-    expect(stored[0]!.text).toContain("pnpm test");
-    expect(stored[0]!.source).toBe("manual");
+    expect(stored[0].text).toContain("pnpm test");
+    expect(stored[0].source).toBe("manual");
   });
 
   it("dedupes an identical repeat save", async () => {
@@ -206,10 +207,10 @@ describe("autoExtractMemoriesOnExit", () => {
       changes: [{ path: "src/a.ts", kind: "modified", edits: 1, updatedAt: 1 }],
     });
     expect(written).toHaveLength(1);
-    expect(written[0]!.text).toContain("Fridays");
+    expect(written[0].text).toContain("Fridays");
     const stored = new MemoryStore(tmpDir).list();
     expect(stored).toHaveLength(1);
-    expect(stored[0]!.tags).toContain("preference");
+    expect(stored[0].tags).toContain("preference");
   });
 
   it("merges the model-assisted pass when enabled", async () => {
@@ -225,8 +226,8 @@ describe("autoExtractMemoriesOnExit", () => {
       modelConfig: { provider: "openai", model: "t", apiKey: "k" },
     });
     expect(written).toHaveLength(1);
-    expect(written[0]!.text).toBe("User prefers concise answers");
-    expect(written[0]!.source).toBe("model");
+    expect(written[0].text).toBe("User prefers concise answers");
+    expect(written[0].source).toBe("model");
   });
 
   it("never throws when the model pass fails", async () => {
@@ -243,7 +244,7 @@ describe("autoExtractMemoriesOnExit", () => {
     });
     // The heuristic preference line still lands; the model pass contributed 0.
     expect(written).toHaveLength(1);
-    expect(written[0]!.text).toContain("strict mode");
+    expect(written[0].text).toContain("strict mode");
   });
 
   it("returns [] when nothing durable is found", async () => {

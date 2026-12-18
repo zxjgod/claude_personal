@@ -12,8 +12,8 @@ import {
   retryAfterMsFrom,
   sleep,
 } from "../error-recovery.js";
-
 import { describeModelError, isTransientConnectionError } from "../model-error-diagnostics.js";
+import { required } from "./fixtures/required.js";
 
 function state(overrides: Partial<Parameters<typeof handleModelError>[1]> = {}) {
   return {
@@ -56,10 +56,10 @@ describe("retryAfterMsFrom (unit normalization)", () => {
 
   it("parses the HTTP-date form", () => {
     const future = new Date(Date.now() + 3_000).toUTCString();
-    const ms = retryAfterMsFrom(httpError(503, "x", { "retry-after": future }));
+    const ms = required(retryAfterMsFrom(httpError(503, "x", { "retry-after": future })));
     expect(ms).not.toBeNull();
-    expect(ms!).toBeGreaterThan(1_000);
-    expect(ms!).toBeLessThanOrEqual(3_500);
+    expect(ms).toBeGreaterThan(1_000);
+    expect(ms).toBeLessThanOrEqual(3_500);
   });
 
   it("returns null when nothing usable is present (including a legit 0 kept as 0)", () => {

@@ -1,8 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { z } from "zod";
 import { ccrPath } from "./workspace-config.js";
 
 export interface SandboxPolicy {
+  error?: string;
   enabled: boolean;
   network: "allow" | "deny";
   allowedDirectories?: string[];
@@ -10,28 +12,39 @@ export interface SandboxPolicy {
   native?: boolean;
 }
 
-const DEFAULT: SandboxPolicy = { enabled: false, network: "deny" };
+const policySchema = z.strictObject({
+  enabled: z.boolean(),
+  native: z.boolean().optional(),
+  network: z.enum(["allow", "deny"]).default("deny"),
+  allowedDirectories: z.array(z.string().trim().min(1)).optional(),
+  deniedCommands: z.array(z.string().trim().min(1)).optional(),
+});
 
 export function loadSandboxPolicy(workspaceRoot: string): SandboxPolicy {
+  const file = ccrPath(workspaceRoot, "sandbox.json");
   try {
-    const value = JSON.parse(
-      fs.readFileSync(ccrPath(workspaceRoot, "sandbox.json"), "utf8"),
-    ) as Partial<SandboxPolicy>;
+    // Distinguish an absent optional policy from a broken link or a file that
+    // disappears after discovery. Every error after discovery refuses execution.
+    const fileInfo = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!fileInfo) return { enabled: false, network: "deny" };
+    if (!(fileInfo.isSymbolicLink() ? fs.statSync(file) : fileInfo).isFile())
+      throw new Error("Expected a regular sandbox policy file");
+    const value = policySchema.parse(
+      JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")),
+    );
     return {
-      enabled: value.enabled === true,
-      network: value.network === "allow" ? "allow" : "deny",
-      allowedDirectories: Array.isArray(value.allowedDirectories)
-        ? value.allowedDirectories
-            .filter((x): x is string => typeof x === "string")
-            .map((x) => path.resolve(workspaceRoot, x))
-        : [workspaceRoot],
-      deniedCommands: Array.isArray(value.deniedCommands)
-        ? value.deniedCommands.filter((x): x is string => typeof x === "string")
-        : [],
-      native: value.native === true,
+      ...value,
+      allowedDirectories: (value.allowedDirectories ?? ["."]).map((dir) =>
+        path.resolve(workspaceRoot, dir),
+      ),
     };
   } catch {
-    return { ...DEFAULT };
+    return {
+      enabled: true,
+      network: "deny",
+      error:
+        "Sandbox policy .claude/sandbox.json is invalid or unreadable. Shell execution refused.",
+    };
   }
 }
 
@@ -54,10 +67,13 @@ function normalizeForMatching(command: string): string {
   return command.replace(/["'^`]/g, "").toLowerCase();
 }
 
-/** Path-comparison normalizer: Windows paths are case-insensitive, POSIX ones
- *  are not (see normalizeForContainment in tools/utils/path.ts, same rule). */
-function normalizePath(p: string): string {
-  return process.platform === "win32" ? p.toLowerCase() : p;
+function containsDirectory(root: string, cwd: string): boolean {
+  try {
+    const relative = path.relative(fs.realpathSync.native(root), cwd);
+    return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
+  } catch {
+    return false;
+  }
 }
 
 export function sandboxViolation(
@@ -65,15 +81,16 @@ export function sandboxViolation(
   command: string,
   cwd: string,
 ): string | undefined {
+  if (policy.error) return policy.error;
   if (!policy.enabled) return undefined;
   const roots = policy.allowedDirectories ?? [cwd];
-  const cwdN = normalizePath(path.resolve(cwd));
-  if (
-    !roots.some((root) => {
-      const rootN = normalizePath(root);
-      return cwdN === rootN || cwdN.startsWith(`${rootN}${path.sep}`);
-    })
-  )
+  let physicalCwd: string;
+  try {
+    physicalCwd = fs.realpathSync.native(cwd);
+  } catch {
+    return `Sandbox could not resolve working directory: ${cwd}`;
+  }
+  if (!roots.some((root) => containsDirectory(root, physicalCwd)))
     return `Sandbox denied working directory: ${cwd}`;
   const normalized = normalizeForMatching(command);
   if (policy.deniedCommands?.length) {

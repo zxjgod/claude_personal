@@ -11,6 +11,7 @@ import { agentLoop } from "../agent-loop.js";
 import * as auditLog from "../audit-log.js";
 import { MCPManager } from "../mcp/index.js";
 import type { AskUserFn, Message, ModelCaller, ToolContext } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 function remoteTool(name: string, description = `tool ${name}`) {
   return {
@@ -109,9 +110,9 @@ describe("MCPManager.refreshServerTools (S2)", () => {
     });
     await manager.refreshServerTools("echo");
     expect(listCalls).toBe(1);
-    const tool = manager.getAllTools().find((t) => t.name === "mcp__echo__say");
+    const tool = required(manager.getAllTools().find((t) => t.name === "mcp__echo__say"));
     expect(tool).toBeTruthy();
-    const result = await tool!.call({ word: "hi" }, {
+    const result = await tool.call({ word: "hi" }, {
       workspaceRoot: process.cwd(),
       sessionId: "s",
       permissionMode: "default",

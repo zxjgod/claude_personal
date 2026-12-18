@@ -57,7 +57,8 @@ describe("GitHub Actions CI gate", () => {
   it("runs the full quality gate including smoke", () => {
     expect(ci).toContain("npm run typecheck");
     expect(ci).toContain("npm run check");
-    expect(ci).toContain("npm test");
+    expect(ci).toContain("npm run docs:sync -- --check");
+    expect(ci).toContain("npm test -- --coverage");
     expect(ci).toContain("npm run test:evaluation");
     expect(ci).toContain("npm run smoke");
     expect(ci).toContain("npm run smoke:package");

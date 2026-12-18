@@ -12,12 +12,13 @@ import { render } from "ink-testing-library";
 import { describe, expect, it } from "vitest";
 import { renderMarkdown } from "../tui/markdown.js";
 import { StreamingMarkdown } from "../tui/StreamingMarkdown.js";
+import { required } from "./fixtures/required.js";
 
 describe("StreamingMarkdown", () => {
   it("renders completed markdown blocks (headers, bold) with markers consumed", () => {
     const text = "# Title\n\nSome **bold** word.\n";
     const { lastFrame } = render(<StreamingMarkdown>{text}</StreamingMarkdown>);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Title");
     expect(frame).toContain("bold");
     // Once a block has settled, its markdown markers are consumed.
@@ -28,7 +29,7 @@ describe("StreamingMarkdown", () => {
   it("renders a bullet list as bullets, not raw dashes", () => {
     const text = "- one\n- two\n- three\n\n";
     const { lastFrame } = render(<StreamingMarkdown>{text}</StreamingMarkdown>);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("one");
     expect(frame).toContain("two");
     expect(frame).toContain("three");
@@ -39,7 +40,7 @@ describe("StreamingMarkdown", () => {
     // split inside it. The fenced line should still be visible.
     const text = "intro paragraph\n\n```js\nconst x = 1;\n";
     const { lastFrame } = render(<StreamingMarkdown>{text}</StreamingMarkdown>);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("intro paragraph");
     expect(frame).toContain("const x = 1;");
   });
@@ -49,13 +50,13 @@ describe("StreamingMarkdown", () => {
     // with ever-longer text — the stable-prefix ref persists across rerenders,
     // exactly as it does when the live store appends deltas.
     const chunks = ["# He", "ading\n\npara", "graph with **bo", "ld**.\n\n"];
-    const { lastFrame, rerender } = render(<StreamingMarkdown>{chunks[0]!}</StreamingMarkdown>);
-    let acc = chunks[0]!;
+    const { lastFrame, rerender } = render(<StreamingMarkdown>{chunks[0]}</StreamingMarkdown>);
+    let acc = chunks[0];
     for (let i = 1; i < chunks.length; i++) {
-      acc += chunks[i]!;
+      acc += chunks[i];
       rerender(<StreamingMarkdown>{acc}</StreamingMarkdown>);
     }
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Heading");
     expect(frame).toContain("paragraph with");
     expect(frame).toContain("bold");

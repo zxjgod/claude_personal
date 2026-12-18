@@ -571,8 +571,7 @@ export function takeDueLoop(scope: LoopScope, now = Date.now()): string | null {
     return null;
   }
   if (
-    !record ||
-    record.status !== "waiting" ||
+    record?.status !== "waiting" ||
     record.deliveryPending ||
     record.nextRunAt === null ||
     record.nextRunAt > now
@@ -605,8 +604,7 @@ export function beginLoopRound(
   const record = currentLoop(scope);
   if (remote.has(key(scope))) return null;
   if (
-    !record ||
-    record.status !== "waiting" ||
+    record?.status !== "waiting" ||
     !record.deliveryPending ||
     prompt.split("\n")[0] !== loopInput(record).split("\n")[0]
   )

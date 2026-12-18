@@ -467,8 +467,9 @@ async function runNodeFallback(
   // A `glob`/`include` filter wins over `type` when both are given (the model
   // rarely passes both; rg already handles the combination exactly).
   const patterns: string[] = [];
-  if (input.glob || input.include) patterns.push(input.glob ?? input.include!);
-  else if (input.type && TYPE_GLOB[input.type]) patterns.push(TYPE_GLOB[input.type]!);
+  const pattern = input.glob || input.include;
+  if (pattern) patterns.push(pattern);
+  else if (input.type && TYPE_GLOB[input.type]) patterns.push(TYPE_GLOB[input.type]);
   if (patterns.length === 0) patterns.push("**/*");
 
   const files = fs.statSync(searchDir).isFile()
@@ -615,7 +616,7 @@ async function runNodeFallback(
           for (let j = start; j <= end; j++) {
             const sep = j === i ? ":" : "-";
             const prefix = showLineNum ? `${relPath}:${j + 1}${sep}` : "";
-            results.push(`${prefix}${contentLines[j]!.trim()}`);
+            results.push(`${prefix}${contentLines[j].trim()}`);
           }
         }
         if (results.length >= collectLimit) break;

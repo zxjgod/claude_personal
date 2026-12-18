@@ -36,7 +36,7 @@ export type ToolsSelection =
 function occurrences(argv: string[], flag: string): Array<{ inline: boolean; value?: string }> {
   const found: Array<{ inline: boolean; value?: string }> = [];
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
+    const arg = argv[i];
     if (arg === flag) found.push({ inline: false });
     else if (arg.startsWith(`${flag}=`))
       found.push({ inline: true, value: arg.slice(flag.length + 1) });
@@ -57,7 +57,7 @@ function occurrences(argv: string[], flag: string): Array<{ inline: boolean; val
 function valueTokens(argv: string[], index: number): string[] {
   const tokens: string[] = [];
   for (let i = index + 1; i < argv.length; i++) {
-    const arg = argv[i]!;
+    const arg = argv[i];
     if (arg.startsWith("-")) break;
     tokens.push(arg);
   }
@@ -86,7 +86,7 @@ export function parseToolsSelection(argv: string[]): ToolsSelection | undefined 
   let sawEmpty = false;
   let sawAll = false;
   for (let h = 0; h < hits.length; h++) {
-    const hit = hits[h]!;
+    const hit = hits[h];
     let tokens: string[];
     if (hit.inline) {
       tokens = [hit.value ?? ""];
@@ -129,7 +129,7 @@ export function parseToolsSelection(argv: string[]): ToolsSelection | undefined 
 function findFlagIndex(argv: string[], flag: string, ordinal: number): number {
   let seen = 0;
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
+    const arg = argv[i];
     if (arg === flag || arg.startsWith(`${flag}=`)) {
       if (seen === ordinal) return i;
       seen++;
@@ -149,7 +149,7 @@ export function toolAllowed(selection: ToolsSelection | undefined, toolName: str
 export function parseEffortFlag(argv: string[]): EffortLevel | undefined {
   const hits = occurrences(argv, "--effort");
   if (hits.length === 0) return undefined;
-  const last = hits[hits.length - 1]!;
+  const last = hits[hits.length - 1];
   const raw = last.inline
     ? last.value
     : valueTokens(argv, findFlagIndex(argv, "--effort", hits.length - 1)).join(" ");
@@ -173,13 +173,13 @@ export function parseFallbackModels(argv: string[]): string[] | undefined {
   if (hits.length === 0) return undefined;
   const models: string[] = [];
   for (let h = 0; h < hits.length; h++) {
-    const hit = hits[h]!;
+    const hit = hits[h];
     const raw = hit.inline
       ? (hit.value ?? "")
       : (() => {
           const index = findFlagIndex(argv, "--fallback-model", h);
           if (index < 0) return "";
-          return argv[index + 1] && !argv[index + 1]!.startsWith("-") ? argv[index + 1]! : "";
+          return argv[index + 1] && !argv[index + 1].startsWith("-") ? argv[index + 1] : "";
         })();
     for (const part of raw.split(",")) {
       const name = part.trim();
@@ -205,7 +205,7 @@ export function parseDebugFlags(argv: string[]): DebugFlags | undefined {
   if (debug.length === 0 && file.length === 0) return undefined;
   let filter = "all";
   if (debug.length > 0) {
-    const hit = debug[debug.length - 1]!;
+    const hit = debug[debug.length - 1];
     const raw = hit.inline
       ? (hit.value ?? "")
       : (() => {
@@ -216,7 +216,7 @@ export function parseDebugFlags(argv: string[]): DebugFlags | undefined {
   }
   const flags: DebugFlags = { enabled: true, filter };
   if (file.length > 0) {
-    const hit = file[file.length - 1]!;
+    const hit = file[file.length - 1];
     const raw = hit.inline
       ? (hit.value ?? "")
       : (argv[findFlagIndex(argv, "--debug-file", file.length - 1) + 1] ?? "");
@@ -231,7 +231,7 @@ export function parseSessionName(argv: string[]): string | undefined {
   for (const flag of ["--name", "-n"]) {
     const hits = occurrences(argv, flag);
     if (hits.length === 0) continue;
-    const hit = hits[hits.length - 1]!;
+    const hit = hits[hits.length - 1];
     const raw = hit.inline
       ? (hit.value ?? "")
       : (argv[findFlagIndex(argv, flag, hits.length - 1) + 1] ?? "");
@@ -257,7 +257,7 @@ export function parseWorktreeFlag(argv: string[]): { name?: string } | undefined
   for (const flag of ["--worktree", "-w"]) {
     const hits = occurrences(argv, flag);
     if (hits.length === 0) continue;
-    const last = hits[hits.length - 1]!;
+    const last = hits[hits.length - 1];
     if (!last.inline) {
       const next = argv[findFlagIndex(argv, flag, hits.length - 1) + 1];
       return next && !next.startsWith("-") && next.trim() ? { name: next.trim() } : {};
@@ -297,7 +297,7 @@ const FALSY_FLAG_VALUES = ["0", "false", "no", "off"];
 export function parsePromptSuggestions(argv: string[]): boolean {
   const hits = occurrences(argv, "--prompt-suggestions");
   if (hits.length === 0) return false;
-  const last = hits[hits.length - 1]!;
+  const last = hits[hits.length - 1];
   const raw = last.inline
     ? last.value
     : argv[findFlagIndex(argv, "--prompt-suggestions", hits.length - 1) + 1];
@@ -456,7 +456,7 @@ export function parseFromPrFlag(
 export function parseInlineAgentsJson(argv: string[]): string | undefined {
   const hits = occurrences(argv, "--agents");
   if (hits.length === 0) return undefined;
-  const last = hits[hits.length - 1]!;
+  const last = hits[hits.length - 1];
   if (last.inline) {
     if (last.value === undefined) throw new Error("--agents requires a JSON object");
     return last.value;
@@ -477,7 +477,7 @@ export function parseInlineAgentsJson(argv: string[]): string | undefined {
 export function parseSessionAgent(argv: string[]): string | undefined {
   const hits = occurrences(argv, "--agent");
   if (hits.length === 0) return undefined;
-  const last = hits[hits.length - 1]!;
+  const last = hits[hits.length - 1];
   const raw = last.inline ? last.value : argv[findFlagIndex(argv, "--agent", hits.length - 1) + 1];
   // A value starting with "-" is the next flag, not an agent name. Accepting it
   // would make `--agent --print` select an agent literally named "--print" and

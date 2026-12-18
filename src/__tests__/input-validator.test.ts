@@ -42,7 +42,7 @@ describe("InputValidator", () => {
 
   describe("validateCommand", () => {
     it("should reject commands exceeding maximum length", () => {
-      const longCommand = "echo " + "a".repeat(100001);
+      const longCommand = `echo ${"a".repeat(100001)}`;
       const result = InputValidator.validateCommand(longCommand);
       expect(result.valid).toBe(false);
       expect(result.error).toContain("exceeds maximum length");
@@ -106,7 +106,7 @@ describe("InputValidator", () => {
 
   describe("validateUrl", () => {
     it("should reject URLs exceeding maximum length", () => {
-      const longUrl = "http://example.com/" + "a".repeat(8200);
+      const longUrl = `http://example.com/${"a".repeat(8200)}`;
       const result = InputValidator.validateUrl(longUrl);
       expect(result.valid).toBe(false);
       expect(result.error).toContain("exceeds maximum length");

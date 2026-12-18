@@ -64,7 +64,7 @@ describe("corrupt settings file", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(readSettingsFile(file)).toEqual({});
     expect(spy).toHaveBeenCalledOnce();
-    expect(spy.mock.calls[0]![0]).toContain("deny rules");
+    expect(spy.mock.calls[0][0]).toContain("deny rules");
   });
 
   it("a missing file stays silent", () => {
@@ -150,7 +150,7 @@ describe("ToolRegistry canonical collision", () => {
     reg.register(fakeTool("read"));
     reg.register(fakeTool("Read")); // collides canonically — must warn
     expect(spy).toHaveBeenCalledOnce();
-    expect(spy.mock.calls[0]![0]).toContain("canonically collides");
+    expect(spy.mock.calls[0][0]).toContain("canonically collides");
     // Exact-name duplicates still throw.
     expect(() => reg.register(fakeTool("read"))).toThrow(/already registered/);
     // Both stay registered and resolve distinctly by exact name.
@@ -181,7 +181,7 @@ describe("applyToolResultBudget no-amplify", () => {
       tailChars: 8,
     });
     expect(out.changed).toBe(0);
-    expect(out.messages[0]!.content).toBe(content);
+    expect(out.messages[0].content).toBe(content);
   });
 
   it("trims when the saving is real", () => {
@@ -194,7 +194,7 @@ describe("applyToolResultBudget no-amplify", () => {
       tailChars: 100,
     });
     expect(out.changed).toBe(1);
-    expect((out.messages[0]!.content as string).length).toBeLessThan(content.length);
+    expect((out.messages[0].content as string).length).toBeLessThan(content.length);
   });
 });
 

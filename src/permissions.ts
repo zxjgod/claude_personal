@@ -54,12 +54,9 @@ function logPermissionDecision(
  */
 type DangerousSeverity = "catastrophic" | "high";
 
-interface DangerousCheck {
-  dangerous: boolean;
-  reason?: string;
-  /** Set whenever dangerous is true. */
-  severity?: DangerousSeverity;
-}
+type DangerousCheck =
+  | { dangerous: false; reason?: never; severity?: never }
+  | { dangerous: true; reason: string; severity: DangerousSeverity };
 
 export function checkDangerousPattern(
   toolName: string,
@@ -535,8 +532,8 @@ export function parseClassifierVerdict(text: string): ClassifierResult {
   for (const raw of text.trim().split("\n")) {
     const m = /^(BLOCK|CONFIRM|ALLOW)\s*\|(.*)$/i.exec(raw.trim());
     if (!m) continue;
-    const verdict = m[1]!.toUpperCase();
-    const reason = m[2]!.trim();
+    const verdict = m[1].toUpperCase();
+    const reason = m[2].trim();
     if (verdict === "BLOCK") {
       return { block: true, reason: reason || undefined, verdict: "BLOCK" };
     }

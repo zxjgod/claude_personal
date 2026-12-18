@@ -155,8 +155,8 @@ export function instructionAttachment(
   const files = loadProjectInstructions(workspace, path.resolve(workspace, target)).filter(
     (file) => {
       const fingerprint = `${file.path}\0${file.content}`;
-      if (loaded!.has(fingerprint)) return false;
-      loaded!.add(fingerprint);
+      if (loaded.has(fingerprint)) return false;
+      loaded.add(fingerprint);
       return true;
     },
   );

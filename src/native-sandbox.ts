@@ -77,19 +77,10 @@ export function trimToUtf8Boundary(buf: Buffer, end: number): number {
  *     Quote and backslash are built from their char codes instead, so this
  *     file cannot regress into the bug that made the runner 100% fail to
  *     compile.
- *  2. CreateProcessAsUser under a restricted token needs privileges a normal
- *     (non-admin) user session does not have. If it fails we fall back to a
- *     plain CreateProcess — still CREATE_SUSPENDED, still inside the
- *     kill-on-close Job Object — so resource limits and timeout teardown
- *     work everywhere; token lockdown applies only where it can. The fallback
- *     is NOT silent (Top10 #7): the C# Warn() emits a sentinel line prefixed
- *     `ccr-sandbox: WARNING:` on the host's stderr; the TS side strips
- *     sentinel lines out of result.stderr (so a clean command's stderr stays
- *     empty) and escalates the first one per process into a single console
- *     notice — see splitSandboxWarnings / reportSandboxDegraded. Every HARD
- *     failure still reports its win32 error on the host's stderr, which the
- *     Promise below forwards into the result. Swallowing those streams once
- *     turned every setup failure into a mysterious `code:1, no output`.
+ *  2. Only CreateProcessAsUser with a restricted token may launch the
+ *     command. Token setup failures return before spawning. The child stays
+ *     suspended until it belongs to a kill-on-close job. Report failures
+ *     through the host's stderr and the reserved startup-error code range.
  *
  * Known limitation (inherent to the `( )` grouping that keeps a user-side
  * `1>&2` from stealing our redirections): an UNQUOTED, unbalanced `)` in the
@@ -115,58 +106,6 @@ export function trimToUtf8Boundary(buf: Buffer, end: number): number {
  */
 const MAX_CAPTURE_BYTES = 10 * 1024 * 1024;
 
-/** Sentinel prefix for degraded-isolation warnings emitted by the embedded
- *  C# Warn(). These lines are host diagnostics, NOT command output:
- *  splitSandboxWarnings strips them from result.stderr and escalates the
- *  first one per process via reportSandboxDegraded. */
-const SANDBOX_WARN_PREFIX = "ccr-sandbox: WARNING:";
-
-/**
- * Split the sandbox host's stderr into (clean diagnostics, degraded-isolation
- * warnings). Clean command runs must keep `result.stderr === ""` — the win32
- * e2e tests enforce this — so sentinel lines may never leak into it. Hard
- * failures (`ccr-sandbox: <op> failed ...`) do NOT carry the WARNING prefix
- * and stay in the clean text on purpose.
- */
-export function splitSandboxWarnings(hostStderr: string): {
-  clean: string;
-  warnings: string[];
-} {
-  const warnings: string[] = [];
-  const kept: string[] = [];
-  for (const line of hostStderr.split("\n")) {
-    const bare = line.replace(/\r$/, "");
-    if (bare.startsWith(SANDBOX_WARN_PREFIX)) {
-      const detail = bare.slice(SANDBOX_WARN_PREFIX.length).trim();
-      if (detail) warnings.push(detail);
-      continue; // drop the sentinel line entirely
-    }
-    kept.push(line);
-  }
-  return { clean: kept.join("\n"), warnings };
-}
-
-let warnedDegraded = false;
-
-/**
- * Escalate degraded isolation (restricted token / CreateProcessAsUser
- * unavailable → the command ran with an unrestricted token) to a single
- * per-process console notice. Once per process on purpose: on machines where
- * the fallback is the norm, warning per command would flood transcripts.
- */
-export function reportSandboxDegraded(warnings: string[]): void {
-  if (warnedDegraded || warnings.length === 0) return;
-  warnedDegraded = true;
-  console.error(
-    `[ccr-sandbox] Native sandbox degraded: ${warnings[0]}. The command ran WITHOUT token restriction (job resource limits and timeout kill still applied). This notice is shown once per process.`,
-  );
-}
-
-/** Test-only: reset the reportSandboxDegraded once-per-process latch. */
-export function __resetSandboxWarnedForTests(): void {
-  warnedDegraded = false;
-}
-
 export function runWindowsSandbox(options: NativeSandboxOptions): Promise<NativeSandboxResult> {
   if (process.platform !== "win32")
     return Promise.resolve({
@@ -186,29 +125,31 @@ public static class CcrSandbox {
  [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint a,out IntPtr t);
  [DllImport("advapi32.dll",SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr e,uint f,uint s,IntPtr sid,uint d,IntPtr priv,uint g,IntPtr grp,out IntPtr r);
  [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool CreateProcessAsUser(IntPtr token,string app,string cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref STARTUPINFO si,out PROCESS_INFORMATION pi);
- [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool CreateProcess(string app,string cmd,IntPtr pa,IntPtr ta,bool inherit,uint flags,IntPtr env,string cwd,ref STARTUPINFO si,out PROCESS_INFORMATION pi);
  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr a,string n);
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr j,IntPtr p);
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetInformationJobObject(IntPtr j,int c,IntPtr i,uint l);
- [DllImport("kernel32.dll",SetLastError=true)] static extern bool ResumeThread(IntPtr t);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern uint ResumeThread(IntPtr t);
  [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h,uint ms);
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h,out uint code);
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
  [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateProcess(IntPtr p,uint c);
- const uint TOKEN_QUERY=8,TOKEN_DUPLICATE=2,TOKEN_ASSIGN_PRIMARY=1,TOKEN_ADJUST_DEFAULT=128,TOKEN_ADJUST_SESSIONID=256,CREATE_SUSPENDED=4,DISABLE_MAX_PRIVILEGE=1; const int JobObjectExtendedLimitInformation=9; const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=0x2000; const uint SB=0x4CC00000;
+ const uint TOKEN_QUERY=8,TOKEN_DUPLICATE=2,TOKEN_ASSIGN_PRIMARY=1,CREATE_SUSPENDED=4,DISABLE_MAX_PRIVILEGE=1; const int JobObjectExtendedLimitInformation=9; const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=0x2000; const uint SB=0x4CC00000;
  [StructLayout(LayoutKind.Sequential)] struct STARTUPINFO { public int cb; public string reserved,desktop,title; public int x,y,xsize,ysize,xcount,ycount,fill; public int flags; public short show,cb2; public IntPtr reserved2,stdin,stdout,stderr; }
  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr process,thread; public uint pid,tid; }
  [StructLayout(LayoutKind.Sequential)] struct BASIC { public long perProcess,perJob; public uint flags; public UIntPtr min,max; public uint active; public IntPtr affinity; public uint priority,sched; }
  [StructLayout(LayoutKind.Sequential)] struct LIMITS { public BASIC basic; public ulong io1,io2,io3,io4,io5,io6; public UIntPtr processMemoryLimit, jobMemoryLimit, peakProcessMemoryUsed, peakJobMemoryUsed; }
  static void Fail(string what){ Console.Error.WriteLine("ccr-sandbox: "+what+" failed (win32 error "+Marshal.GetLastWin32Error()+")"); }
- static void Warn(string what){ Console.Error.WriteLine("ccr-sandbox: WARNING: "+what); }
  public static int Run(string cmd,string cwd,string output,string error,string shell){
   // '"' by char code — see the TS doc-comment: NO escaped quote or backslash may ever appear in this file's C#.
   string dq=((char)34).ToString();
   IntPtr orig=IntPtr.Zero, restricted=IntPtr.Zero;
-  bool tokOk=OpenProcessToken(Process.GetCurrentProcess().Handle,TOKEN_QUERY|TOKEN_DUPLICATE|TOKEN_ASSIGN_PRIMARY|TOKEN_ADJUST_DEFAULT|TOKEN_ADJUST_SESSIONID,out orig);
-  if(tokOk) tokOk=CreateRestrictedToken(orig,DISABLE_MAX_PRIVILEGE,0,IntPtr.Zero,0,IntPtr.Zero,0,IntPtr.Zero,out restricted);
-  if(!tokOk||restricted==IntPtr.Zero) Warn("restricted token unavailable - the command will run WITHOUT token privilege restriction");
+  if(!OpenProcessToken(Process.GetCurrentProcess().Handle,TOKEN_QUERY|TOKEN_DUPLICATE|TOKEN_ASSIGN_PRIMARY,out orig)){
+   Fail("OpenProcessToken"); return (int)(SB+6);
+  }
+  if(!CreateRestrictedToken(orig,DISABLE_MAX_PRIVILEGE,0,IntPtr.Zero,0,IntPtr.Zero,0,IntPtr.Zero,out restricted)||restricted==IntPtr.Zero){
+   Fail("CreateRestrictedToken"); CloseHandle(orig); return (int)(SB+7);
+  }
+  CloseHandle(orig);
   // The user command goes inside ( ) and OUR redirections go OUTSIDE them.
   // Appending '> out 2> err' to a bare command line lets cmd bind
   // left-to-right, so a user-side redirect like 'echo x 1>&2' silently swaps
@@ -221,20 +162,13 @@ public static class CcrSandbox {
   // cmd builtins emit verbatim, and external programs run their own argv
   // parser over the raw quotes). /s strips exactly the outer pair we add
   // FIRST and LAST, so inner quotes cannot break the wrapping.
-  string line=shell+" /d /s /c "+dq+"("+cmd+") > "+dq+output+dq+" 2> "+dq+error+dq;
+  string line=dq+shell+dq+" /d /s /c "+dq+"("+cmd+") > "+dq+output+dq+" 2> "+dq+error+dq;
   var si=new STARTUPINFO(); si.cb=Marshal.SizeOf(si);
-  // MUST initialize: CreateProcessAsUser is short-circuited when no restricted
-  // token was obtained, so C# definite-assignment sees pi as maybe-unassigned
-  // at the job-assignment below (CS0165 killed the previous version).
-  var pi=new PROCESS_INFORMATION();
-  bool ok=restricted!=IntPtr.Zero && CreateProcessAsUser(restricted,null,line,IntPtr.Zero,IntPtr.Zero,false,CREATE_SUSPENDED,IntPtr.Zero,cwd,ref si,out pi);
-  // Restricted-token launch needs privileges a plain user lacks; fall back to a same-job unsandboxed-token spawn rather than hard-failing.
-  // The fallback is NOT silent: Warn emits a host-stderr sentinel that the TS side strips and escalates once per process. When restricted==Zero the token Warn above already fired, so only warn again here when CreateProcessAsUser itself failed.
-  if(!ok){
-   if(restricted!=IntPtr.Zero) Warn("CreateProcessAsUser failed - falling back to an unrestricted-token spawn (resource limits and timeout kill still apply)");
-   ok=CreateProcess(null,line,IntPtr.Zero,IntPtr.Zero,false,CREATE_SUSPENDED,IntPtr.Zero,cwd,ref si,out pi);
+  PROCESS_INFORMATION pi;
+  if(!CreateProcessAsUser(restricted,shell,line,IntPtr.Zero,IntPtr.Zero,false,CREATE_SUSPENDED,IntPtr.Zero,cwd,ref si,out pi)){
+   Fail("CreateProcessAsUser"); CloseHandle(restricted); return (int)(SB+1);
   }
-  if(!ok){ Fail("spawn"); return (int)(SB+1); }
+  CloseHandle(restricted);
   var job=CreateJobObject(IntPtr.Zero,null);
   // Every early return below MUST TerminateProcess: the child is CREATE_SUSPENDED and
   // not yet in any job (or in a job without kill-on-close), so nothing else would
@@ -248,16 +182,14 @@ public static class CcrSandbox {
   // this host leaves the whole sandboxed tree RUNNING (orphaned teardown no-op).
   if(!limOk){ Fail("SetInformationJobObject"); TerminateProcess(pi.process,1); return (int)(SB+3); }
   if(!AssignProcessToJobObject(job,pi.process)){ Fail("AssignProcessToJobObject"); TerminateProcess(pi.process,1); return (int)(SB+4); }
-  ResumeThread(pi.thread);
+  if(ResumeThread(pi.thread)==0xFFFFFFFF){ Fail("ResumeThread"); TerminateProcess(pi.process,1); return (int)(SB+8); }
   // Wait on the PROCESS HANDLE, not Process.GetProcessById: a fast command
   // (a plain echo) can finish before the pid lookup runs, and GetProcessById
   // then throws "process is not running" even though the job completed.
-  WaitForSingleObject(pi.process,0xFFFFFFFF);
+  if(WaitForSingleObject(pi.process,0xFFFFFFFF)!=0){ Fail("WaitForSingleObject"); return (int)(SB+9); }
   uint rc;
   if(!GetExitCodeProcess(pi.process,out rc)){ Fail("GetExitCodeProcess"); return (int)(SB+5); }
   CloseHandle(job); CloseHandle(pi.thread); CloseHandle(pi.process);
-  if(restricted!=IntPtr.Zero) CloseHandle(restricted);
-  if(orig!=IntPtr.Zero) CloseHandle(orig);
   return (int)rc;
  }
 }
@@ -325,11 +257,7 @@ public static class CcrSandbox {
           return { text: "", truncated: false };
         }
       };
-      const hostRaw = decodeCapturedOutput(Buffer.concat(hostErr));
-      // Degraded-isolation sentinels are host diagnostics, not command output:
-      // strip them from result.stderr and surface the first one per process.
-      const { clean: host, warnings } = splitSandboxWarnings(hostRaw);
-      reportSandboxDegraded(warnings);
+      const host = decodeCapturedOutput(Buffer.concat(hostErr));
       const out = readCapped(outFile);
       const err = readCapped(errFile);
       const truncated = out.truncated || err.truncated;

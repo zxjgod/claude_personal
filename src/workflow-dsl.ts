@@ -190,7 +190,7 @@ function parseStep(
       `${where}: a step must have exactly one kind key (agent, parallel, pipeline, log, phase, or synthesize), found ${kindKeys.length}`,
     );
   }
-  const key = kindKeys[0]!;
+  const key = kindKeys[0];
   if (key !== "agent" && keys.includes("label")) {
     throw new WorkflowDslError(`${where}: "label" is only valid on an agent step`);
   }

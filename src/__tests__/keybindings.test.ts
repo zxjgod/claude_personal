@@ -46,13 +46,13 @@ describe("parseChord / chordToString", () => {
   it("parses a two-keystroke chord", () => {
     const chord = parseChord("ctrl+k ctrl+s");
     expect(chord).toHaveLength(2);
-    expect(chord[0]!.key).toBe("k");
-    expect(chord[1]!.key).toBe("s");
+    expect(chord[0].key).toBe("k");
+    expect(chord[1].key).toBe("s");
   });
 
   it("treats a lone space as the space key", () => {
     expect(parseChord(" ")).toHaveLength(1);
-    expect(parseChord(" ")[0]!.key).toBe(" ");
+    expect(parseChord(" ")[0].key).toBe(" ");
   });
 
   it("formats a chord for display", () => {
@@ -70,8 +70,8 @@ describe("parseBindings", () => {
       },
     ]);
     expect(parsed).toHaveLength(2);
-    expect(parsed[0]!.action).toBe("app:globalSearch");
-    expect(parsed[1]!.action).toBeNull();
+    expect(parsed[0].action).toBe("app:globalSearch");
+    expect(parsed[1].action).toBeNull();
   });
 });
 

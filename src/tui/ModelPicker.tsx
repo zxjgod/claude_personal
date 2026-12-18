@@ -68,7 +68,7 @@ export function ModelPicker({ overlay }: { overlay: Extract<Overlay, { kind: "mo
     } else if (key.escape) overlay.resolve(null);
     else if (/^[1-9]$/.test(input)) {
       const idx = offset + parseInt(input, 10) - 1;
-      if (idx < items.length) overlay.resolve(items[idx]!.id ?? items[idx]!.name);
+      if (idx < items.length) overlay.resolve(items[idx].id ?? items[idx].name);
     }
   });
 

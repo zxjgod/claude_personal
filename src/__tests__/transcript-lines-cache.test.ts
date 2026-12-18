@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { TranscriptItem } from "../tui/store.js";
 import { applyTheme } from "../tui/theme.js";
 import { transcriptToLines } from "../tui/transcript-lines.js";
+import { required } from "./fixtures/required.js";
 
 const originalLevel = chalk.level;
 beforeEach(() => {
@@ -51,7 +52,7 @@ describe("transcriptToLines item cache (#34)", () => {
     // only the new item. Spacer rows are minted per call (not part of the
     // item cache), so they're compared by value.
     for (let i = 0; i < before.length; i++) {
-      if (before[i]!.text === "") expect(after[i]).toEqual(before[i]);
+      if (before[i].text === "") expect(after[i]).toEqual(before[i]);
       else expect(after[i]).toBe(before[i]);
     }
     expect(after.length).toBeGreaterThan(before.length);
@@ -64,10 +65,10 @@ describe("transcriptToLines item cache (#34)", () => {
     const light = transcriptToLines(a, "", "");
     // The assistant row carries palette.text color — it must re-render under
     // the new theme instead of serving the dark-mode row.
-    const darkAssist = dark.find((l) => l.text.includes("world"));
-    const lightAssist = light.find((l) => l.text.includes("world"));
+    const darkAssist = required(dark.find((l) => l.text.includes("world")));
+    const lightAssist = required(light.find((l) => l.text.includes("world")));
     expect(lightAssist).toBeDefined();
-    expect(lightAssist!.color).not.toBe(darkAssist!.color);
+    expect(lightAssist.color).not.toBe(darkAssist.color);
   });
 
   it("keys options variants separately (verbose/collapseThinking)", () => {

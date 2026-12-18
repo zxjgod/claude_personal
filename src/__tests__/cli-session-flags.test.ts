@@ -7,6 +7,7 @@
 // project silently ignored all of them. Each test below pins the PARSING
 // contract (pure, no process state) plus the runtime behaviour that parsing
 // alone cannot prove.
+
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,6 +34,7 @@ import { getCoreToolsForSubagents, getSubagentType } from "../subagents.js";
 import { buildSystemPrompt, renderSystemPrompt } from "../system-prompt.js";
 import type { Message } from "../types.js";
 import { createIsolatedWorktree, randomWorktreeName, worktreeGit } from "../worktrees.js";
+import { required } from "./fixtures/required.js";
 
 const temporaries: string[] = [];
 function tempDir(): string {
@@ -42,7 +44,7 @@ function tempDir(): string {
 }
 afterEach(() => {
   while (temporaries.length) {
-    const dir = temporaries.pop()!;
+    const dir = required(temporaries.pop());
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

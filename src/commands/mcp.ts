@@ -8,7 +8,8 @@ export const mcpCommand: SlashCommand = {
   name: "mcp",
   description: "Show MCP server, tool, and auth status (/mcp refresh <server>)",
   run: (args, ctx): Promise<undefined> | undefined => {
-    if (!ctx.mcpManager) {
+    const manager = ctx.mcpManager;
+    if (!manager) {
       console.log(chalk.gray("  MCP manager is not available in this session."));
       return;
     }
@@ -20,7 +21,7 @@ export const mcpCommand: SlashCommand = {
       const server = trimmed.slice(7).trim();
       const refresh = async (): Promise<void> => {
         try {
-          const count = await ctx.mcpManager!.refreshServerTools(server);
+          const count = await manager.refreshServerTools(server);
           console.log(
             chalk.gray(`  Refreshed "${sanitizeTerminalText(server)}" — ${count} tool(s).`),
           );
@@ -38,7 +39,7 @@ export const mcpCommand: SlashCommand = {
       }
       return refresh().then(() => undefined);
     }
-    const servers = ctx.mcpManager.getServerSummaries();
+    const servers = manager.getServerSummaries();
     const count = servers.length;
     console.log("");
     console.log(chalk.bold(`  MCP (${count} server${count === 1 ? "" : "s"}):`));
@@ -46,7 +47,7 @@ export const mcpCommand: SlashCommand = {
       console.log(chalk.gray("  No MCP servers connected."));
       return;
     }
-    const exposedTools = new Set(ctx.mcpManager.getAllTools());
+    const exposedTools = new Set(manager.getAllTools());
     const toolCount = exposedTools.size;
     console.log(
       `    Servers: ${terminalColors.highlight(count)}   Tools: ${terminalColors.highlight(toolCount)}`,

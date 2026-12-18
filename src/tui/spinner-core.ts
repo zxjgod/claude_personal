@@ -213,7 +213,7 @@ export const SPINNER_VERBS = [
 ];
 
 export function pickVerb(): string {
-  return SPINNER_VERBS[Math.floor(Math.random() * SPINNER_VERBS.length)]!;
+  return SPINNER_VERBS[Math.floor(Math.random() * SPINNER_VERBS.length)];
 }
 
 /**
@@ -224,7 +224,7 @@ export function pickVerb(): string {
  */
 export function verbForTurn(seed = 0): string {
   const mixed = Math.abs(Math.floor(Math.floor(seed / 1000) * 2654435761) ^ 0x9e3779b9);
-  return SPINNER_VERBS[mixed % SPINNER_VERBS.length]!;
+  return SPINNER_VERBS[mixed % SPINNER_VERBS.length];
 }
 
 /**
@@ -274,7 +274,7 @@ export const SHIMMER_INTERVAL_MS = 150;
 /** Particle glyph for a given elapsed time (ms). */
 export function glyphAt(elapsedMs: number): string {
   const frame = Math.floor(Math.max(0, elapsedMs) / GLYPH_FRAME_MS) % SPINNER_FRAMES.length;
-  return SPINNER_FRAMES[frame]!;
+  return SPINNER_FRAMES[frame];
 }
 
 // --- Colours -----------------------------------------------------------------
@@ -395,7 +395,7 @@ export const SPINNER_TIP_IDS = [
 export function nextTipId(shown: Set<string>): string | null {
   const pool = SPINNER_TIP_IDS.filter((id) => !shown.has(id));
   if (pool.length === 0) return null;
-  const id = pool[Math.floor(Math.random() * pool.length)]!;
+  const id = pool[Math.floor(Math.random() * pool.length)];
   shown.add(id);
   return id;
 }
@@ -423,12 +423,12 @@ export function formatTokens(n: number): string {
 /** Last path segment (handles both / and \ separators). */
 function basename(p: string): string {
   const parts = p.split(/[/\\]/).filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1]! : p;
+  return parts.length > 0 ? parts[parts.length - 1] : p;
 }
 
 function host(url: string): string {
   const m = url.match(/^[a-z]+:\/\/([^/]+)/i);
-  return m ? m[1]! : url;
+  return m ? m[1] : url;
 }
 
 function clip(value: string, max = 40): string {
@@ -468,7 +468,7 @@ export function actionLabel(name: string, detail = ""): string {
     case "webfetch":
       return target ? `Fetching ${host(target)}` : "Fetching";
     default: {
-      const cap = key.length === 0 ? key : key[0]!.toUpperCase() + key.slice(1);
+      const cap = key.length === 0 ? key : key[0].toUpperCase() + key.slice(1);
       return target ? `${cap} ${clip(basename(target))}` : cap;
     }
   }

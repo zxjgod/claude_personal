@@ -112,7 +112,7 @@ export const PowerShellTool: Tool = buildTool({
           // -File, not -Command: no argv re-parsing of the payload. Bypass is
           // required because -File (unlike -Command) honors the execution
           // policy, and Restricted is the client default.
-          command: `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${scriptFile}"`,
+          command: `"${absoluteWindowsBinary("powershell")}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${scriptFile}"`,
           cwd,
           timeoutMs: timeout,
           signal: abortSignal,

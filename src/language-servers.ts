@@ -260,7 +260,8 @@ export class LanguageServer {
   }
   waitForDiagnostics(file: string, timeoutMs = 500): Promise<unknown[]> {
     const uri = pathToFileURL(file).href;
-    if (this.diagnostics.has(uri)) return Promise.resolve(this.diagnostics.get(uri)!);
+    const cached = this.diagnostics.get(uri);
+    if (cached) return Promise.resolve(cached);
     return new Promise((resolve) => {
       const waiters = this.diagnosticWaiters.get(uri) ?? new Set();
       const finish = (value: unknown[]) => {

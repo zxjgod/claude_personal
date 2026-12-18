@@ -12,6 +12,7 @@ import {
   startToolSummary,
 } from "../tools/summary.js";
 import type { ToolExecutionResult } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 function result(overrides: Partial<ToolExecutionResult> = {}): ToolExecutionResult {
   return {
@@ -28,8 +29,8 @@ describe("buildToolBatchDigest", () => {
     expect(digest.entries).toHaveLength(1);
     expect(digest.totalBytes).toBe(5000);
     // Snippet is capped and ellipsized.
-    expect(digest.entries[0]!.snippet.length).toBeLessThan(5000);
-    expect(digest.entries[0]!.snippet.endsWith("…")).toBe(true);
+    expect(digest.entries[0].snippet.length).toBeLessThan(5000);
+    expect(digest.entries[0].snippet.endsWith("…")).toBe(true);
   });
 
   it("uses formatted directly (truncation moved to adapters, P0-1 fix)", () => {
@@ -38,13 +39,13 @@ describe("buildToolBatchDigest", () => {
     // "FULL".repeat(100) = 400 bytes (4 chars × 100).
     const r = result({ formatted: "FULL".repeat(100) });
     const digest = buildToolBatchDigest([r]);
-    expect(digest.entries[0]!.bytes).toBe(400);
-    expect(digest.entries[0]!.snippet).toBe("FULL".repeat(100));
+    expect(digest.entries[0].bytes).toBe(400);
+    expect(digest.entries[0].snippet).toBe("FULL".repeat(100));
   });
 
   it("flags errors", () => {
     const digest = buildToolBatchDigest([result({ isError: true })]);
-    expect(digest.entries[0]!.isError).toBe(true);
+    expect(digest.entries[0].isError).toBe(true);
   });
 });
 
@@ -104,12 +105,14 @@ describe("startToolSummary", () => {
 
   it("calls the summarizer and resolves to a rendered attachment", async () => {
     const summarize = vi.fn().mockResolvedValue("Digest: grep found 3 hits.");
-    const out = startToolSummary({
-      results: [result({ formatted: "Q".repeat(3000) })],
-      summarize,
-    });
+    const out = required(
+      startToolSummary({
+        results: [result({ formatted: "Q".repeat(3000) })],
+        summarize,
+      }),
+    );
     expect(out).not.toBeNull();
-    const attachment = await out!;
+    const attachment = await out;
     expect(summarize).toHaveBeenCalledOnce();
     expect(attachment).toContain("Digest: grep found 3 hits.");
     expect(attachment).toContain("<system-reminder>");
@@ -117,19 +120,23 @@ describe("startToolSummary", () => {
 
   it("resolves to null when the summarizer throws (never blocks the loop)", async () => {
     const summarize = vi.fn().mockRejectedValue(new Error("fast model down"));
-    const out = startToolSummary({
-      results: [result({ formatted: "Q".repeat(3000) })],
-      summarize,
-    });
-    expect(await out!).toBeNull();
+    const out = required(
+      startToolSummary({
+        results: [result({ formatted: "Q".repeat(3000) })],
+        summarize,
+      }),
+    );
+    expect(await out).toBeNull();
   });
 
   it("resolves to null when the summarizer yields nothing", async () => {
     const summarize = vi.fn().mockResolvedValue(null);
-    const out = startToolSummary({
-      results: [result({ formatted: "Q".repeat(3000) })],
-      summarize,
-    });
-    expect(await out!).toBeNull();
+    const out = required(
+      startToolSummary({
+        results: [result({ formatted: "Q".repeat(3000) })],
+        summarize,
+      }),
+    );
+    expect(await out).toBeNull();
   });
 });

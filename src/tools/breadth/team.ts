@@ -58,7 +58,7 @@ function runCtx(context: ToolContext, notifyResults = false): TeamRunContext | {
 
 function preview(text: string, max = 200): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
-  return oneLine.length <= max ? oneLine : oneLine.slice(0, max - 1) + "…";
+  return oneLine.length <= max ? oneLine : `${oneLine.slice(0, max - 1)}…`;
 }
 
 // --- 10.1 TeamCreate ---

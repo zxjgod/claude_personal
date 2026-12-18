@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { clearLspClientCache, disposeAllLspClients, getLspClient } from "../lsp.js";
 import { filterByFile, formatDiagnostics, parseTscOutput } from "../lsp-legacy.js";
+import { required } from "./fixtures/required.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -39,7 +40,7 @@ describe("lsp-legacy helpers", () => {
       severity: "error",
       code: "TS2322",
     });
-    expect(diags[1]!.severity).toBe("warning");
+    expect(diags[1].severity).toBe("warning");
   });
 
   it("filters diagnostics by file substring", () => {
@@ -76,7 +77,7 @@ describe("LspClient (real tsserver)", () => {
     try {
       fs.writeFileSync(path.join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: {} }));
       clearLspClientCache(dir);
-      const client = getLspClient(dir)!;
+      const client = required(getLspClient(dir));
       await expect(client.getDiagnostics(path.join(dir, "..", "outside.ts"))).rejects.toThrow(
         /outside workspace/,
       );
@@ -113,7 +114,7 @@ describe("LspClient (real tsserver)", () => {
       );
       fs.writeFileSync(path.join(dir, "bad.ts"), "const x: string = 123;\n");
       clearLspClientCache(dir);
-      const client = getLspClient(dir)!;
+      const client = required(getLspClient(dir));
       const diags = await client.getDiagnostics(path.join(dir, "bad.ts"), 20_000);
       const errors = diags.filter((d) => d.severity === "error");
       expect(errors.length).toBeGreaterThan(0);
@@ -142,7 +143,7 @@ describe("LspClient (real tsserver)", () => {
       );
       fs.writeFileSync(path.join(dir, "good.ts"), 'const x: string = "ok";\n');
       clearLspClientCache(dir);
-      const client = getLspClient(dir)!;
+      const client = required(getLspClient(dir));
       const diags = await client.getDiagnostics(path.join(dir, "good.ts"), 20_000);
       expect(diags.filter((d) => d.severity === "error")).toHaveLength(0);
       await client.dispose();
@@ -189,7 +190,7 @@ describe("LspClient.getProjectDiagnostics (S4, real tsserver)", () => {
             ).stdout.trim()
           : dir;
       clearLspClientCache(workspace);
-      const client = getLspClient(workspace)!;
+      const client = required(getLspClient(workspace));
       const diags = await client.getProjectDiagnostics(50, 60_000);
       const errors = diags.filter((d) => d.severity === "error");
       // The bad file reports the assignment error…
@@ -208,7 +209,7 @@ describe("LspClient.getProjectDiagnostics (S4, real tsserver)", () => {
     try {
       fs.writeFileSync(path.join(dir, "tsconfig.json"), "{}");
       clearLspClientCache(dir);
-      const client = getLspClient(dir)!;
+      const client = required(getLspClient(dir));
       expect(await client.getProjectDiagnostics(50, 30_000)).toEqual([]);
       await client.dispose();
     } finally {

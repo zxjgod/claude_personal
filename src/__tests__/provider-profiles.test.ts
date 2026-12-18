@@ -17,6 +17,7 @@ import {
   resolveFastModelConfig,
 } from "../provider-profiles.js";
 import type { ModelConfig } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 let ws: string;
 
@@ -113,7 +114,7 @@ describe("loadProviderProfiles", () => {
     expect(profiles).toHaveLength(2);
     expect(profiles[0]).toMatchObject({ name: "relay", provider: "openai", model: "gpt-4o" });
     expect(profiles[1]).toMatchObject({ name: "kimi", provider: "moonshot" });
-    expect(profiles[1]!.model).toBeUndefined();
+    expect(profiles[1].model).toBeUndefined();
   });
 
   it("skips entries without a string name", () => {
@@ -137,7 +138,7 @@ describe("loadProviderProfiles", () => {
   it("keeps an entry whose provider is omitted (inherits current on apply)", () => {
     writeProfiles(JSON.stringify({ profiles: [{ name: "relay" }] }));
     const [p] = loadProviderProfiles(ws);
-    expect(p!.provider).toBeUndefined();
+    expect(p.provider).toBeUndefined();
   });
 });
 
@@ -252,7 +253,7 @@ describe("resolveFastModelConfig (M5)", () => {
 
   it("inherits apiKey/baseURL/options for a bare model (same endpoint)", () => {
     vi.stubEnv("CCR_FAST_MODEL", "gpt-4o-mini");
-    const fast = resolveFastModelConfig(baseConfig())!;
+    const fast = required(resolveFastModelConfig(baseConfig()));
     expect(fast.model).toBe("gpt-4o-mini");
     expect(fast.provider).toBe("openai");
     expect(fast.apiKey).toBe("key-original");
@@ -262,7 +263,7 @@ describe("resolveFastModelConfig (M5)", () => {
 
   it("inherits for an explicit SAME-provider 'provider/model' form", () => {
     vi.stubEnv("CCR_FAST_MODEL", "openai/gpt-4o-mini");
-    const fast = resolveFastModelConfig(baseConfig())!;
+    const fast = required(resolveFastModelConfig(baseConfig()));
     expect(fast.model).toBe("gpt-4o-mini");
     expect(fast.apiKey).toBe("key-original");
   });
@@ -278,7 +279,7 @@ describe("resolveFastModelConfig (M5)", () => {
   it("resolves provider defaults for a CROSS provider with its own key", () => {
     vi.stubEnv("CCR_FAST_MODEL", "deepseek/deepseek-chat");
     vi.stubEnv("CCR_FAST_MODEL_API_KEY", "fast-key");
-    const fast = resolveFastModelConfig(baseConfig())!;
+    const fast = required(resolveFastModelConfig(baseConfig()));
     expect(fast.provider).toBe("deepseek");
     expect(fast.model).toBe("deepseek-chat");
     expect(fast.apiKey).toBe("fast-key");
@@ -292,7 +293,7 @@ describe("resolveFastModelConfig (M5)", () => {
     vi.stubEnv("CCR_FAST_MODEL", "deepseek/deepseek-chat");
     vi.stubEnv("CCR_FAST_MODEL_API_KEY", "fast-key");
     vi.stubEnv("CCR_FAST_MODEL_BASE_URL", "https://relay.example.com/v1");
-    const fast = resolveFastModelConfig(baseConfig())!;
+    const fast = required(resolveFastModelConfig(baseConfig()));
     expect(fast.baseURL).toBe("https://relay.example.com/v1");
   });
 

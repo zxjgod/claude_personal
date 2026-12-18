@@ -24,11 +24,6 @@ jobs:
     # Windows is this project's primary shell (cmd.exe), and the ripgrep
     # argv/execFile path, path-containment checks and smoke test all have
     # platform-specific behaviour — so both legs are mandatory.
-    #
-    # NOTE: scripts/architecture-docs.mjs can assert this matrix, but nothing
-    # here runs it — it is reached only via `npm run docs:sync`, which is not a
-    # CI step. Dropping a platform below would NOT fail the build. Add a
-    # "npm run docs:sync -- --check" step if that invariant should be enforced.
     strategy:
       fail-fast: false
       matrix:
@@ -56,8 +51,11 @@ jobs:
       - name: Lint and format check
         run: npm run check
 
-      - name: Unit tests
-        run: npm test ${{ runner.os == 'Windows' && '-- --maxWorkers=2' || '' }}
+      - name: Check documentation and architecture
+        run: npm run docs:sync -- --check
+
+      - name: Unit tests and coverage thresholds
+        run: npm test -- --coverage ${{ runner.os == 'Windows' && '--maxWorkers=2' || '' }}
 
       - name: Offline evaluation controls
         run: npm run test:evaluation

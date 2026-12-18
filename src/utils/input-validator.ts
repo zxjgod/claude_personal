@@ -299,8 +299,8 @@ export class InputValidator {
     // two 16-bit groups are the four IPv4 octets.
     const groups = rest.split(":");
     if (groups.length === 2) {
-      const hi = Number.parseInt(groups[0]!, 16);
-      const lo = Number.parseInt(groups[1]!, 16);
+      const hi = Number.parseInt(groups[0], 16);
+      const lo = Number.parseInt(groups[1], 16);
       if (Number.isNaN(hi) || Number.isNaN(lo)) return undefined;
       return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
     }
@@ -316,8 +316,8 @@ export class InputValidator {
     // ("64:ff9b::7f00:1" → 127.0.0.1).
     const hextets = /([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(addr);
     if (!hextets) return undefined;
-    const hi = Number.parseInt(hextets[1]!, 16);
-    const lo = Number.parseInt(hextets[2]!, 16);
+    const hi = Number.parseInt(hextets[1], 16);
+    const lo = Number.parseInt(hextets[2], 16);
     if (Number.isNaN(hi) || Number.isNaN(lo)) return undefined;
     return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
   }
@@ -333,8 +333,8 @@ export class InputValidator {
     if (dotted) return net.isIPv4(dotted) ? dotted : undefined;
     const hextets = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/.exec(rest);
     if (!hextets) return undefined;
-    const hi = Number.parseInt(hextets[1]!, 16);
-    const lo = Number.parseInt(hextets[2]!, 16);
+    const hi = Number.parseInt(hextets[1], 16);
+    const lo = Number.parseInt(hextets[2], 16);
     if (Number.isNaN(hi) || Number.isNaN(lo)) return undefined;
     return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
   }

@@ -179,8 +179,8 @@ export function readTeamMember(value: unknown): StoredTeamMember | undefined {
     ),
     status: interrupted
       ? "stopped"
-      : ["idle", "done", "error", "stopped"].includes(String(entry.status))
-        ? entry.status!
+      : entry.status === "done" || entry.status === "error" || entry.status === "stopped"
+        ? entry.status
         : "idle",
     lastOutput: entry.lastOutput ?? "",
     toolCalls: entry.toolCalls ?? 0,

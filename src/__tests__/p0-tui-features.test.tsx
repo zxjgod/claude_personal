@@ -26,6 +26,7 @@ import { TuiStore } from "../tui/store.js";
 import { TranscriptReview } from "../tui/TranscriptReview.js";
 import { transcriptToLines } from "../tui/transcript-lines.js";
 import type { Message } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 // Assertions match English UI strings; pin the language like the sibling TUI
 // test files (i18n seeds from LANG/CCR_LANGUAGE at import time).
@@ -231,8 +232,8 @@ describe("handleModelError onRetry (P0-4)", () => {
       const recovery = await p;
       expect(recovery).toBe("retry");
       expect(notices).toHaveLength(1);
-      expect(notices[0]!.kind).toBe("rate_limit");
-      expect(notices[0]!.delayMs).toBeGreaterThan(0);
+      expect(notices[0].kind).toBe("rate_limit");
+      expect(notices[0].delayMs).toBeGreaterThan(0);
     } finally {
       vi.useRealTimers();
     }
@@ -251,10 +252,10 @@ describe("handleModelError onRetry (P0-4)", () => {
       const recovery = await p;
       expect(recovery).toBe("retry_transient");
       expect(notices).toHaveLength(1);
-      expect(notices[0]!.kind).toBe("transient");
+      expect(notices[0].kind).toBe("transient");
       // 1000 × 2^0 ± 20% jitter — no longer the old fixed 2000ms.
-      expect(notices[0]!.delayMs).toBeGreaterThanOrEqual(800);
-      expect(notices[0]!.delayMs).toBeLessThanOrEqual(1200);
+      expect(notices[0].delayMs).toBeGreaterThanOrEqual(800);
+      expect(notices[0].delayMs).toBeLessThanOrEqual(1200);
     } finally {
       vi.useRealTimers();
     }
@@ -272,8 +273,8 @@ describe("handleModelError onRetry (P0-4)", () => {
       await vi.advanceTimersByTimeAsync(65_000);
       await p;
       // 1000 × 2² = 4000 ± 20%
-      expect(notices[0]!.delayMs).toBeGreaterThanOrEqual(3200);
-      expect(notices[0]!.delayMs).toBeLessThanOrEqual(4800);
+      expect(notices[0].delayMs).toBeGreaterThanOrEqual(3200);
+      expect(notices[0].delayMs).toBeLessThanOrEqual(4800);
     } finally {
       vi.useRealTimers();
     }
@@ -288,7 +289,7 @@ describe("TuiStore P0 additions", () => {
     const store = new TuiStore("p/m");
     store.appendThinking("line 1\nline 2");
     store.commitThinking(7);
-    const item = store.getSnapshot().transcript[0]!;
+    const item = store.getSnapshot().transcript[0];
     expect(item.kind).toBe("thinking_text");
     if (item.kind === "thinking_text") {
       expect(item.seconds).toBe(7);
@@ -444,7 +445,7 @@ describe("transcriptToLines verbose mode (P0-1/P0-2)", () => {
     store.commitThinking(); // no duration — the /resume replay shape
     const { lastFrame } = render(<App store={store} commands={[]} onSubmit={() => {}} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Thinking · 3 lines");
     expect(frame).not.toContain("Thought for 0s");
 
@@ -457,7 +458,7 @@ describe("transcriptToLines verbose mode (P0-1/P0-2)", () => {
     const store = new TuiStore("p/m");
     store.addUserMessage("hello");
     const lines = transcriptToLines(store.getSnapshot().transcript, "");
-    expect(lines[0]!.role).toBe("user");
+    expect(lines[0].role).toBe("user");
   });
 
   it("multi-line user drafts flatten to one row per line (pager windowing)", () => {
@@ -475,10 +476,10 @@ describe("transcriptToLines verbose mode (P0-1/P0-2)", () => {
     ]);
     // The { / } jump marker rides the head row only — jumps target the turn
     // head, not its tail.
-    expect(lines[0]!.role).toBe("user");
-    expect(lines[1]!.role).toBeUndefined();
+    expect(lines[0].role).toBe("user");
+    expect(lines[1].role).toBeUndefined();
     // Every row keeps the user color so the turn reads as one block.
-    expect(lines[1]!.color).toBe(lines[0]!.color);
+    expect(lines[1].color).toBe(lines[0].color);
   });
 });
 
@@ -516,7 +517,7 @@ describe("TranscriptReview viewer", () => {
     // One step: walked back to an earlier prompt. The exact top row depends
     // on the viewport height (D6 grew the chrome budget by one row), so assert
     // progress, not a position: some earlier turn is visible, the latest is not.
-    const after = lastFrame()!;
+    const after = required(lastFrame());
     const visible = [...after.matchAll(/turn (\d+)/g)].map((m) => Number(m[1]));
     expect(visible.length).toBeGreaterThan(0);
     expect(Math.max(...visible)).toBeLessThan(24);
@@ -661,7 +662,7 @@ describe("InputBox P0 keys", () => {
     stdin.write("abc");
     await flush();
     expect(onDraftChange).toHaveBeenLastCalledWith({ text: "abc", cursor: 3 });
-    const seed = onDraftChange.mock.calls.at(-1)![0];
+    const seed = required(onDraftChange.mock.calls.at(-1))[0];
     unmount();
     const second = render(
       <InputBox

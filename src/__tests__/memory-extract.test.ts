@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FileChange } from "../change-tracker.js";
 import { extractMemoriesHeuristic, MemoryStore } from "../memory-extract.js";
 import type { Message } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 let tmpDir: string;
 
@@ -47,10 +48,10 @@ describe("extractMemoriesHeuristic", () => {
       { path: "src/b.ts", kind: "modified", edits: 3, updatedAt: 1 },
     ];
     const out = extractMemoriesHeuristic([], changes);
-    const changeMem = out.find((m) => m.tags?.includes("changes"));
+    const changeMem = required(out.find((m) => m.tags?.includes("changes")));
     expect(changeMem).toBeTruthy();
-    expect(changeMem!.text).toContain("+src/a.ts");
-    expect(changeMem!.text).toContain("~src/b.ts");
+    expect(changeMem.text).toContain("+src/a.ts");
+    expect(changeMem.text).toContain("~src/b.ts");
   });
 
   it("dedupes repeated intent lines", () => {

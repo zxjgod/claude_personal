@@ -144,14 +144,14 @@ describe("tool-level boundary vs --add-dir (review follow-up)", () => {
       const target = path.join(outside, "x.ts");
       const input = { filePath: target, oldString: "a", newString: "b" };
       // Without the grant: hard-denied at the tool level (no prompt).
-      const denied = await EditTool.checkPermissions!(input, ctx);
+      const denied = await EditTool.checkPermissions(input, ctx);
       expect(denied).toMatchObject({
         allowed: false,
         reason: expect.stringContaining("outside workspace"),
       });
       // With --add-dir wiring the directory into allowedDirectories: allowed
       // (the user explicitly granted it; resolveInWorkspace agrees).
-      const allowed = await EditTool.checkPermissions!(input, {
+      const allowed = await EditTool.checkPermissions(input, {
         ...ctx,
         allowedDirectories: [outside],
       });

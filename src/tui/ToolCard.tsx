@@ -183,7 +183,7 @@ function truncate(value: string, max: number): string {
 }
 
 function capitalize(name: string): string {
-  return name.length === 0 ? name : name[0]!.toUpperCase() + name.slice(1);
+  return name.length === 0 ? name : name[0].toUpperCase() + name.slice(1);
 }
 
 /** Get error color based on type */

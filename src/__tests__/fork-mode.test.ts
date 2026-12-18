@@ -93,7 +93,7 @@ it.each([
   for await (const event of agentLoop(history, [AgentTool], parent, modelConfig, {
     systemPrompt: "sys",
     maxTurns: 3,
-    toolContext: { sessionId: "fork-pair-" + background, permissionMode: "bypassPermissions" },
+    toolContext: { sessionId: `fork-pair-${background}`, permissionMode: "bypassPermissions" },
   })) {
     if (event.type === "error") throw event.error;
   }
@@ -153,7 +153,7 @@ describe('TaskTool — fork mode (explicit subagent_name "fork")', () => {
       forkCtx(),
     );
     expect(captured.length).toBeGreaterThanOrEqual(1);
-    const seen = captured[0]!.messages;
+    const seen = captured[0].messages;
     // Parent turns are seeded first…
     expect(seen[0].content[0].text).toBe("earlier user turn");
     expect(seen[1].content).toBe("earlier assistant answer");
@@ -205,8 +205,8 @@ describe('TaskTool — fork mode (explicit subagent_name "fork")', () => {
     expect(r.content).toContain('[Sub-agent "general" completed]');
     expect(r.content).not.toContain("Fork of current agent");
     // A typed sub-agent does NOT seed the parent history.
-    expect(captured[0]!.messages[0].content[0].text).toBe("task");
-    expect(captured[0]!.systemPrompt).not.toContain("PARENT-SYSTEM-PROMPT");
+    expect(captured[0].messages[0].content[0].text).toBe("task");
+    expect(captured[0].systemPrompt).not.toContain("PARENT-SYSTEM-PROMPT");
   });
 
   it("omitting the name without fork context still launches the general agent", async () => {
@@ -216,7 +216,7 @@ describe('TaskTool — fork mode (explicit subagent_name "fork")', () => {
     );
     expect(r.error).toBeUndefined();
     expect(r.content).toContain('[Sub-agent "general" completed]');
-    expect(captured[0]!.messages[0].content[0].text).toBe("task");
+    expect(captured[0].messages[0].content[0].text).toBe("task");
   });
 
   it("a named subagent_type still takes the typed path even when fork is available", async () => {
@@ -226,8 +226,8 @@ describe('TaskTool — fork mode (explicit subagent_name "fork")', () => {
     );
     expect(r.content).toContain('[Sub-agent "general" completed]');
     // Typed path uses its own sub-agent prompt, not the parent's.
-    expect(captured[0]!.systemPrompt).not.toContain("PARENT-SYSTEM-PROMPT");
+    expect(captured[0].systemPrompt).not.toContain("PARENT-SYSTEM-PROMPT");
     // …and starts clean (no seeded parent history).
-    expect(captured[0]!.messages[0].content[0].text).toBe("task");
+    expect(captured[0].messages[0].content[0].text).toBe("task");
   });
 });

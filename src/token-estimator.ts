@@ -68,7 +68,7 @@ function imageSizeFromBase64(data: string): { w: number; h: number } | null {
           i++;
           continue;
         }
-        const marker = buf[i + 1]!;
+        const marker = buf[i + 1];
         if (
           marker >= 0xc0 &&
           marker <= 0xcf &&

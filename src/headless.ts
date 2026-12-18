@@ -29,11 +29,12 @@ import { forModel } from "./multimodal.js";
 import { MAX_PDF_BYTES } from "./pdf.js";
 import { checkPermission } from "./permissions.js";
 import { generatePromptSuggestion } from "./prompt-suggestions.js";
-import type { SDKWorkflowRecovery } from "./sdk.js";
+import type { ModelOutputMetrics, SDKWorkflowRecovery } from "./sdk.js";
 import { SessionHistoryChangedError, type TaskState } from "./session-memory.js";
 import { listJobs, waitForAgentResult } from "./tools/job-store.js";
 import { drainNotifications } from "./tools/notifications.js";
 import { MAX_IMAGE_BYTES } from "./tools/utils/file.js";
+import { canonicalToolKey } from "./tools/utils/official-names.js";
 import { SessionStats } from "./tui/session-stats.js";
 import type {
   AskUserFn,
@@ -42,6 +43,7 @@ import type {
   Message,
   ModelCaller,
   ModelConfig,
+  StreamEvent,
   Tool,
   ToolContext,
 } from "./types.js";
@@ -342,7 +344,11 @@ async function* streamJsonPrompts(
   void reader;
   try {
     while (true) {
-      while (queue.length > 0 && !shutdownSignal.aborted) yield queue.shift()!;
+      while (!shutdownSignal.aborted) {
+        const next = queue.shift();
+        if (next === undefined) break;
+        yield next;
+      }
       if (failure) throw failure;
       if (closed) return;
       await new Promise<void>((resolve) => {
@@ -368,6 +374,44 @@ export function sessionErrorFrame(message: string, sessionId?: string) {
     session_id: sessionId,
     uuid: randomUUID(),
   };
+}
+
+// Count only what the stream actually exposes. Byte counts are independent
+// of the provider's token usage and never require retaining delta contents.
+function attemptOutputMetrics() {
+  const started = performance.now();
+  const counts: ModelOutputMetrics = {
+    text_bytes: 0,
+    thinking_bytes: 0,
+    tool_calls: 0,
+    tool_input_bytes: 0,
+    edit_old_bytes: 0,
+    incomplete_tool_input_bytes: 0,
+  };
+  function observe(event: StreamEvent) {
+    if (event.type === "text_delta" && event.delta) {
+      counts.first_text_ms ??= Math.round(performance.now() - started);
+      counts.text_bytes += Buffer.byteLength(event.delta);
+    }
+    if (event.type === "thinking" && event.delta)
+      counts.thinking_bytes += Buffer.byteLength(event.delta);
+    if (event.type === "tool_use" && event.rawArguments === undefined) {
+      counts.tool_calls++;
+      counts.tool_input_bytes += Buffer.byteLength(JSON.stringify(event.input));
+      const name = canonicalToolKey(event.name);
+      const edits =
+        name === "multi_edit" ? event.input?.edits : name === "edit" ? [event.input] : [];
+      if (Array.isArray(edits))
+        for (const edit of edits)
+          if (typeof edit?.old_string === "string")
+            counts.edit_old_bytes += Buffer.byteLength(edit.old_string);
+    }
+    if (event.type === "done") {
+      counts.incomplete_tool_input_bytes = event.incompleteToolInputBytes ?? 0;
+      if (!event.usageIncomplete) counts.output_tokens = event.usage.output_tokens;
+    }
+  }
+  return { counts, observe };
 }
 
 export async function runHeadless(deps: {
@@ -490,6 +534,7 @@ export async function runHeadless(deps: {
   let toolBatchSequence = 0;
   const observedCaller: ModelCaller = async function* (messages, tools, prompt, config, signal) {
     const enabled = streamJson && args.includePartialMessages;
+    const output = enabled ? attemptOutputMetrics() : undefined;
     const attempt = ++modelAttemptSequence;
     let eventCount = 0;
     let lastActivity = 0;
@@ -513,6 +558,7 @@ export async function runHeadless(deps: {
           outcome = "error";
           modelError = describeModelError(event.error);
         } else if (enabled) {
+          output?.observe(event);
           eventCount++;
           const now = Date.now();
           lastEventAt = now;
@@ -543,6 +589,7 @@ export async function runHeadless(deps: {
         json({
           type: "system",
           subtype: "model_attempt_finished",
+          output_metrics: output?.counts,
           session_id: context.sessionId,
           attempt,
           event_count: eventCount,

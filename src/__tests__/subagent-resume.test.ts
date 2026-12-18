@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { required } from "./fixtures/required.js";
 
 const captured: { messages: any[]; tools: string[]; systemPrompt: string }[] = [];
 let reply = "canned answer";
@@ -236,7 +237,7 @@ describe("TaskTool — resume (拍板 #19)", () => {
     const stored = loadRun(workspaceRoot, sessionId, agentId);
     expect(stored?.createdAt).toBe(first.createdAt);
     expect(Date.parse(stored?.invocationStartedAt ?? "")).toBeGreaterThanOrEqual(resumedAt);
-    const seen = captured[0]!.messages;
+    const seen = captured[0].messages;
     const texts = seen.map((m) =>
       typeof m.content === "string" ? m.content : m.content?.[0]?.text,
     );
@@ -304,7 +305,7 @@ describe("TaskTool — resume (拍板 #19)", () => {
     expect(r.error).toBeUndefined();
     const stored = loadRun(workspaceRoot, sessionId, orphan.agentId);
     expect(stored?.status).toBe("completed");
-    expect(captured[0]!.messages[0].content[0].text).toBe("original task");
+    expect(captured[0].messages[0].content[0].text).toBe("original task");
   });
 });
 
@@ -519,7 +520,7 @@ describe("subagent-store — file-safe ids and run claims", () => {
   it("rejects a resume when another save changed the record before the claim", () => {
     const run = createRun(workspaceRoot, sessionId, "general", "d", "p");
     saveRun(workspaceRoot, run);
-    const earlier = loadRun(workspaceRoot, sessionId, run.agentId)!;
+    const earlier = required(loadRun(workspaceRoot, sessionId, run.agentId));
     run.status = "completed";
     run.report = "new report";
     saveRun(workspaceRoot, run);

@@ -174,7 +174,7 @@ export function validateCron(cron: string): string | null {
     [0, 7], // day of week (0 and 7 both = Sunday)
   ];
   for (let i = 0; i < 5; i++) {
-    const err = validateCronField(fields[i]!, ranges[i]![0], ranges[i]![1]);
+    const err = validateCronField(fields[i], ranges[i][0], ranges[i][1]);
     if (err) return `Field ${i + 1} (${fields[i]}): ${err}`;
   }
   return null;
@@ -184,11 +184,11 @@ function validateCronField(field: string, min: number, max: number): string | nu
   for (const part of field.split(",")) {
     const stepped = part.split("/");
     if (stepped.length > 2) return "too many / separators";
-    const base = stepped[0]!;
+    const base = stepped[0];
     if (base !== "*") {
       const rangeMatch = base.match(/^(\d+)(?:-(\d+))?$/);
       if (!rangeMatch) return `"${base}" is not a number, range, or *`;
-      const lo = parseInt(rangeMatch[1]!, 10);
+      const lo = parseInt(rangeMatch[1], 10);
       const hi = rangeMatch[2] ? parseInt(rangeMatch[2], 10) : lo;
       if (Number.isNaN(lo) || Number.isNaN(hi)) return "non-numeric value";
       if (lo < min || lo > max || hi < min || hi > max) {
@@ -211,7 +211,7 @@ function expandField(field: string, min: number, max: number): Set<number> | nul
   const out = new Set<number>();
   for (const part of field.split(",")) {
     const stepped = part.split("/");
-    const base = stepped[0]!;
+    const base = stepped[0];
     const step = stepped[1] !== undefined ? parseInt(stepped[1], 10) : 1;
     if (!Number.isInteger(step) || step < 1) return null;
     let lo = min;
@@ -219,7 +219,7 @@ function expandField(field: string, min: number, max: number): Set<number> | nul
     if (base !== "*") {
       const m = base.match(/^(\d+)(?:-(\d+))?$/);
       if (!m) return null;
-      lo = parseInt(m[1]!, 10);
+      lo = parseInt(m[1], 10);
       hi = m[2] !== undefined ? parseInt(m[2], 10) : lo;
       if (lo < min || hi > max || hi < lo) return null;
     }

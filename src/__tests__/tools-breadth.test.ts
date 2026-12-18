@@ -264,7 +264,7 @@ describe("AskUserQuestion", () => {
 
   it("normalizes string options", async () => {
     const c = ctx({
-      askUserQuestion: async (q) => [q.options[0]!.label],
+      askUserQuestion: async (q) => [q.options[0].label],
     });
     const r = await AskUserQuestionTool.call({ question: "q", options: ["only"] }, c);
     expect(r.content).toContain("only");

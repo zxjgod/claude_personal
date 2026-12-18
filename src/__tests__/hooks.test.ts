@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { HookRegistry } from "../hooks.js";
 import type { ToolResult } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 it("dispatches lifecycle events with event names and payloads", async () => {
   const seen: Record<string, unknown>[] = [];
@@ -160,18 +161,18 @@ describe("HookRegistry — PostToolUse", () => {
     const reg = new HookRegistry();
     reg.register({
       matcher: "*",
-      post: ({ result }) => ({ result: { content: result.content + "-a" } }),
+      post: ({ result }) => ({ result: { content: `${result.content}-a` } }),
     });
     reg.register({
       matcher: "*",
-      post: ({ result }) => ({ result: { content: result.content + "-b" } }),
+      post: ({ result }) => ({ result: { content: `${result.content}-b` } }),
     });
     const out = await reg.runPost({
       toolName: "read",
       input: {},
       result: { content: "x" },
     });
-    expect(out.result!.content).toBe("x-a-b");
+    expect(required(out.result).content).toBe("x-a-b");
   });
 });
 

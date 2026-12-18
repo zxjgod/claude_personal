@@ -172,13 +172,13 @@ export function permissionRuleMatches(
   const name = canonicalToolName(toolName);
   // Split "Name(pattern)"; a rule without parens is a bare tool name.
   const m = /^([^(]*)\((.*)\)$/s.exec(trimmed);
-  const ruleTool = (m ? m[1]! : trimmed).trim();
+  const ruleTool = (m ? m[1] : trimmed).trim();
   if (!m) {
     if (ruleTool.endsWith("*")) return toolMatchesPrefix(name, ruleTool.slice(0, -1));
     return canonicalToolName(ruleTool) === name;
   }
   if (canonicalToolName(ruleTool) !== name) return false;
-  const pattern = m[2]!;
+  const pattern = m[2];
   if (pattern === "*") return true;
   // Sub-agent type names compare case-insensitively (registry names are
   // lowercase; a rule may write "Task(Explore)"). Every other target keeps
@@ -340,8 +340,8 @@ function denyRuleHidesTool(rule: string, toolName: string): boolean {
     if (trimmed.endsWith("*")) return toolMatchesPrefix(name, trimmed.slice(0, -1));
     return canonicalToolName(trimmed) === name;
   }
-  if (canonicalToolName(m[1]!) !== name) return false;
-  return m[2]!.trim() === "*";
+  if (canonicalToolName(m[1]) !== name) return false;
+  return m[2].trim() === "*";
 }
 
 /**

@@ -28,7 +28,7 @@ function overlay(): Extract<Overlay, { kind: "rewind" }> {
 describe("official rewind presentation", () => {
   it.each([42, 120])("keeps labels within a %i-column terminal after resize", async (columns) => {
     const view = overlay();
-    view.entries[1]!.label = "这是一条很长的用户请求，包含路径和说明。".repeat(10);
+    view.entries[1].label = "这是一条很长的用户请求，包含路径和说明。".repeat(10);
     const { stdout, stdin, lastFrame, unmount } = render(<RewindPicker overlay={view} />);
     Object.defineProperty(stdout, "columns", { configurable: true, value: columns });
     stdout.emit("resize");

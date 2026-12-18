@@ -28,6 +28,7 @@ import { setupTools } from "../cli-tools.js";
 import type { MCPServerConfig } from "../mcp/index.js";
 import { discoverMCPConfigs, MCPManager } from "../mcp/index.js";
 import type { ToolContext } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const STDIO_FIXTURE = fileURLToPath(
   new URL("./fixtures/mock-mcp-stdio-server.mjs", import.meta.url),
@@ -88,7 +89,7 @@ describe("MCP stdio transport (real child server)", () => {
   });
 
   it("wraps tools with conservative, prompt-on-first-use semantics", () => {
-    const echo = mgr.getAllTools().find((t) => t.name === "mcp__mock__echo")!;
+    const echo = required(mgr.getAllTools().find((t) => t.name === "mcp__mock__echo"));
     expect(echo.isReadOnly()).toBe(false); // assume destructive
     // Review fix: destructive-by-assumption also means NOT concurrency-safe —
     // "separate process" says nothing about side-effect isolation, and `true`
@@ -102,39 +103,39 @@ describe("MCP stdio transport (real child server)", () => {
   });
 
   it("round-trips a tool call through the SDK and returns text content", async () => {
-    const echo = mgr.getAllTools().find((t) => t.name === "mcp__mock__echo")!;
+    const echo = required(mgr.getAllTools().find((t) => t.name === "mcp__mock__echo"));
     const r = await echo.call({ message: "hi there" }, ctx("bypassPermissions"));
     expect(r.error).toBeUndefined();
     expect(r.content).toBe("echo: hi there");
   });
 
   it("passes typed arguments through to the server", async () => {
-    const add = mgr.getAllTools().find((t) => t.name === "mcp__mock__add")!;
+    const add = required(mgr.getAllTools().find((t) => t.name === "mcp__mock__add"));
     const r = await add.call({ a: 2, b: 5 }, ctx("bypassPermissions"));
     expect(r.content).toBe("7");
   });
 
   it("a one-time yes approves one call; the next call prompts again", async () => {
-    const echo = mgr.getAllTools().find((t) => t.name === "mcp__mock__echo")!;
+    const echo = required(mgr.getAllTools().find((t) => t.name === "mcp__mock__echo"));
     let asks = 0;
     const askUser = async () => {
       asks++;
       return true;
     };
-    const first = await echo.checkPermissions!({ message: "x" }, ctx("default", askUser));
+    const first = await echo.checkPermissions({ message: "x" }, ctx("default", askUser));
     expect(first.allowed).toBe(true);
     expect(asks).toBe(1);
     // A plain "yes" must NOT spread: a later call (possibly with different,
     // dangerous arguments) prompts again. Sticky trust requires the explicit
     // "always" grant, which lives in the prompter's alwaysAllow set.
-    const second = await echo.checkPermissions!({ message: "y" }, ctx("default", askUser));
+    const second = await echo.checkPermissions({ message: "y" }, ctx("default", askUser));
     expect(second.allowed).toBe(true);
     expect(asks).toBe(2);
   });
 
   it("denies when the user rejects the first call (add, not yet confirmed)", async () => {
-    const add = mgr.getAllTools().find((t) => t.name === "mcp__mock__add")!;
-    const r = await add.checkPermissions!(
+    const add = required(mgr.getAllTools().find((t) => t.name === "mcp__mock__add"));
+    const r = await add.checkPermissions(
       { a: 1, b: 1 },
       ctx("default", async () => false),
     );
@@ -143,10 +144,10 @@ describe("MCP stdio transport (real child server)", () => {
 
   it("lists resources tagged by server name", async () => {
     const resources = await mgr.listResources();
-    const greeting = resources.find((r) => r.uri === "mock://greeting");
+    const greeting = required(resources.find((r) => r.uri === "mock://greeting"));
     expect(greeting).toBeDefined();
-    expect(greeting!.server).toBe("mock");
-    expect(greeting!.name).toBe("greeting");
+    expect(greeting.server).toBe("mock");
+    expect(greeting.name).toBe("greeting");
   });
 
   it("reads a resource's text content by URI", async () => {
@@ -246,7 +247,7 @@ describe("MCP http transport (in-process mock server)", () => {
   });
 
   it("round-trips a call over http", async () => {
-    const ping = mgr.getAllTools().find((t) => t.name === "mcp__web__ping")!;
+    const ping = required(mgr.getAllTools().find((t) => t.name === "mcp__web__ping"));
     const r = await ping.call({}, ctx("bypassPermissions"));
     expect(r.content).toBe("pong");
   });

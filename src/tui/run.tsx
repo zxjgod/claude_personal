@@ -16,6 +16,7 @@ import { type RefObject, useCallback, useEffect, useRef } from "react";
 import { agentLoop } from "./../agent-loop.js";
 import { isAxScreenReaderEnabled } from "../ax-screen-reader.js";
 import { beginUserTurn } from "./../checkpoint.js";
+import { resolveMaxTurns } from "../cli-args.js";
 import { formatCliError } from "./../cli-errors.js";
 import type { InteractiveToolCheckpoint } from "../cli-session.js";
 import { loopControlAction } from "../commands/loop.js";
@@ -84,6 +85,7 @@ const DEBUG_STREAM = process.env.DEBUG_STREAM;
  * per-turn prompt.
  */
 export interface TuiAgentDeps {
+  maxTurns?: number;
   messages: Message[];
   tools: Tool[];
   callModel: ModelCaller;
@@ -296,6 +298,7 @@ async function runTurnBody(
     ...(ticket && { options: { ...deps.modelConfig.options, ccrLoopExecution: ticket } }),
   };
   const loop = agentLoop(deps.messages, deps.tools, withLoopBudget(deps.callModel), roundConfig, {
+    maxTurns: deps.maxTurns ?? resolveMaxTurns(),
     requireToolBatchCheckpoint: deps.toolCheckpoint ? "mutating" : undefined,
     saveToolBatchProgress: deps.toolCheckpoint?.save,
     saveModelContinuation: deps.saveModelContinuation,
@@ -584,6 +587,7 @@ async function runTurnBody(
           streamBuffer.flush();
           settleThinking();
           store.commitStreaming();
+          if (event.finishReason === "max_turns" && event.message) store.addNotice(event.message);
           // Log commit for debugging
           debugLogger.logCommit(store.getSnapshot().streamingText, streamedCharsThisCall);
           // M15.2: surface speculation cost/benefit (only if prefetched anything).

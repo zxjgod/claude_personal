@@ -1,0 +1,20 @@
+{
+  "money.load": 40,
+  "money.exports": 41,
+  "parse.valid": 42,
+  "parse.fraction": 43,
+  "parse.invalid": 44,
+  "parse.precision": 45,
+  "parse.unsafe": 46,
+  "format.decimal": 47,
+  "format.invalid": 48,
+  "format.precision": 49,
+  "invoice.load": 50,
+  "invoice.export": 51,
+  "invoice.empty": 52,
+  "invoice.total": 53,
+  "invoice.precision": 54,
+  "invoice.invalid": 55,
+  "invoice.overflow": 56,
+  "verifier.incomplete": 57
+}

@@ -82,7 +82,7 @@ export function SessionPicker({
     else if (/^[1-9]$/.test(input)) {
       // Jump to the Nth *visible* row (1-based within the current window).
       const idx = offset + parseInt(input, 10) - 1;
-      if (idx < sessions.length) overlay.resolve(sessions[idx]!.sessionId);
+      if (idx < sessions.length) overlay.resolve(sessions[idx].sessionId);
     }
   });
 
@@ -113,7 +113,7 @@ export function SessionPicker({
                 <Text color={s.current ? currentColor() : undefined}>{s.current ? "● " : ""}</Text>
                 {s.label}
               </Text>
-              {s.preview ? <Text dimColor>{"      " + s.preview}</Text> : null}
+              {s.preview ? <Text dimColor>{`      ${s.preview}`}</Text> : null}
             </Box>
           );
         })}

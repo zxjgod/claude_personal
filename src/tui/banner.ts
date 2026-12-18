@@ -39,7 +39,7 @@ const plainCell = (text: string): Cell => cell(text, visualWidth(text));
 function displayCwd(root: string): string {
   const home = os.homedir();
   if (home && root.toLowerCase().startsWith(home.toLowerCase())) {
-    return "~" + root.slice(home.length);
+    return `~${root.slice(home.length)}`;
   }
   return root;
 }
@@ -54,7 +54,7 @@ function truncateVisual(text: string, max: number): Cell {
     out += segment;
     w += width;
   }
-  return cell(out + "…", w + 1);
+  return cell(`${out}…`, w + 1);
 }
 
 /** Build the banner as an array of ready-to-print lines. */
@@ -104,15 +104,15 @@ export function renderBannerLines(info: BannerInfo): string[] {
   ];
 
   // --- Top border with the title embedded ---
-  const title = ` ${ORANGE("Claude Code")} ${chalk.hex(palette.bannerMuted)("v" + info.version)} `;
+  const title = ` ${ORANGE("Claude Code")} ${chalk.hex(palette.bannerMuted)(`v${info.version}`)} `;
   const titleW = visualWidth(title);
   const lead = 3; // "───" before the title, matching the real CLI
   const top =
-    ORANGE("╭" + "─".repeat(lead)) +
+    ORANGE(`╭${"─".repeat(lead)}`) +
     title +
     ORANGE("─".repeat(Math.max(0, inner - lead - titleW))) +
     ORANGE("╮");
-  const bottom = ORANGE("╰" + "─".repeat(inner) + "╯");
+  const bottom = ORANGE(`╰${"─".repeat(inner)}╯`);
 
   // --- Assemble rows ---
   const height = Math.max(left.length, right.length);
@@ -131,7 +131,7 @@ export function renderBannerLines(info: BannerInfo): string[] {
 
 /** Print the banner to the given stream (default stdout). */
 export function printBanner(info: BannerInfo, out: NodeJS.WriteStream = process.stdout): void {
-  out.write(renderBannerLines(info).join("\n") + "\n");
+  out.write(`${renderBannerLines(info).join("\n")}\n`);
 }
 
 /** Wrap a pre-built content string in the box's vertical borders. */

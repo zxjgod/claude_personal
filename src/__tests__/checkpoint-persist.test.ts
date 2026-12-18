@@ -27,6 +27,7 @@ import { clearCommand } from "../commands/clear.js";
 import { rewindCommand } from "../commands/rewind.js";
 import { PersistenceManager } from "../persistence.js";
 import type { Message } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 let root: string;
 
@@ -242,14 +243,14 @@ describe("checkpoint persistence (C8)", () => {
       modelConfig: { provider: "custom", model: "test", apiKey: "unused" },
       callModel: async function* () {},
     });
-    const branchId = (await persistence.listSessions()).find(
-      (entry) => entry.sessionId !== sourceId,
-    )?.sessionId;
+    const branchId = required(
+      (await persistence.listSessions()).find((entry) => entry.sessionId !== sourceId)?.sessionId,
+    );
     expect(branchId).toBeDefined();
     __clearCheckpointMemoryForTests();
     const messages: Message[] = [];
     const session = { id: "other" };
-    expect(await createResumeSession({ persistence, messages, session })(branchId!)).toBe(true);
+    expect(await createResumeSession({ persistence, messages, session })(branchId)).toBe(true);
     await rewindCommand.run("", {
       workspaceRoot: root,
       sessionId: session.id,

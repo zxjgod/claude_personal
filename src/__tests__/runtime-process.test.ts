@@ -10,6 +10,7 @@ import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { SubagentRunRecord } from "../subagent-store.js";
 import type { Message, ToolResultMessage } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const fixture = path.resolve("src/__tests__/fixtures/runtime-process.ts");
 const workflowFixture = path.resolve("src/__tests__/fixtures/workflow-runtime-process.ts");
@@ -776,7 +777,7 @@ it.each([
     const stagingEntries = () =>
       fs.readdirSync(root).filter((name) => name.startsWith(".ccr-write-"));
     expect(stagingEntries()).toHaveLength(2);
-    const stage = path.join(root, stagingEntries().find((name) => name !== unrelated)!);
+    const stage = path.join(root, required(stagingEntries().find((name) => name !== unrelated)));
     const movedStage = path.join(root, "moved-stage");
     if (kind === "replaced stage") {
       fs.renameSync(stage, movedStage);
@@ -1008,7 +1009,7 @@ it("allows one Team turn per member and restores the latest history after comple
       ({ content }: { content: string | Array<{ text?: string }> }) =>
         typeof content === "string" ? content : content.map((part) => part.text ?? "").join(""),
     );
-    const message = history.at(-1)!;
+    const message = history.at(-1);
     histories.set(message, history);
     const reply = () => {
       response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -1195,7 +1196,7 @@ it("stops only the requested Team turn from another process and preserves its hi
     });
     expect(histories.get("continue after stop")).toContain("cancel me");
     expect(disconnected.has("sibling hold")).toBe(false);
-    held.get("sibling hold")!();
+    required(held.get("sibling hold"))();
     await expect
       .poll(
         async () => {
@@ -1287,8 +1288,8 @@ it.each([
       await expect
         .poll(
           async () => {
-            resumed!.write("get compile");
-            return await resumed!.read();
+            required(resumed).write("get compile");
+            return await required(resumed).read();
           },
           { timeout: 5000 },
         )
@@ -1361,7 +1362,7 @@ it("shares one isolated run claim across Agent and Task, then recovers it after 
       ({ content }: { content: string | Array<{ text?: string }> }) =>
         typeof content === "string" ? content : content.map((part) => part.text ?? "").join(""),
     );
-    const prompt = history.at(-1)!;
+    const prompt = history.at(-1);
     requests.set(prompt, history);
     if (prompt === "hold owner") return;
     response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -2277,9 +2278,9 @@ it("rejects concurrent Workflow recoveries of the active run and its original sn
   } finally {
     await owner.close();
   }
-  const blocked = restore("workflow-resume", "owner", recoveryId!);
+  const blocked = restore("workflow-resume", "owner", recoveryId);
   expect(blocked.logs.join("\n")).toContain("unconfirmed worker");
-  expect(restore("workflow-retry", "owner", recoveryId!).status).toBe("completed");
+  expect(restore("workflow-retry", "owner", recoveryId).status).toBe("completed");
   expect(fs.readFileSync(path.join(root, "calls.txt"), "utf8")).toBe("first\nsecond\nsecond\n");
 }, 35000);
 
@@ -2300,7 +2301,7 @@ it("uses later Workflow checkpoints even when recovery names the original run", 
   const blocked = restore("workflow-resume", "owner", original.id, "revised-plan");
   expect(blocked.status).toBe("failed");
   expect(blocked.logs.join("\n")).toContain("unconfirmed worker");
-  expect(blocked.logs.join("\n")).toContain(interrupted!);
+  expect(blocked.logs.join("\n")).toContain(interrupted);
   expect(effects()).toBe("first\nsecond\nrevised first\n");
 
   const recovered = restore("workflow-retry", "owner", original.id, "revised-plan");
@@ -2325,14 +2326,14 @@ it("preserves the earlier unknown step when a revised Workflow crashes before re
   }
   const effects = () => fs.readFileSync(path.join(root, "calls.txt"), "utf8");
   expect(effects()).toBe("first\nsecond\nrevised first\n");
-  const blocked = restore("workflow-resume", "owner", childId!, "revised-plan");
+  const blocked = restore("workflow-resume", "owner", childId, "revised-plan");
   expect(blocked).toMatchObject({ status: "failed" });
   expect(blocked.logs.join("\n")).toMatch(/2 unconfirmed worker/);
   expect(blocked.logs.join("\n")).toContain("steps[0]");
   expect(blocked.logs.join("\n")).toContain("steps[1]");
   expect(effects()).toBe("first\nsecond\nrevised first\n");
 
-  const completed = restore("workflow-retry", "owner", childId!, "revised-plan");
+  const completed = restore("workflow-retry", "owner", childId, "revised-plan");
   expect(completed.status).toBe("completed");
   expect(restore("workflow-resume", "owner", completed.id, "revised-plan").status).toBe(
     "completed",

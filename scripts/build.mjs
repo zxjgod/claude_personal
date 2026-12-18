@@ -95,7 +95,14 @@ copyFileSync(resolve(root, "src/background-shell.mjs"), resolve(outdir, "backgro
 // Sourced from the local typescript install — no npx resolution surprises.
 execFileSync(
   process.execPath,
-  [resolve(root, "node_modules/typescript/bin/tsc"), "--emitDeclarationOnly", "--outDir", outdir],
+  [
+    resolve(root, "node_modules/typescript/bin/tsc"),
+    "--project",
+    "tsconfig.build.json",
+    "--emitDeclarationOnly",
+    "--outDir",
+    outdir,
+  ],
   { stdio: "inherit", cwd: root },
 );
 

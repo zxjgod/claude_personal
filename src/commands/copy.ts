@@ -18,7 +18,7 @@ import type { CommandResult, SlashCommand } from "./types.js";
  */
 export function lastAssistantText(messages: Message[]): string | null {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
+    const m = messages[i];
     if (m.role !== "assistant") continue;
     const text = typeof m.content === "string" ? m.content.trim() : "";
     if (text.length > 0) return text;

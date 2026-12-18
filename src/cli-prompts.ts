@@ -102,7 +102,7 @@ export function createUserPrompters(deps: {
         (typeof input.url === "string" && input.url) ||
         undefined;
       const choice = await promptPermissionMenu({
-        header: `${tool.name[0]!.toUpperCase()}${tool.name.slice(1)} request`,
+        header: `${tool.name[0].toUpperCase()}${tool.name.slice(1)} request`,
         detail,
         riskHint,
         signal,
@@ -186,7 +186,7 @@ export function createUserPrompters(deps: {
       .split(/[\s,]+/)
       .map((s) => parseInt(s, 10))
       .filter((n) => n >= 1 && n <= q.options.length)
-      .map((n) => q.options[n - 1]!.label);
+      .map((n) => q.options[n - 1].label);
     return picks;
   };
 

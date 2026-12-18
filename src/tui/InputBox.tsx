@@ -125,8 +125,8 @@ function rowColToOffset(buffer: string, row: number, col: number): number {
   const lines = splitLines(buffer);
   const r = Math.max(0, Math.min(row, lines.length - 1));
   let offset = 0;
-  for (let i = 0; i < r; i++) offset += lines[i]!.length + 1; // +1 for the "\n"
-  return offset + Math.min(col, lines[r]!.length);
+  for (let i = 0; i < r; i++) offset += lines[i].length + 1; // +1 for the "\n"
+  return offset + Math.min(col, lines[r].length);
 }
 
 /** Delete the word before the cursor. Words are separated by whitespace.
@@ -145,7 +145,7 @@ function deleteWordBefore(
     const newBefore = before.replace(/\s+$/, "");
     return { newBuffer: newBefore + buffer.slice(cursor), newCursor: newBefore.length };
   }
-  const deleted = match[0]!.length;
+  const deleted = match[0].length;
   const newBefore = before.slice(0, before.length - deleted);
   // Add back one space if there's content before and after
   const after = buffer.slice(cursor);
@@ -174,16 +174,16 @@ function inkKeyToVim(
  *  the non-whitespace run) — the Ctrl+← jump target. */
 function wordStartBefore(buffer: string, cursor: number): number {
   let i = cursor;
-  while (i > 0 && /\s/.test(buffer[i - 1]!)) i--;
-  while (i > 0 && !/\s/.test(buffer[i - 1]!)) i--;
+  while (i > 0 && /\s/.test(buffer[i - 1])) i--;
+  while (i > 0 && !/\s/.test(buffer[i - 1])) i--;
   return i;
 }
 
 /** Offset just past the end of the word after `cursor` — the Ctrl+→ target. */
 function wordEndAfter(buffer: string, cursor: number): number {
   let i = cursor;
-  while (i < buffer.length && /\s/.test(buffer[i]!)) i++;
-  while (i < buffer.length && !/\s/.test(buffer[i]!)) i++;
+  while (i < buffer.length && /\s/.test(buffer[i])) i++;
+  while (i < buffer.length && !/\s/.test(buffer[i])) i++;
   return i;
 }
 
@@ -586,7 +586,7 @@ export function InputBox({
         }
         if (key.tab && !key.shift && matches.length > 0) {
           // Tab accepts like Esc (official: accept without running).
-          const match = matches[historySearch.idx]!;
+          const match = matches[historySearch.idx];
           setHistorySearch(null);
           setBuffer(match);
           setCursor(match.length);
@@ -740,7 +740,7 @@ export function InputBox({
       // explicitly so the behavior no longer depends on falling through to
       // the printable-insertion branch.
       if ((key.ctrl && input === "j") || (input === "\n" && !key.return)) {
-        setBuffer((b) => b.slice(0, cursorRef.current) + "\n" + b.slice(cursorRef.current));
+        setBuffer((b) => `${b.slice(0, cursorRef.current)}\n${b.slice(cursorRef.current)}`);
         setCursor(cursorRef.current + 1);
         return;
       }
@@ -749,7 +749,7 @@ export function InputBox({
       if (key.return) {
         // "\" + Enter → newline (continue editing) rather than submit.
         if (cursorRef.current > 0 && bufferRef.current[cursorRef.current - 1] === "\\") {
-          setBuffer((b) => b.slice(0, cursorRef.current - 1) + "\n" + b.slice(cursorRef.current));
+          setBuffer((b) => `${b.slice(0, cursorRef.current - 1)}\n${b.slice(cursorRef.current)}`);
           // cursor stays put: removed "\" (−1) then added "\n" (+1).
           return;
         }
@@ -854,7 +854,7 @@ export function InputBox({
             historyRestoreRef.current = bufferRef.current;
           }
           const next = Math.min(historyIndex + 1, history.length - 1);
-          const newHistoryItem = history[history.length - 1 - next]!;
+          const newHistoryItem = history[history.length - 1 - next];
           setHistoryIndex(next);
           setBuffer(newHistoryItem);
           setCursor(newHistoryItem.length);
@@ -878,7 +878,7 @@ export function InputBox({
           setBuffer(restore);
           setCursor(restore.length);
         } else {
-          const newHistoryItem = history[history.length - 1 - next]!;
+          const newHistoryItem = history[history.length - 1 - next];
           setHistoryIndex(next);
           setBuffer(newHistoryItem);
           setCursor(newHistoryItem.length);
@@ -916,7 +916,7 @@ export function InputBox({
       if ((key.ctrl && input === "e") || (key as { end?: boolean }).end) {
         const { row } = offsetToRowCol(bufferRef.current, cursorRef.current);
         setCursor(
-          rowColToOffset(bufferRef.current, row, splitLines(bufferRef.current)[row]!.length),
+          rowColToOffset(bufferRef.current, row, splitLines(bufferRef.current)[row].length),
         );
         return;
       }
@@ -941,7 +941,7 @@ export function InputBox({
         const lineEnd = rowColToOffset(
           bufferRef.current,
           row,
-          splitLines(bufferRef.current)[row]!.length,
+          splitLines(bufferRef.current)[row].length,
         );
         if (lineEnd > cursorRef.current) {
           setBuffer(

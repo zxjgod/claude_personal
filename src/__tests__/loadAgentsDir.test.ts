@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadAgentsDir } from "../agents/loadAgentsDir.js";
 import { getSubagentType, listSubagentNames } from "../subagents.js";
+import { required } from "./fixtures/required.js";
 
 let repo: string;
 
@@ -37,14 +38,14 @@ describe("loadAgentsDir", () => {
     const loaded = loadAgentsDir(repo);
     expect(loaded).toEqual(["pr-reviewer"]);
 
-    const type = getSubagentType("pr-reviewer");
+    const type = required(getSubagentType("pr-reviewer"));
     expect(type).toBeDefined();
-    expect(type!.description).toBe("Review a PR");
-    expect(type!.whenToUse).toBe("On PR review");
-    expect(type!.toolNames).toEqual(["read", "grep"]);
-    expect(type!.maxTurns).toBe(15);
-    expect(type!.memory).toBe("project");
-    expect(type!.systemPrompt).toBe("You review PRs carefully.");
+    expect(type.description).toBe("Review a PR");
+    expect(type.whenToUse).toBe("On PR review");
+    expect(type.toolNames).toEqual(["read", "grep"]);
+    expect(type.maxTurns).toBe(15);
+    expect(type.memory).toBe("project");
+    expect(type.systemPrompt).toBe("You review PRs carefully.");
     expect(listSubagentNames()).toContain("pr-reviewer");
   });
 

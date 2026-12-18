@@ -118,13 +118,16 @@ function checkpointRoot(): string {
   return nodePath.join(ws, ".claude", "checkpoints");
 }
 
-function bucketDir(key: string): string {
+function storageRoot(key: string): string {
   let root = storageRoots.get(key);
   if (!root) {
     root = nodePath.dirname(checkpointRoot());
     storageRoots.set(key, root);
   }
-  return nodePath.join(root, "checkpoints", key.replace(/[^a-zA-Z0-9_.-]/g, "_"));
+  return root;
+}
+function bucketDir(key: string): string {
+  return nodePath.join(storageRoot(key), "checkpoints", key.replace(/[^a-zA-Z0-9_.-]/g, "_"));
 }
 
 /** Session storage follows the session file, independently of /cd and worktrees. */
@@ -490,11 +493,12 @@ export function beginUserTurn(sessionId: string, msg?: object, workspaceRoot?: s
     const snapshot: BoundarySnapshot = new Map();
     for (const file of s.originals.keys()) snapshot.set(file, snapshotAt(s, file));
     s.turnSnapshots.set(s.currentTurn, snapshot);
-    s.turnTimestamps.set(s.currentTurn, Date.now());
+    const ts = Date.now();
+    s.turnTimestamps.set(s.currentTurn, ts);
     pruneOldestSnapshots(s);
     evictToMemoryCap(s);
     recorded = true;
-    return snapshot;
+    return { snapshot, ts };
   };
   try {
     withFileLock(checkpointFile(key), () => {
@@ -504,7 +508,7 @@ export function beginUserTurn(sessionId: string, msg?: object, workspaceRoot?: s
         return;
       }
       refreshCheckpointView(key, s, state);
-      const snapshot = captureBoundary();
+      const { snapshot, ts } = captureBoundary();
       const files: Record<string, string | null> = {};
       for (const [file, content] of snapshot) {
         if (content === undefined) continue;
@@ -517,7 +521,7 @@ export function beginUserTurn(sessionId: string, msg?: object, workspaceRoot?: s
         allocatedThrough: s.allocatedThrough,
         turns: {
           ...state.turns,
-          [s.currentTurn]: { ts: s.turnTimestamps.get(s.currentTurn)!, files },
+          [s.currentTurn]: { ts, files },
         },
       });
     });
@@ -592,16 +596,17 @@ function withFileCheckpoint<T>(
     return operation((initial) => {
       invalidateCache(s, filePath);
       if (state && Object.hasOwn(state.originals, filePath)) return;
-      if (!s.firstWriteTurn.has(filePath)) {
+      let shadowTurn = s.firstWriteTurn.get(filePath);
+      if (shadowTurn === undefined) {
         const content = readSnapshotContent(filePath);
         if (content !== undefined) s.originals.set(filePath, content);
-        s.firstWriteTurn.set(filePath, Math.max(1, s.currentTurn));
+        shadowTurn = Math.max(1, s.currentTurn);
+        s.firstWriteTurn.set(filePath, shadowTurn);
       }
       const content = s.originals.get(filePath);
       if (!state || content === undefined) return;
       const blob = writeBlob(key, content);
       if (content !== null && blob === null) return;
-      const shadowTurn = s.firstWriteTurn.get(filePath)!;
       const original = {
         blob,
         firstWriteTurn: shadowTurn,
@@ -1064,7 +1069,7 @@ export function forkCheckpoints(
   const destinationKey = bucketKey(destinationId);
   if (sourceKey === destinationKey) throw new Error("Checkpoint fork requires a new session id.");
   const source = bucket(sourceId);
-  storageRoots.set(destinationKey, storageRoots.get(sourceKey)!);
+  storageRoots.set(destinationKey, storageRoot(sourceKey));
   return withFileLock(checkpointFile(sourceKey), () => {
     const state = readPersisted(sourceKey);
     if (state?.transcriptRewind) throw new Error(pendingRewindMessage);

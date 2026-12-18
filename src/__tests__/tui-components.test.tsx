@@ -16,6 +16,7 @@ import { PermissionPrompt, QuestionPrompt } from "../tui/Prompts.js";
 import { nextOffset, SessionPicker } from "../tui/SessionPicker.js";
 import { TuiStore } from "../tui/store.js";
 import { CompletedToolCard, isToolExpandable } from "../tui/ToolCard.js";
+import { required } from "./fixtures/required.js";
 
 // Pin the UI language so literal-string assertions hold on zh-locale machines.
 beforeAll(() => setLanguage("en"));
@@ -62,7 +63,7 @@ describe("App", () => {
     store.appendStreaming("hi back");
     store.commitStreaming();
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noopSubmit} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("hello there");
     expect(frame).toContain("hi back");
   });
@@ -96,7 +97,7 @@ describe("App", () => {
       { content: "实现 mini-agent", status: "pending" },
     ]);
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noopSubmit} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     // First row hangs off the status line via the ⎿ connector.
     expect(frame).toContain("⎿");
     expect(frame).toContain("☑ 研究三大机制");
@@ -128,7 +129,7 @@ describe("App", () => {
         ),
     );
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noopSubmit} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     const lineCount = frame.split("\n").length;
     expect(lineCount).toBeLessThanOrEqual(24);
     expect(frame).toContain("lines above elided"); // i18n elision hint (en)
@@ -145,7 +146,7 @@ describe("App", () => {
       Array.from({ length: 40 }, (_, i) => `reasoning step ${i} about the codebase`).join("\n"),
     );
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noopSubmit} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame.split("\n").length).toBeLessThanOrEqual(24);
     expect(frame).toContain("earlier thinking lines elided"); // i18n hint (en)
     expect(frame).toContain("reasoning step 39");
@@ -162,7 +163,7 @@ describe("App", () => {
       })),
     );
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noopSubmit} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("task 5"); // the active task is always visible
     expect(frame).toContain("■ task 5");
     expect(frame).not.toContain("task 0"); // windowed off
@@ -178,7 +179,7 @@ describe("App", () => {
       })),
     );
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noopSubmit} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("task 0");
     expect(frame).toContain("task 3");
     expect(frame).not.toContain("task 4"); // beyond the window
@@ -189,7 +190,7 @@ describe("App", () => {
     const store = new TuiStore("p/m");
     for (let i = 0; i < 5; i++) store.startTool("read", `file-${i}.ts`, `c${i}`);
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noopSubmit} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("file-0.ts");
     expect(frame).toContain("file-2.ts");
     expect(frame).not.toContain("file-3.ts"); // beyond the 3-card window
@@ -207,7 +208,7 @@ describe("App", () => {
     await waitFor(() => store.getSnapshot().reviewing === true);
 
     expect(store.getSnapshot().reviewing).toBe(true);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Transcript —");
     expect(frame).toContain("old question");
     // P0-1: verbose viewer footer advertises search/jump/editor/close keys.
@@ -229,13 +230,13 @@ describe("App", () => {
     await new Promise((r) => setTimeout(r, 10));
 
     // Static region AND pager both render the message → mounted twice.
-    const during = lastFrame()!;
+    const during = required(lastFrame());
     expect(during).toContain("Transcript —");
     expect(during.split("old question").length - 1).toBe(2);
 
     stdin.write("q"); // close pager
     await new Promise((r) => setTimeout(r, 10));
-    const after = lastFrame()!;
+    const after = required(lastFrame());
     expect(after).not.toContain("Transcript —");
     expect(after.split("old question").length - 1).toBe(1); // single Static copy
   });
@@ -250,7 +251,7 @@ describe("CompletedToolCard collapse (9.4)", () => {
 
   it("collapses long output with an expand hint", () => {
     const { lastFrame } = render(<CompletedToolCard result={longResult} detail="foo" />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("ctrl+o to expand");
     expect(frame).not.toContain("line 20"); // beyond preview window
   });
@@ -295,7 +296,7 @@ describe("Prompts", () => {
       resolve: () => {},
     };
     const { lastFrame } = render(<PermissionPrompt overlay={overlay} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Bash request");
     expect(frame).toContain("High Risk");
     expect(frame).toContain("Yes");
@@ -311,7 +312,7 @@ describe("Prompts", () => {
       resolve: () => {},
     };
     const { lastFrame } = render(<QuestionPrompt overlay={overlay} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Which approach?");
     expect(frame).toContain("[ ]");
     expect(frame).toContain("first");
@@ -326,7 +327,7 @@ describe("EffortPrompt (M13.7)", () => {
       resolve: () => {},
     };
     const { lastFrame } = render(<EffortPrompt overlay={overlay} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Effort");
     expect(frame).toContain("Faster");
     expect(frame).toContain("Smarter");
@@ -376,7 +377,7 @@ describe("SessionPicker (/resume overlay)", () => {
     const { lastFrame } = render(
       <SessionPicker overlay={{ kind: "sessionPicker", sessions: many, resolve: () => {} }} />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Resume a session");
     expect(frame).toContain("id00");
     expect(frame).toContain("preview 0");
@@ -431,7 +432,7 @@ describe("CommandPicker (/help palette)", () => {
     const { lastFrame } = render(
       <CommandPicker overlay={{ kind: "commandPicker", commands: many, resolve: () => {} }} />,
     );
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Commands");
     expect(frame).toContain("/cmd00");
     expect(frame).toContain("does thing 0");

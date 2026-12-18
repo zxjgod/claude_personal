@@ -13,6 +13,7 @@ import {
   systemPromptSection,
 } from "../system-prompt.js";
 import type { Tool } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 function mkTool(
   name: string,
@@ -153,7 +154,7 @@ describe("tool descriptions section (Top10 #10)", () => {
     const p2 = buildSystemPrompt({ workspaceRoot: "/t", tools: [b, a] });
     expect(staticPrefixOf(p1)).toBe(staticPrefixOf(p2));
     // Sorted output: aaa before bbb regardless of input order.
-    const section = p2.find((block) => block.includes("AVAILABLE TOOLS"))!;
+    const section = required(p2.find((block) => block.includes("AVAILABLE TOOLS")));
     expect(section.indexOf("aaa")).toBeLessThan(section.indexOf("bbb"));
   });
 

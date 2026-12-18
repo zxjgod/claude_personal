@@ -16,18 +16,15 @@ import {
   getEffortStrategy,
   modelSupportsReasoningEffort,
   openaiReasoningEffort,
-  resolveEffortMaxTokens,
+  resolveModelOutputLimit,
 } from "./effort.js";
 import {
   IncompleteModelStreamError,
   isTransientConnectionError,
 } from "./model-error-diagnostics.js";
-import {
-  DEFAULT_ANTHROPIC_MODEL,
-  isOpenAIReasoningModel,
-  modelMaxOutput,
-} from "./model-metadata.js";
+import { DEFAULT_ANTHROPIC_MODEL, isOpenAIReasoningModel } from "./model-metadata.js";
 import { prepareMultimodalMessages } from "./multimodal.js";
+import { openCodeGoConversation, openCodeGoRequestOptions } from "./opencode-go.js";
 import { modelToolResultText } from "./tools/truncation.js";
 import type { Message, ModelCaller, ModelConfig, StreamEvent, Tool } from "./types.js";
 import { createStallController } from "./utils/cancellation.js";
@@ -110,7 +107,8 @@ function convertToOpenAIMessage(
             const url =
               block.source.type === "base64"
                 ? `data:${block.source.media_type};base64,${block.source.data}`
-                : block.source.url!;
+                : block.source.url;
+            if (!url) throw new Error("Image URL is required.");
             return {
               type: "image_url",
               image_url: { url },
@@ -190,9 +188,10 @@ async function* openAICompatibleCaller(
   // max_tokens, so the switch is gated on provider==="openai" — not on the
   // reasoning flag alone.
   const useMaxCompletionTokens = config.provider === "openai" && isOpenAIReasoningModel(model);
-  const maxOutputTokens = Math.min(
-    resolveEffortMaxTokens(getEffort(config.options), config.maxTokens),
-    modelMaxOutput(model) ?? Number.POSITIVE_INFINITY,
+  const maxOutputTokens = resolveModelOutputLimit(
+    model,
+    getEffort(config.options),
+    config.maxTokens,
   );
 
   // Compose the caller's AbortSignal (Ctrl+C / turn abort) with a STALL
@@ -206,6 +205,7 @@ async function* openAICompatibleCaller(
   const combined = createStallController(abortSignal, STREAM_STALL_TIMEOUT_MS);
   const combinedSignal = combined.signal;
   let finishReason: string | undefined;
+  let incompleteToolInputBytes = 0;
   let usage: Extract<StreamEvent, { type: "done" }>["usage"] | undefined;
 
   try {
@@ -226,7 +226,7 @@ async function* openAICompatibleCaller(
         // both the CLI token display and the auto-compaction threshold.
         stream_options: { include_usage: true },
       },
-      { signal: combinedSignal },
+      { signal: combinedSignal, ...openCodeGoRequestOptions(config) },
     );
 
     // Parse streaming response
@@ -255,6 +255,7 @@ async function* openAICompatibleCaller(
           // arguments incomplete. That is recoverable — drop the partial call and
           // let the loop continue from the accumulated text — not a fatal error.
           if (finishReason === "length") {
+            incompleteToolInputBytes += Buffer.byteLength(buf.arguments);
             continue;
           }
           // Preserve malformed JSON for a paired error result; the next model
@@ -325,14 +326,15 @@ async function* openAICompatibleCaller(
       // Tool call delta
       if (delta?.tool_calls) {
         for (const tc of delta.tool_calls) {
-          if (!toolCallBuffers.has(tc.index)) {
-            toolCallBuffers.set(tc.index, {
+          let buf = toolCallBuffers.get(tc.index);
+          if (!buf) {
+            buf = {
               id: tc.id || "",
               name: tc.function?.name || "",
               arguments: "",
-            });
+            };
+            toolCallBuffers.set(tc.index, buf);
           }
-          const buf = toolCallBuffers.get(tc.index)!;
           if (tc.id) buf.id = tc.id;
           if (tc.function?.name) buf.name = tc.function.name;
           if (tc.function?.arguments) buf.arguments += tc.function.arguments;
@@ -373,6 +375,7 @@ async function* openAICompatibleCaller(
     usage: usage ?? { input_tokens: 0, output_tokens: 0 },
     usageIncomplete: !usage || undefined,
     finish_reason: finishReason,
+    ...(incompleteToolInputBytes > 0 && { incompleteToolInputBytes }),
   };
 }
 
@@ -393,19 +396,24 @@ function formatToolsForOpenAI(tools: Tool[]): OpenAI.Chat.Completions.ChatComple
 
 // --- Model Caller Factory ---
 
+// Import the Anthropic SDK lazily, only when an Anthropic request is made.
+const lazyAnthropic: ModelCaller = async function* (...args) {
+  const { anthropicCaller } = await import("./anthropic-adapter.js");
+  yield* anthropicCaller(...args);
+};
+
 export function createModelCaller(cfg: ModelConfig): ModelCaller {
-  if (cfg.provider === "anthropic") {
-    // Lazy wrapper keeps createModelCaller synchronous (many call sites)
-    // while deferring the @anthropic-ai/sdk graph to the first actual call.
-    const lazyAnthropic: ModelCaller = (messages, tools, systemPrompt, config, abortSignal) =>
-      (async function* () {
-        const { anthropicCaller } = await import("./anthropic-adapter.js");
-        yield* anthropicCaller(messages, tools, systemPrompt, config, abortSignal);
-      })();
-    return withLoopBudget(withModelBudget(lazyAnthropic));
-  }
-  // All non-Anthropic providers use OpenAI-compatible API for now.
-  return withLoopBudget(withModelBudget(openAICompatibleCaller));
+  const adapter = cfg.provider === "anthropic" ? lazyAnthropic : openAICompatibleCaller;
+  const call = withLoopBudget(withModelBudget(adapter));
+  return (messages, tools, prompt, config, signal) => {
+    // /model mutates the live config. Capture the endpoint and credentials
+    // before any SDK imports or attachment processing can yield. Bind the
+    // conversation before usage/budget wrappers copy anonymous configs.
+    const request = { ...config };
+    const id = openCodeGoConversation(config);
+    if (id) request.getSessionId = () => id;
+    return call(messages, tools, prompt, request, signal);
+  };
 }
 
 // --- Error Detection Helpers ---
@@ -462,6 +470,7 @@ export function resolveProviderConfig(
     provider,
     model,
     apiKey: partial.apiKey,
+    ...(partial.getSessionId && { getSessionId: partial.getSessionId }),
     baseURL,
     maxTokens: partial.maxTokens,
     temperature: partial.temperature,

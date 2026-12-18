@@ -147,7 +147,7 @@ export function keywords(text: string): Set<string> {
   const out = new Set<string>();
   for (const match of text.toLowerCase().matchAll(TOKEN_RE)) {
     const raw = match[0];
-    if (raw.codePointAt(0)! >= 0x3400) {
+    if ((raw.codePointAt(0) ?? 0) >= 0x3400) {
       for (const token of cjkTokens(raw)) out.add(token);
     } else if (raw.length >= 3 && !STOPWORDS.has(raw)) {
       out.add(raw);

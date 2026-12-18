@@ -9,6 +9,7 @@ import { render } from "ink-testing-library";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { InputBox } from "../tui/InputBox.js";
 import { setLanguage, t } from "../tui/i18n.js";
+import { required } from "./fixtures/required.js";
 
 // Pin the UI language so literal-string assertions hold on zh-locale machines.
 beforeAll(() => setLanguage("en"));
@@ -152,7 +153,7 @@ describe("InputBox horizontal rule width (M24.4 — DECAWM fix)", () => {
       <InputBox commands={commands} disabled={false} onSubmit={vi.fn()} />,
     );
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).not.toMatch(/[╭╮╰╯│]/);
     expect(frame.split("\n").filter((line) => /^─+$/.test(line))).toHaveLength(2);
     // Find the longest run of box-drawing dashes in any rendered line.
@@ -213,7 +214,7 @@ describe("InputBox multi-line input (M25.1)", () => {
     await flush();
     stdin.write("beta");
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("alpha");
     expect(frame).toContain("beta");
     // Two distinct rows: "alpha" and "beta" land on different lines.
@@ -599,7 +600,7 @@ describe("InputBox @ file completion (P2-10)", () => {
     await flush();
     stdin.write("c");
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("@src/tui/App.tsx");
     expect(frame).toContain("@src/util.ts");
   });

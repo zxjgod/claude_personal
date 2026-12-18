@@ -25,6 +25,7 @@ import { SessionMemory } from "../session-memory.js";
 import { messagesToTranscript } from "../tui/history-replay.js";
 import { SessionTranscript } from "../tui/session-transcript.js";
 import type { Message, ToolCall } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 let ws: string;
 
@@ -58,12 +59,12 @@ describe("Multi-session isolation", () => {
     await sm.save(a, [userMsg("session A only")]);
     await sm.save(b, [userMsg("session B q1"), asstMsg("B a1"), userMsg("B q2")]);
 
-    const la = await sm.load(a);
-    const lb = await sm.load(b);
-    expect(la!.messages).toHaveLength(1);
-    expect(lb!.messages).toHaveLength(3);
-    expect((la!.messages[0] as any).content[0].text).toBe("session A only");
-    expect(la!.sessionId).not.toBe(lb!.sessionId);
+    const la = required(await sm.load(a));
+    const lb = required(await sm.load(b));
+    expect(la.messages).toHaveLength(1);
+    expect(lb.messages).toHaveLength(3);
+    expect((la.messages[0] as any).content[0].text).toBe("session A only");
+    expect(la.sessionId).not.toBe(lb.sessionId);
   });
 
   it("lists every session, most-recently-updated first", async () => {
@@ -75,7 +76,7 @@ describe("Multi-session isolation", () => {
     await sm.save(second, [userMsg("2")]);
     const list = await sm.listSessions();
     expect(list).toHaveLength(2);
-    expect(list[0]!.sessionId).toBe(second); // newest first
+    expect(list[0].sessionId).toBe(second); // newest first
   });
 
   it("deleting one session leaves the others intact", async () => {
@@ -124,30 +125,30 @@ describe("Resume across a simulated restart", () => {
     const before = new SessionMemory(ws);
     const id = before.generateId();
     await before.save(id, [userMsg("q1"), asstMsg("a1")]);
-    const original = await before.load(id);
+    const original = required(await before.load(id));
 
     // "Restart": brand-new instance over the same dir.
     const after = new SessionMemory(ws);
-    const resumed = await after.load(id);
+    const resumed = required(await after.load(id));
     expect(resumed).not.toBeNull();
-    expect(resumed!.messages).toHaveLength(2);
-    expect(resumed!.createdAt).toBe(original!.createdAt);
+    expect(resumed.messages).toHaveLength(2);
+    expect(resumed.createdAt).toBe(original.createdAt);
 
     // Continuing the session preserves createdAt while bumping updatedAt.
     await new Promise((r) => setTimeout(r, 6));
     await after.save(id, [userMsg("q1"), asstMsg("a1"), userMsg("q2")]);
-    const continued = await after.load(id);
-    expect(continued!.createdAt).toBe(original!.createdAt);
-    expect(continued!.messageCount).toBe(3);
-    expect(continued!.updatedAt).not.toBe(original!.updatedAt);
+    const continued = required(await after.load(id));
+    expect(continued.createdAt).toBe(original.createdAt);
+    expect(continued.messageCount).toBe(3);
+    expect(continued.updatedAt).not.toBe(original.updatedAt);
   });
 
   it("the completed flag survives a restart", async () => {
     const sm = new SessionMemory(ws);
     const id = sm.generateId();
     await sm.save(id, [userMsg("done")], { completed: true });
-    const reopened = await new SessionMemory(ws).load(id);
-    expect(reopened!.completed).toBe(true);
+    const reopened = required(await new SessionMemory(ws).load(id));
+    expect(reopened.completed).toBe(true);
   });
 
   it("replays a resumed multi-turn conversation into transcript items", async () => {
@@ -168,8 +169,8 @@ describe("Resume across a simulated restart", () => {
     await sm.save(id, convo);
 
     // Resume: load snapshot, fold into the TUI transcript representation.
-    const resumed = await new SessionMemory(ws).load(id);
-    const items = messagesToTranscript(resumed!.messages);
+    const resumed = required(await new SessionMemory(ws).load(id));
+    const items = messagesToTranscript(resumed.messages);
     const kinds = items.map((i) => i.kind);
     expect(kinds).toEqual(["user", "assistant", "tool", "assistant"]);
     // The tool result is inlined onto the tool_call (role:"tool" not re-emitted).
@@ -235,7 +236,7 @@ describe("SessionTranscript event log", () => {
     fs.appendFileSync(file, '{"seq":1,"type":"user_pro', "utf-8");
     const entries = t.read(id);
     expect(entries).toHaveLength(1);
-    expect(entries[0]!.type).toBe("user_prompt");
+    expect(entries[0].type).toBe("user_prompt");
   });
 
   it("isolates transcripts per session", async () => {
@@ -300,10 +301,10 @@ describe("Memory extraction → store", () => {
       [userMsg("hi")],
       [change("src/a.ts", "created"), change("src/b.ts", "modified")],
     );
-    const changeNote = out.find((m) => m.tags?.includes("changes"));
+    const changeNote = required(out.find((m) => m.tags?.includes("changes")));
     expect(changeNote).toBeDefined();
-    expect(changeNote!.text).toContain("+src/a.ts");
-    expect(changeNote!.text).toContain("~src/b.ts");
+    expect(changeNote.text).toContain("+src/a.ts");
+    expect(changeNote.text).toContain("~src/b.ts");
   });
 
   it("MemoryStore persists across instances and tolerates a corrupt line", () => {
@@ -314,7 +315,7 @@ describe("Memory extraction → store", () => {
     const reopened = new MemoryStore(ws);
     const all = reopened.list();
     expect(all).toHaveLength(1);
-    expect(all[0]!.text).toBe(id);
+    expect(all[0].text).toBe(id);
   });
 
   it("the memory store lives next to sessions under .claude/", async () => {
@@ -337,13 +338,13 @@ describe("Concurrent saves", () => {
     for (let s = 0; s < ids.length; s++) {
       for (let n = 1; n <= 5; n++) {
         const msgs = Array.from({ length: n }, (_, k) => userMsg(`s${s}-m${k}`));
-        saves.push(sm.save(ids[s]!, msgs));
+        saves.push(sm.save(ids[s], msgs));
       }
     }
     await Promise.all(saves);
     for (const id of ids) {
-      const loaded = await sm.load(id);
-      expect(loaded!.messageCount).toBe(5); // final (largest) snapshot wins per session
+      const loaded = required(await sm.load(id));
+      expect(loaded.messageCount).toBe(5); // final (largest) snapshot wins per session
     }
     expect(await sm.listSessions()).toHaveLength(3);
   });

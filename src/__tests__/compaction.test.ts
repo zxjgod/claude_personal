@@ -32,6 +32,7 @@ import {
   type StreamEvent,
   UNKNOWN_TOOL_OUTCOME,
 } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const testConfig: ModelConfig = {
   provider: "openai",
@@ -708,7 +709,7 @@ describe("autoCompact failure safety", () => {
     const note: Message = {
       role: "system",
       content: TOOL_RESULT_ARCHIVE_MARKER,
-      toolResultArchives: [...entries, entries.at(-1)!],
+      toolResultArchives: [...entries, required(entries.at(-1))],
     };
     const requests: Message[][] = [];
     const caller = makeRecordingCaller(requests);

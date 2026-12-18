@@ -81,7 +81,7 @@ describe("tailVisualLines", () => {
   it("never emits an empty line when breaking at a leading space", () => {
     // A space at the wrap boundary with no preceding content would emit an
     // empty segment if the space-break path fired at index 0.
-    const r = tailVisualLines(" " + "x".repeat(90), 5, W); // 91 cols at W=40
+    const r = tailVisualLines(` ${"x".repeat(90)}`, 5, W); // 91 cols at W=40
     for (const line of r.text.split("\n")) {
       expect(line.length).toBeGreaterThan(0);
     }
@@ -186,7 +186,7 @@ function referenceTail(text: string, maxLines: number, colWidth: number) {
   let budget = 0;
   let start = lines.length;
   while (start > 0) {
-    const w = measureWidthRef(lines[start - 1]!);
+    const w = measureWidthRef(lines[start - 1]);
     if (budget + w > charBudget && start < lines.length) break;
     budget += w;
     start--;
@@ -197,7 +197,7 @@ function referenceTail(text: string, maxLines: number, colWidth: number) {
     let w = 0;
     let cut = cps.length;
     while (cut > 0) {
-      const cw = cellWidthRef(cps[cut - 1]!);
+      const cw = cellWidthRef(cps[cut - 1]);
       if (w + cw > charBudget) break;
       w += cw;
       cut--;
@@ -246,7 +246,7 @@ describe("tailVisualLines prefix cache — old/new equivalence fuzz (#35)", () =
         // Append 1-3 random chunks (append-only, like a streaming turn).
         const n = 1 + Math.floor(rng() * 3);
         for (let k = 0; k < n; k++) text += CHUNKS[Math.floor(rng() * CHUNKS.length)];
-        const width = widths[Math.floor(rng() * widths.length)]!;
+        const width = widths[Math.floor(rng() * widths.length)];
         const maxLines = 1 + Math.floor(rng() * 12);
         const actual = tailVisualLines(text, maxLines, width);
         const expected = referenceTail(text, maxLines, width);

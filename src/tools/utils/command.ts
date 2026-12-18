@@ -4,6 +4,26 @@
 
 import { isBlockedPath } from "../../permissions.js";
 
+// Only for next-turn guidance. Never use this to approve a command. Recognize
+// one literal source and destination, with no dry run, expansion or chaining.
+const moveWord = String.raw`[\p{L}\p{N}_./\\][\p{L}\p{N}_./\\-]*`;
+const quotedPath = `${moveWord}(?: +${moveWord})*`;
+const movePath = `(?:${moveWord}|"${quotedPath}"|'${quotedPath}')`;
+const directMove = new RegExp(
+  String.raw`^git[ \t]+mv[ \t]+(?:(?:-f|--force)[ \t]+)?(?:--[ \t]+)?(${movePath})[ \t]+(${movePath})$`,
+  "u",
+);
+
+export function isDirectGitMove(command: unknown): boolean {
+  const match = typeof command === "string" && directMove.exec(command.trim());
+  if (!match) return false;
+  // A directory operand does not identify the file to read.
+  return match.slice(1).every((operand) => {
+    const leaf = operand.replace(/["']/g, "").split(/[/\\]/).pop();
+    return !!leaf && leaf !== "." && leaf !== "..";
+  });
+}
+
 // Home references that are safe to resolve in a path. Any other `$VAR`/`%VAR%`
 // in a path-like argument may expand to a secret location, so it fails closed.
 const HOME_ENV_RE = /\$HOME|\$\{HOME\}|\$USERPROFILE|%USERPROFILE%/gi;

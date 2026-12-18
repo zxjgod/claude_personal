@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { tsImport } from "tsx/esm/api";
+import { checkTurnLimits } from "./package-turn-limits.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const npmCli = process.env.npm_execpath;
@@ -157,6 +158,9 @@ try {
     for (const entry of [
       "dist/cli.js",
       "dist/index.js",
+      "dist/index.d.ts",
+      "dist/sdk.d.ts",
+      "dist/llm-adapter.d.ts",
       "dist/sdk.js",
       "dist/llm-adapter.js",
       "dist/pdf-worker.mjs",
@@ -175,6 +179,7 @@ try {
         `Development/local file published: ${file}`,
       );
       assert(!file.startsWith("docs/archive/"), `Historical document published: ${file}`);
+      assert(!/(^|\/)__tests__\/|\.test\.d\.ts$/.test(file), `Test file published: ${file}`);
       assert(!file.endsWith(".map"), `Source map published: ${file}`);
       assert(file !== ".env" && file !== ".mcp.json", `Local config published: ${file}`);
     }
@@ -186,6 +191,17 @@ try {
     phase = "unpack-read";
     const unpacked = join(temporary, "package");
     const pkg = JSON.parse(readFileSync(join(unpacked, "package.json"), "utf8"));
+    phase = "documentation-links";
+    for (const file of paths) {
+      if (!file.endsWith(".md")) continue;
+      const markdown = readFileSync(join(unpacked, file), "utf8").replace(/^```[\s\S]*?^```/gm, "");
+      for (const [, link] of markdown.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
+        if (/^(?:[a-z][a-z+.-]*:|\/\/|#)/i.test(link)) continue;
+        const relative = decodeURIComponent(link.split(/[?#]/)[0]);
+        const target = posix.join(posix.dirname(file), relative);
+        assert(paths.has(target), `Broken link in ${file}: ${link}`);
+      }
+    }
     const env = {
       ...process.env,
       WORKSPACE_ROOT: unpacked,
@@ -208,8 +224,31 @@ try {
     assert.equal(run(["dist/cli.js", "--version"]).trim(), pkg.version);
     phase = "cli-help";
     assert.match(run(["dist/cli.js", "--help"]), /Usage:/);
+    phase = "cli-validation";
+    for (const [flag, value] of [
+      ["--input-format", "jsonl"],
+      ["--output-format", "jsno"],
+    ]) {
+      const invalid = spawnSync(process.execPath, ["dist/cli.js", "-p", "hello", flag, value], {
+        ...options,
+        cwd: unpacked,
+        env,
+        timeout: 10000,
+      });
+      assert.equal(invalid.status, 1, `Expected rejection of ${flag}`);
+      assert(invalid.stderr.includes(flag), `Missing validation error for ${flag}`);
+    }
+    phase = "turn-limits";
+    await checkTurnLimits(join(unpacked, "dist/cli.js"), temporary, env);
     phase = "interactive-cli-help";
-    const interactiveHelp = run(["dist/cli.js", "--no-tui", "--bare"], "/help\nexit\n");
+    const interactiveHelp = run(
+      ["dist/cli.js", "--no-tui", "--bare", "--verbose"],
+      "/help\nexit\n",
+    );
+    assert(
+      interactiveHelp.includes(`Claude Code Replica — v${pkg.version}`),
+      "CLI banner version mismatch",
+    );
     assert(interactiveHelp.includes("Show available commands"), "Unpacked CLI did not run /help.");
     phase = "settings-only-onboarding";
     const settingsOnlyEnv = { ...env };
@@ -263,11 +302,16 @@ if (!rejectedBudget) throw new Error('SDK default CLI did not reach local budget
       `import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { query } from './dist/sdk.js';
+import { writeFileSync } from 'node:fs';
+const privateMarker = 'CCR_SMOKE_PRIVATE_INSTRUCTION_7f2c';
+writeFileSync('CLAUDE.md', privateMarker);
+let leaked = false;
 let toolOutput;
 const server = createServer(async (request, response) => {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+  leaked ||= JSON.stringify(messages).includes(privateMarker);
   const tool = messages.find(message => message.role === 'tool');
   if (tool) toolOutput = tool.content;
   const delta = tool ? { content: 'shell smoke completed' } : {
@@ -284,11 +328,13 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   let result;
   for await (const frame of query({ prompt: 'Run the shell smoke command', options: {
+    bare: true, settingSources: [],
     signal: AbortSignal.timeout(12000),
     env: { LLM_BASE_URL: 'http://127.0.0.1:' + server.address().port + '/v1', PERMISSION_MODE: 'bypassPermissions' },
   } })) {
     if (frame.type === 'result') result = frame;
   }
+  assert.equal(leaked, false, 'Bare SDK query loaded project instructions');
   assert.equal(result?.result, 'shell smoke completed');
   assert.equal(result?.is_error, false);
   assert.match(toolOutput, /^CCR_PACKAGE_SHELL_OK\\r?$/m);

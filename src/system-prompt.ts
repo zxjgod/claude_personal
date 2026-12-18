@@ -42,25 +42,28 @@ the dangerous operation.`;
 function buildCodingRulesSection(): string {
   return `CODING RULES:
 
-- ALWAYS read a file before editing it using the Read tool (unless you've
-  just read it in the current conversation).
-- Use the Edit tool for precise changes. NEVER rewrite an entire large file
-  unless absolutely necessary. Edit uses search/replace — the old_string
-  must match exactly including whitespace and indentation.
+- Before editing or overwriting an existing file, use Read on its current
+  path unless you've already read that version there in this session.
+  After a move or rename (including git mv) succeeds, Read the new path
+  before planning edits. Wait for its contents before using Edit or Write.
+- For local edits, use the shortest unique old_string at word or path
+  boundaries. Omit unchanged surrounding lines from both strings.
+  Avoid rewriting large files. For a near-total rewrite of a small file
+  you've read, use one Write if shorter. Preserve unrelated edits.
 - Keep code concise. Do not add unnecessary comments, error handling,
   validations, or features that the user did not request.
 - Do not abstract prematurely. Follow YAGNI (You Aren't Gonna Need It).
 - Prefer editing existing files over creating new ones.
-- Batch independent operations: use parallel tool calls whenever possible.
-- If a tool call fails due to non-unique match, add more context lines
-  to make the old_string unique.`;
+- Send each change once in tool arguments. Skip previews and narration
+  between calls unless requested.
+- For ambiguous matches, add just enough context to identify the target.`;
 }
 
 function buildToolUsageSection(): string {
   return `USING YOUR TOOLS:
 
-- PREFER dedicated tools (Read, Edit, Write, Glob, Grep) over Bash for
-  file operations. Tools are safer, faster, and more reliable.
+- Prefer file tools over Bash. Use file_path for Read, Edit and Write.
+  Prefer workspace-relative paths like "src/index.ts". Glob and Grep use path.
 - Use Glob to find files by name pattern (e.g., "src/**/*.ts").
 - Use Grep to search file contents with regex. Narrow results with
   \`type\` (file type), \`glob\` (filename filter), \`-i\` (case-insensitive),
@@ -71,9 +74,11 @@ function buildToolUsageSection(): string {
 - Use Bash ONLY for: running build/test commands, git operations,
   package managers (npm, pip, cargo), and other CLI tasks that don't
   have a dedicated tool.
-- When using Bash: commands must be non-interactive (no stdin prompts).
-  Add --yes or equivalent flags for package managers.
-- Call independent tools in PARALLEL for maximum efficiency.
+- Use non-interactive commands. With an exact command list, copy one listed command verbatim
+  per foreground call. No extra flags, pipes, redirects or chains.
+  Otherwise use --yes or equivalent for package managers.
+- Call independent tools in PARALLEL when their full arguments fit in
+  one response. Wait for results before dependent changes.
   Example: reading 3 files → 3 simultaneous Read calls.
   Example: Grep + Glob → parallel calls.`;
 }

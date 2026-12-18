@@ -54,7 +54,7 @@ describe("diffDisplayLines", () => {
   });
 
   it("defaults the region to line 1", () => {
-    expect(diffDisplayLines("x", "y")[0]!.line).toBe(1);
+    expect(diffDisplayLines("x", "y")[0].line).toBe(1);
   });
 
   it("returns nothing when there is no change", () => {

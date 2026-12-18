@@ -45,6 +45,7 @@ import { buildTool } from "../tools/registry.js";
 import { resolveInWorkspace } from "../tools/utils/path.js";
 import type { Message, ModelCaller, ToolContext } from "../types.js";
 import { parseFrontmatter } from "../utils/frontmatter.js";
+import { required } from "./fixtures/required.js";
 
 let root: string;
 beforeEach(() => {
@@ -231,7 +232,7 @@ it("headless classifies the final terminal rather than a recoverable error", asy
     systemPrompt: "task",
     save: async () => {},
   });
-  expect(JSON.parse(output.at(-1)!)).toMatchObject({
+  expect(JSON.parse(required(output.at(-1)))).toMatchObject({
     result: "success after recovery",
     is_error: false,
   });
@@ -266,11 +267,11 @@ it("completed goals stay completed after restart", async () => {
     },
     config,
   );
-  expect(sessionGoal("review-goal")!.complete).toBe(true);
+  expect(required(sessionGoal("review-goal")).complete).toBe(true);
   saveSessionRuntime(root, "review-goal");
   setSessionGoal("review-goal", "");
   restoreSessionRuntime(root, "review-goal");
-  expect(sessionGoal("review-goal")!.complete).toBe(true);
+  expect(required(sessionGoal("review-goal")).complete).toBe(true);
 });
 it("goal evaluator failure suspends automatic work and cancellation remains cancellation", async () => {
   for (const cancel of [false, true]) {
@@ -371,7 +372,9 @@ it("MCP definition changes invalidate the previous approval", async () => {
       command: process.execPath,
       args: [path.resolve("src/__tests__/fixtures/mock-mcp-stdio-server.mjs")],
     });
-    const tool = manager.getAllTools().find((candidate) => candidate.name.endsWith("__echo"))!;
+    const tool = required(
+      manager.getAllTools().find((candidate) => candidate.name.endsWith("__echo")),
+    );
     const approval = vi.fn(async () => true);
     expect((await tool.checkPermissions({}, ctx({ askUser: approval }))).allowed).toBe(true);
     const entry = (manager as any).servers.get("review");

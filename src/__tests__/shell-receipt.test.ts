@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { foregroundExitCode, recentShellExitCode } from "../query/shell-receipt.js";
 import { PowerShellTool } from "../tools/core/powershell.js";
+import { isDirectGitMove } from "../tools/utils/command.js";
 import type { Message, ToolExecutionResult, ToolResultMessage } from "../types.js";
 
 function batch(...results: ToolResultMessage[]): Message[] {
@@ -27,6 +28,46 @@ const shell: ToolResultMessage = {
   foregroundExitCode: 0,
 };
 const read: ToolResultMessage = { role: "tool", tool_call_id: "r", name: "Read", content: "text" };
+
+describe("standalone git move recognition for the next Read", () => {
+  it.each([
+    "git mv src/old.ts src/new.ts",
+    "git mv -f -- src/a.ts src/b.ts",
+    'git mv --force "old file.ts" "new file.ts"',
+    "git mv 'src/旧 文件.ts' 'src/新 文件.ts'",
+    "git mv src\\a.ts src\\b.ts",
+    "git mv .old .new",
+  ])("recognizes %s", (command) => {
+    expect(isDirectGitMove(command)).toBe(true);
+  });
+
+  it.each([
+    "git mv -n a b",
+    "git mv --dry-run a b",
+    "git mv a",
+    "git mv a b dir",
+    "git mv src/ archive",
+    "git mv a lib/",
+    'git mv a "new dir/"',
+    "git mv a lib\\",
+    "git mv a .",
+    "git mv a src/..",
+    "git mv a b && echo ok",
+    "git mv a b | cat",
+    "git mv a b; true",
+    "git mv a b\ngit status",
+    "git mv *.ts src",
+    "git mv $src $dst",
+    "git mv --help",
+    "echo git mv a b",
+    "git status",
+    "git mv a b >output",
+    "git mv a b &",
+    "git mv -k a b",
+  ])("skips ambiguous or unrelated commands (%s)", (command) => {
+    expect(isDirectGitMove(command)).toBe(false);
+  });
+});
 
 describe("foreground shell receipts before Stop review", () => {
   it("tracks a paired status across file inspections while respecting subsequent operations and user turns", () => {

@@ -202,7 +202,7 @@ function evaluate(session: ReplSession, expr: string): Promise<ReplResponse> {
       resolve(res);
     });
     try {
-      session.proc.stdin?.write(JSON.stringify({ seq, expr }) + "\n");
+      session.proc.stdin?.write(`${JSON.stringify({ seq, expr })}\n`);
     } catch (e) {
       clearTimeout(timer);
       session.pending.delete(seq);

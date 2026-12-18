@@ -19,7 +19,7 @@
 // `reasoning_effort` (clamped to the values that API accepts).
 // ============================================================
 
-import { isOpenAIReasoningModel } from "./model-metadata.js";
+import { isOpenAIReasoningModel, modelMaxOutput } from "./model-metadata.js";
 
 /** Ordered effort tiers, low (fastest) → max (smartest). */
 export const EFFORT_GRADIENT = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -206,6 +206,18 @@ export function resolveEffortMaxTokens(level: EffortLevel, configured?: number):
     return Math.max(1, Math.min(Math.floor(configured), STREAM_SAFE_MAX_OUTPUT_TOKENS));
   }
   return effortStrategy(level).maxOutputTokens;
+}
+
+/** Keep the per-response guidance and the provider requests on the same ceiling. */
+export function resolveModelOutputLimit(
+  model: string,
+  level: EffortLevel,
+  configured?: number,
+): number {
+  return Math.min(
+    resolveEffortMaxTokens(level, configured),
+    modelMaxOutput(model) ?? Number.POSITIVE_INFINITY,
+  );
 }
 
 /** One-line description per tier, mirroring the Claude Code slider semantics. */

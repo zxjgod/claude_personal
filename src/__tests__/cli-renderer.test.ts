@@ -40,7 +40,7 @@ function captureStdout(fn: () => void): string {
   // console.log holds its own stream reference, so spy on it separately.
   const logSpy = vi
     .spyOn(console, "log")
-    .mockImplementation((...args: any[]) => append(args.join(" ") + "\n"));
+    .mockImplementation((...args: any[]) => append(`${args.join(" ")}\n`));
   fn();
   stdoutSpy.mockRestore();
   logSpy.mockRestore();

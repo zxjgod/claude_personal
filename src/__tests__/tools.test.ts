@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SpeculationCache } from "../speculation.js";
 import { executeSingleTool } from "../tool-executor.js";
 import { ResearchReadTool } from "../tools/core/read.js";
 import {
@@ -93,7 +94,7 @@ describe("ReadTool", () => {
     const filePath = path.join(tmpDir, "research.txt");
     const rows = Array.from({ length: 10 }, (_, i) => `${i + 1} ${"文".repeat(1000)}`);
     fs.writeFileSync(filePath, rows.join("\r\n"));
-    if (mode === "streamed") fs.appendFileSync(filePath, "\r\n" + "z".repeat(11 * 1024 * 1024));
+    if (mode === "streamed") fs.appendFileSync(filePath, `\r\n${"z".repeat(11 * 1024 * 1024)}`);
     const first = await ResearchReadTool.call({ filePath, offset: 2, limit: 8 }, ctx);
     expect(first.metadata?.linesRead).toBe(4);
     expect(first.content).toContain(`   5: ${rows[4]}\n[Use offset 6 to continue.]`);
@@ -271,6 +272,26 @@ describe("EditTool", () => {
     );
 
     expect(result.error).toContain("Found 2 matches");
+  });
+
+  it("keeps a unique anchor for a local edit without resending surrounding lines", async () => {
+    const file = path.join(tmpDir, "README.md");
+    const original = "# Modules\r\nCurrent: src/legacy.ts\r\nHistory: src/legacy.ts\r\n";
+    fs.writeFileSync(file, original);
+    const edit = (old_string: string, new_string: string) =>
+      EditTool.call({ filePath: "README.md", old_string, new_string }, ctx);
+    await ReadTool.call({ filePath: "README.md" }, ctx);
+    const tooShort = await edit("src/legacy.ts", "src/task-model.ts");
+    expect(tooShort.error).toContain("Found 2 matches");
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+    const anchored = await edit("Current: src/legacy.ts", "Current: src/task-model.ts");
+    expect(anchored.error).toBeUndefined();
+    expect(fs.readFileSync(file, "utf8")).toBe(original.replace("legacy", "task-model"));
+    const insert = await edit("task-model.ts", "task-model.ts and src/priority.ts");
+    expect(insert.error).toBeUndefined();
+    expect(fs.readFileSync(file, "utf8")).toBe(
+      original.replace("legacy.ts", "task-model.ts and src/priority.ts"),
+    );
   });
 
   it("edits only the repeated match at an exact UTF-16 position", async () => {
@@ -509,6 +530,41 @@ describe("EditTool", () => {
 const IS_WINDOWS = process.platform === "win32";
 
 describe("BashTool", () => {
+  it.each([
+    "pre-hook",
+    "post-hook",
+    "cached",
+  ])("does not treat a %s success as an executed git move", async (mode) => {
+    const cache = new SpeculationCache(true);
+    const ok = { content: "success", metadata: { exitCode: 0 } };
+    if (mode === "cached") vi.spyOn(cache, "take").mockResolvedValueOnce(ok);
+    // The fixture isn't a Git repository. A real move fails even when a
+    // post-hook later presents the result as a successful exit.
+    const result = await executeSingleTool(
+      {
+        id: "changed",
+        type: "function",
+        function: {
+          name: "Bash",
+          arguments: JSON.stringify({ command: "git mv a b", description: "move" }),
+        },
+      },
+      [BashTool],
+      ctx,
+      async () => true,
+      {
+        runPre: async () =>
+          mode === "pre-hook"
+            ? { input: { command: "git --version", description: "version" } }
+            : {},
+        runPost: async () => (mode === "post-hook" ? { result: ok } : {}),
+      },
+      cache,
+    );
+    expect(result.result?.metadata?.exitCode).toBe(0);
+    expect(result.gitMove).toBeUndefined();
+  });
+
   it.skipIf(!IS_WINDOWS)("guides Git Bash-style drive paths to cmd.exe syntax", async () => {
     expect(BashTool.promptDescription).toContain("cmd.exe syntax");
     const result = await BashTool.call(

@@ -54,7 +54,7 @@ export function PlanApproval({ overlay }: { overlay: Extract<Overlay, { kind: "p
     if (editing) return; // the editor owns the TTY
     if (key.upArrow) setSelected((s) => (s - 1 + options.length) % options.length);
     else if (key.downArrow) setSelected((s) => (s + 1) % options.length);
-    else if (key.return) choose(options[selected]!.value);
+    else if (key.return) choose(options[selected].value);
     else if (key.escape) choose("no");
     else if (input === "1") choose("yes");
     else if (input === "2") choose("edit");

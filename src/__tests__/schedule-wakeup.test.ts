@@ -40,8 +40,8 @@ describe("ScheduleWakeup", () => {
       restoreWakeups("/tmp", "s1", [mk(Date.now() + 300_000)]);
       const jobs = listWakeupJobs();
       expect(jobs).toHaveLength(1);
-      expect(jobs[0]!.delaySeconds).toBeGreaterThan(200);
-      expect(jobs[0]!.delaySeconds).toBeLessThanOrEqual(300);
+      expect(jobs[0].delaySeconds).toBeGreaterThan(200);
+      expect(jobs[0].delaySeconds).toBeLessThanOrEqual(300);
     });
   });
 

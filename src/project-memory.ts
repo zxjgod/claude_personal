@@ -12,7 +12,7 @@ export function memoryProjectRoot(workspace: string): string {
         if (fs.statSync(git).isDirectory()) return current;
         const match = /^gitdir:\s*(.+)\s*$/m.exec(fs.readFileSync(git, "utf8"));
         if (match) {
-          const gitDir = path.resolve(current, match[1]!);
+          const gitDir = path.resolve(current, match[1]);
           const common = path.resolve(
             gitDir,
             fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim(),

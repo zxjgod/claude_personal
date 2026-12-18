@@ -174,7 +174,7 @@ export class AuditLogger {
         // marked persisted without being in the written snapshot.
         const snapshot = this.entries.slice();
         const boundary = snapshot.length;
-        const lines = snapshot.map((e) => JSON.stringify(e)).join("\n") + "\n";
+        const lines = `${snapshot.map((e) => JSON.stringify(e)).join("\n")}\n`;
         await fs.promises.writeFile(this.options.logFilePath, lines, { mode: 0o600 });
         this.persistedCount = boundary;
       } else {
@@ -189,7 +189,7 @@ export class AuditLogger {
         const fresh = this.entries.slice(this.persistedCount);
         if (fresh.length === 0) return;
         const newCount = this.persistedCount + fresh.length;
-        const lines = fresh.map((e) => JSON.stringify(e)).join("\n") + "\n";
+        const lines = `${fresh.map((e) => JSON.stringify(e)).join("\n")}\n`;
         await fs.promises.writeFile(this.options.logFilePath, lines, { flag: "a", mode: 0o600 });
         this.persistedCount = newCount;
       }

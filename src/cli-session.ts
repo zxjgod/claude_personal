@@ -220,7 +220,7 @@ export function createResumeSession(deps: {
     const sessions = await persistence.searchSessions(idOrPrefix);
     const matches = sessions.filter((s) => s.sessionId.startsWith(idOrPrefix));
     if (matches.length !== 1) return false;
-    const existing = await persistence.loadForResume(matches[0]!.sessionId);
+    const existing = await persistence.loadForResume(matches[0].sessionId);
     if (!existing) return false;
     if (session.id !== existing.sessionId) {
       saveSessionRuntime(persistence.workspaceRoot, session.id);

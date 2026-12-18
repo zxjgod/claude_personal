@@ -182,7 +182,7 @@ function extractPaths(toolName: string, content: string): string[] {
         line.match(/^([A-Za-z]:[\\/][^:]+):\d+:?/) ||
         line.match(/^([^:]+):\d+:/) ||
         line.match(/^([^:]+):/);
-      if (m) paths.push(m[1]!);
+      if (m) paths.push(m[1]);
     }
   }
   return paths;

@@ -22,6 +22,7 @@ export async function* all<T>(
   type Settled = { gen: AsyncGenerator<T>; res: IteratorResult<T> };
   const inFlight = new Map<Promise<Settled>, AsyncGenerator<T>>();
   const waiting = [...generators];
+  let next = 0;
 
   const start = (gen: AsyncGenerator<T>): void => {
     const p: Promise<Settled> = gen.next().then((res) => ({ gen, res }));
@@ -29,8 +30,8 @@ export async function* all<T>(
   };
 
   // Prime up to the concurrency limit.
-  while (waiting.length > 0 && inFlight.size < maxConcurrency) {
-    start(waiting.shift()!);
+  while (next < waiting.length && inFlight.size < maxConcurrency) {
+    start(waiting[next++]);
   }
 
   while (inFlight.size > 0) {
@@ -53,8 +54,8 @@ export async function* all<T>(
     }
 
     // Backfill freed slots from the waiting queue.
-    while (waiting.length > 0 && inFlight.size < maxConcurrency) {
-      start(waiting.shift()!);
+    while (next < waiting.length && inFlight.size < maxConcurrency) {
+      start(waiting[next++]);
     }
   }
 }

@@ -201,7 +201,7 @@ describe("classifier verdicts in the pipeline", () => {
       classifier: { callModel: caller, modelConfig: classifierConfig },
     });
     expect(askUser).toHaveBeenCalledTimes(1);
-    expect(askUser.mock.calls[0]![2]).toBe("deletes ./build recursively");
+    expect(askUser.mock.calls[0][2]).toBe("deletes ./build recursively");
     expect(r.allowed).toBe(true);
   });
 
@@ -212,7 +212,7 @@ describe("classifier verdicts in the pipeline", () => {
       askUser,
       classifier: { callModel: caller, modelConfig: classifierConfig },
     });
-    expect(askUser.mock.calls[0]![2]).toBe(
+    expect(askUser.mock.calls[0][2]).toBe(
       "递归删除命令 (rm -r / rm -rf) — 将删除目录及其所有子内容",
     );
   });
@@ -222,9 +222,7 @@ describe("classifier verdicts in the pipeline", () => {
     const r = await checkPermission(bashTool(), { command: "sudo rm" }, makeContext(), { askUser });
     expect(askUser).toHaveBeenCalledTimes(1);
     // sudo is matched first in checkDangerousPattern.
-    expect(askUser.mock.calls[0]![2]).toBe(
-      "提权命令 (sudo/doas/pkexec/su -c) — 尝试获取管理员权限",
-    );
+    expect(askUser.mock.calls[0][2]).toBe("提权命令 (sudo/doas/pkexec/su -c) — 尝试获取管理员权限");
     expect(r.allowed).toBe(false);
   });
 
@@ -258,7 +256,7 @@ describe("classifier fail-safe paths", () => {
     });
     // With no key the classifier short-circuits before consuming the caller.
     expect(calls.count).toBe(0);
-    expect(askUser.mock.calls[0]![2]).toBe(
+    expect(askUser.mock.calls[0][2]).toBe(
       "递归删除命令 (rm -r / rm -rf) — 将删除目录及其所有子内容",
     );
   });
@@ -273,7 +271,7 @@ describe("classifier fail-safe paths", () => {
       askUser,
       classifier: { callModel: thrower, modelConfig: classifierConfig },
     });
-    expect(askUser.mock.calls[0]![2]).toBe(
+    expect(askUser.mock.calls[0][2]).toBe(
       "递归删除命令 (rm -r / rm -rf) — 将删除目录及其所有子内容",
     );
     expect(r.allowed).toBe(false);
@@ -286,7 +284,7 @@ describe("classifier fail-safe paths", () => {
       askUser,
       classifier: { callModel: caller, modelConfig: classifierConfig },
     });
-    expect(askUser.mock.calls[0]![2]).toBe("磁盘操作命令 — 可能损坏文件系统或清除数据");
+    expect(askUser.mock.calls[0][2]).toBe("磁盘操作命令 — 可能损坏文件系统或清除数据");
   });
 
   it("classifyPermissionRisk times out a slow stream mid-verdict and reports unavailable", async () => {

@@ -264,10 +264,10 @@ describe("dedupeToolResults (M2 layer 1.5)", () => {
     const r = dedupeToolResults(msgs, { keepRecent: 2 });
     expect(r.changed).toBe(2); // call_2 and call_4 folded; call_3 differs
     const toolMsgs = r.messages.filter((m) => m.role === "tool");
-    expect(toolMsgs[0]!.content).toBe(content); // first occurrence kept whole
-    expect(toolMsgs[1]!.content).toBe("[duplicate of earlier tool result call_1]");
-    expect(toolMsgs[2]!.content).toContain("different"); // unique content untouched
-    expect(toolMsgs[3]!.content).toBe("[duplicate of earlier tool result call_1]");
+    expect(toolMsgs[0].content).toBe(content); // first occurrence kept whole
+    expect(toolMsgs[1].content).toBe("[duplicate of earlier tool result call_1]");
+    expect(toolMsgs[2].content).toContain("different"); // unique content untouched
+    expect(toolMsgs[3].content).toBe("[duplicate of earlier tool result call_1]");
     expect(r.charsSaved).toBeGreaterThan(0);
   });
 
@@ -337,6 +337,6 @@ describe("dedupeToolResults (M2 layer 1.5)", () => {
     const over = prepareCheapLayers(dupHistory, { estimateTokens: estTokens, threshold: 500 });
     expect(over.notes.some((n) => n.includes("duplicate"))).toBe(true);
     const tools = over.messages.filter((m) => m.role === "tool");
-    expect(tools[1]!.content).toContain("[duplicate of earlier tool result d1]");
+    expect(tools[1].content).toContain("[duplicate of earlier tool result d1]");
   });
 });

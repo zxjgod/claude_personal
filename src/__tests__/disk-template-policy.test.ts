@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { required } from "./fixtures/required.js";
 
 const execution = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: execution }));
@@ -43,15 +44,12 @@ describe("disk template trust policy", () => {
     fs.writeFileSync(path.join(commandDir, "sample.md"), "!`version-tool`");
     loadSkillsDir(root);
     loadCommandsDir(root);
-    expect(await resolveSkillPrompt(getSkill("sample")!, { workspaceRoot: root })).toBe(
+    expect(await resolveSkillPrompt(required(getSkill("sample")), { workspaceRoot: root })).toBe(
       "sample-output",
     );
     expect(
-      (
-        await getCustomCommands()
-          .get("sample")!
-          .run("", { workspaceRoot: root } as never)
-      )?.prompt,
+      (await required(getCustomCommands().get("sample")).run("", { workspaceRoot: root } as never))
+        ?.prompt,
     ).toBe("sample-output");
     expect(execution).toHaveBeenCalledTimes(2);
   });
@@ -84,11 +82,14 @@ describe("disk template trust policy", () => {
     }
     const output =
       kind === "skill"
-        ? await resolveSkillPrompt(getSkill("sample")!, { args: "hello", workspaceRoot: root })
+        ? await resolveSkillPrompt(required(getSkill("sample")), {
+            args: "hello",
+            workspaceRoot: root,
+          })
         : (
-            await getCustomCommands()
-              .get("sample")!
-              .run("hello", { workspaceRoot: root } as never)
+            await required(getCustomCommands().get("sample")).run("hello", {
+              workspaceRoot: root,
+            } as never)
           )?.prompt;
     // Project template wins the override AND expands fully.
     expect(output).toContain("project-marker Text hello");

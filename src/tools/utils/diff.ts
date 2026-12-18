@@ -41,19 +41,19 @@ function lcsChanges(oldLines: string[], newLines: string[]): RawChange[] {
       i++;
       j++;
     } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      out.push({ sign: "-", text: oldLines[i]!, oldIndex: i, newIndex: j });
+      out.push({ sign: "-", text: oldLines[i], oldIndex: i, newIndex: j });
       i++;
     } else {
-      out.push({ sign: "+", text: newLines[j]!, oldIndex: i, newIndex: j });
+      out.push({ sign: "+", text: newLines[j], oldIndex: i, newIndex: j });
       j++;
     }
   }
   while (i < m) {
-    out.push({ sign: "-", text: oldLines[i]!, oldIndex: i, newIndex: j });
+    out.push({ sign: "-", text: oldLines[i], oldIndex: i, newIndex: j });
     i++;
   }
   while (j < n) {
-    out.push({ sign: "+", text: newLines[j]!, oldIndex: i, newIndex: j });
+    out.push({ sign: "+", text: newLines[j], oldIndex: i, newIndex: j });
     j++;
   }
   return out;

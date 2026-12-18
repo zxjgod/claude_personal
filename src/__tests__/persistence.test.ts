@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PersistenceManager } from "../persistence.js";
 import { SESSION_FORMAT_VERSION } from "../session-memory.js";
 import type { Message } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 let tmpDir: string;
 let pm: PersistenceManager;
@@ -52,13 +53,13 @@ describe("PersistenceManager", () => {
     ];
 
     await pm.save(sessionId, messages);
-    const loaded = await pm.load(sessionId);
+    const loaded = required(await pm.load(sessionId));
 
     expect(loaded).not.toBeNull();
-    expect(loaded!.messages).toHaveLength(2);
-    expect(loaded!.messages[0].role).toBe("user");
-    expect(loaded!.messages[1].role).toBe("assistant");
-    expect(loaded!.messages[1].content).toBe("Hi there!");
+    expect(loaded.messages).toHaveLength(2);
+    expect(loaded.messages[0].role).toBe("user");
+    expect(loaded.messages[1].role).toBe("assistant");
+    expect(loaded.messages[1].content).toBe("Hi there!");
   });
 
   it("should return null for non-existent session", async () => {
@@ -70,13 +71,13 @@ describe("PersistenceManager", () => {
     const sessionId = pm.generateId();
     await pm.save(sessionId, [{ role: "user", content: [{ type: "text", text: "Test" }] }]);
 
-    const loaded = await pm.load(sessionId);
-    expect(loaded!.version).toBe(SESSION_FORMAT_VERSION);
-    expect(loaded!.sessionId).toBe(sessionId);
-    expect(loaded!.createdAt).toBeTruthy();
-    expect(loaded!.updatedAt).toBeTruthy();
-    expect(loaded!.messageCount).toBe(1);
-    expect(loaded!.completed).toBe(false);
+    const loaded = required(await pm.load(sessionId));
+    expect(loaded.version).toBe(SESSION_FORMAT_VERSION);
+    expect(loaded.sessionId).toBe(sessionId);
+    expect(loaded.createdAt).toBeTruthy();
+    expect(loaded.updatedAt).toBeTruthy();
+    expect(loaded.messageCount).toBe(1);
+    expect(loaded.completed).toBe(false);
   });
 
   it("should mark session as completed", async () => {
@@ -85,8 +86,8 @@ describe("PersistenceManager", () => {
       completed: true,
     });
 
-    const loaded = await pm.load(sessionId);
-    expect(loaded!.completed).toBe(true);
+    const loaded = required(await pm.load(sessionId));
+    expect(loaded.completed).toBe(true);
   });
 
   it("persists runtime state without claiming business completion", async () => {
@@ -97,9 +98,9 @@ describe("PersistenceManager", () => {
       { taskState: "waiting_for_tool" },
     );
 
-    const loaded = await pm.load(sessionId);
-    expect(loaded!.taskState).toBe("waiting_for_tool");
-    expect(loaded!.completed).toBe(false);
+    const loaded = required(await pm.load(sessionId));
+    expect(loaded.taskState).toBe("waiting_for_tool");
+    expect(loaded.completed).toBe(false);
   });
 
   it("migrates legacy v2 sessions to a resumable paused state", async () => {
@@ -121,10 +122,10 @@ describe("PersistenceManager", () => {
       "utf-8",
     );
 
-    const loaded = await pm.load(sessionId);
-    expect(loaded!.version).toBe(SESSION_FORMAT_VERSION);
-    expect(loaded!.taskState).toBe("paused");
-    expect(loaded!.completed).toBe(true);
+    const loaded = required(await pm.load(sessionId));
+    expect(loaded.version).toBe(SESSION_FORMAT_VERSION);
+    expect(loaded.taskState).toBe("paused");
+    expect(loaded.completed).toBe(true);
   });
 
   it("should update existing session on re-save", async () => {
@@ -132,8 +133,8 @@ describe("PersistenceManager", () => {
 
     await pm.save(sessionId, [{ role: "user", content: [{ type: "text", text: "First" }] }]);
 
-    const first = await pm.load(sessionId);
-    const firstUpdated = first!.updatedAt;
+    const first = required(await pm.load(sessionId));
+    const firstUpdated = first.updatedAt;
 
     // Wait to ensure different timestamp
     await new Promise((r) => setTimeout(r, 10));
@@ -143,10 +144,10 @@ describe("PersistenceManager", () => {
       { role: "assistant", content: "Response" },
     ]);
 
-    const second = await pm.load(sessionId);
-    expect(second!.messageCount).toBe(2);
-    expect(second!.createdAt).toBe(first!.createdAt); // preserved
-    expect(second!.updatedAt).not.toBe(firstUpdated); // updated
+    const second = required(await pm.load(sessionId));
+    expect(second.messageCount).toBe(2);
+    expect(second.createdAt).toBe(first.createdAt); // preserved
+    expect(second.updatedAt).not.toBe(firstUpdated); // updated
   });
 
   it("should list all sessions", async () => {
@@ -209,9 +210,9 @@ describe("PersistenceManager", () => {
     }
     await Promise.all(saves);
 
-    const loaded = await pm.load(sessionId);
+    const loaded = required(await pm.load(sessionId));
     expect(loaded).not.toBeNull();
-    expect(loaded!.messageCount).toBe(20);
+    expect(loaded.messageCount).toBe(20);
   });
 
   it("recovers from a corrupt session file (no crash, returns null)", async () => {
@@ -229,9 +230,9 @@ describe("PersistenceManager", () => {
     // And a subsequent save must succeed (treats corrupt file as "no existing
     // session" and writes a fresh one), preserving the original sessionId.
     await pm.save(sessionId, [{ role: "user", content: [{ type: "text", text: "recovered" }] }]);
-    const recovered = await pm.load(sessionId);
+    const recovered = required(await pm.load(sessionId));
     expect(recovered).not.toBeNull();
-    expect(recovered!.messageCount).toBe(1);
+    expect(recovered.messageCount).toBe(1);
   });
 
   it("leaves no temp file behind after a successful save (atomic rename)", async () => {

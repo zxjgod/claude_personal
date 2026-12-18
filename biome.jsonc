@@ -37,10 +37,8 @@
         "noArrayIndexKey": "off"
       },
       "style": {
-        // Ratchet: ~420 legacy sites, mostly post-length-check array indexing.
-        // Warn so new code sees it; fix opportunistically, don't gate CI.
+        // The source check fails on warnings, including new non-null assertions.
         "noNonNullAssertion": "warn",
-        // Ratchet: ~100 legacy sites (string concat), mostly in tests.
         "useTemplate": "warn"
       },
       "correctness": {

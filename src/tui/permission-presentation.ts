@@ -48,7 +48,7 @@ export function permissionPresentation(tool: Tool, input: Record<string, unknown
     task: "ui.tool.task",
   };
   return {
-    header: `${labels[name] ? t(labels[name]!) : tool.name}?`,
+    header: `${labels[name] ? t(labels[name]) : tool.name}?`,
     subtitle: undefined,
     description,
   };

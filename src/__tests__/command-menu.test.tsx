@@ -19,6 +19,7 @@ import { runAgentsMenu, runMemoryApprovalMenu } from "../tui/command-menu-flow.j
 import type { TogglePickerRow } from "../tui/store.js";
 import { TuiStore } from "../tui/store.js";
 import { TogglePicker } from "../tui/TogglePicker.js";
+import { required } from "./fixtures/required.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 30));
 
@@ -30,7 +31,7 @@ function tmp(): string {
 }
 afterEach(() => {
   vi.restoreAllMocks();
-  while (tmpDirs.length) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) fs.rmSync(required(tmpDirs.pop()), { recursive: true, force: true });
 });
 
 function makeOverlay(rows: TogglePickerRow[], shouldCommit: () => boolean = () => true) {
@@ -144,10 +145,10 @@ describe("menu flows persist on every flip", () => {
     // tmp workspace ≠ package root → global-install branch → user settings file.
     const userDir = tmp();
     process.env.CCR_USER_CONFIG_DIR = userDir;
-    let captured: {
+    const calls: {
       rows: TogglePickerRow[];
       onChange: (rowId: string, value: string) => boolean;
-    } | null = null;
+    }[] = [];
     const fakeStore = {
       openTogglePicker: async (
         _t: string,
@@ -155,22 +156,23 @@ describe("menu flows persist on every flip", () => {
         rows: TogglePickerRow[],
         onChange: (rowId: string, value: string) => boolean,
       ) => {
-        captured = { rows, onChange };
+        calls.push({ rows, onChange });
       },
     } as unknown as TuiStore;
 
     await runAgentsMenu(fakeStore, root);
-    expect(captured).not.toBeNull();
-    const byId = new Map(captured!.rows.map((r) => [r.id, r]));
-    expect(byId.get("thinking")!.current).toBe("off"); // default
-    expect(byId.get("sidechain")!.current).toBe("audit"); // default
+    expect(calls).toHaveLength(1);
+    const captured = required(calls[0]);
+    const byId = new Map(captured.rows.map((r) => [r.id, r]));
+    expect(required(byId.get("thinking")).current).toBe("off"); // default
+    expect(required(byId.get("sidechain")).current).toBe("audit"); // default
     // 默认档位一律排左边
-    expect(byId.get("thinking")!.values).toEqual(["off", "on"]);
-    expect(byId.get("sidechain")!.values).toEqual(["audit", "report"]);
+    expect(required(byId.get("thinking")).values).toEqual(["off", "on"]);
+    expect(required(byId.get("sidechain")).values).toEqual(["audit", "report"]);
 
-    captured!.onChange("thinking", "on");
+    captured.onChange("thinking", "on");
     expect(getSubagentSettings().thinking).toBe(true); // 即刻生效
-    captured!.onChange("sidechain", "report");
+    captured.onChange("sidechain", "report");
     expect(getSubagentSettings().sidechainMode).toBe("report");
     // And persisted to the resolved (user-level) settings file
     const disk = JSON.parse(fs.readFileSync(path.join(userDir, "settings.json"), "utf-8"));

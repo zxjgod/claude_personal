@@ -326,7 +326,7 @@ export function FullScreenApp({
   // longer defeats the memo. Combined with transcriptToLines' item-level
   // cache, an append now re-renders only the NEW item.
   const transcriptFingerprint =
-    transcript.length === 0 ? "0" : `${transcript.length}:${transcript[transcript.length - 1]!.id}`;
+    transcript.length === 0 ? "0" : `${transcript.length}:${transcript[transcript.length - 1].id}`;
   // biome-ignore lint/correctness/useExhaustiveDependencies: fingerprint is the intentional content key (#34)
   const committedLines = useMemo(
     () => transcriptToLines(transcript, "", ""),

@@ -18,7 +18,12 @@ import {
   generateSimpleDiff,
   spliceAll,
 } from "../utils/diff.js";
-import { relForDisplay, resolveInWorkspace, statMtimeMs } from "../utils/path.js";
+import {
+  FILE_PATH_DESCRIPTION,
+  relForDisplay,
+  resolveInWorkspace,
+  statMtimeMs,
+} from "../utils/path.js";
 
 const EditPositionSchema = z.strictObject({
   line: z.number().int().min(1).describe("1-based line number where old_string begins"),
@@ -183,14 +188,12 @@ function selectEdit(
 }
 
 const EditSchema = z.strictObject({
-  filePath: z.string().describe("The absolute path to the file to edit"),
+  filePath: z.string().describe(FILE_PATH_DESCRIPTION),
   old_string: z
     .string()
     .min(1, "old_string must not be empty")
-    .describe(
-      "The exact text to replace. If not unique, provide its position or more surrounding context.",
-    ),
-  new_string: z.string().describe("The text to replace it with. Use empty string to delete."),
+    .describe("Exact nonempty match. Keep a short anchor for insertions."),
+  new_string: z.string().describe("Replace only the matched span. Empty deletes it."),
   position: EditPositionSchema.optional().describe(
     "Edit a match only at this starting line and column. Omit replace_all.",
   ),
@@ -206,19 +209,13 @@ export const EditTool: Tool = buildTool({
   name: "edit",
   description: "Make precise edits using search/replace",
   promptDescription:
-    "Make precise edits using search/replace. " +
-    "IMPORTANT: old_string must match EXACTLY including whitespace and indentation. " +
-    "If the match is not unique, pass position with its 1-based line and UTF-16 column, add more context, or use replace_all: true. " +
-    "Position identifies the first character of old_string, including any indentation; earlier edits can shift line numbers. " +
-    "Parameters: file_path (required, absolute path; `filePath` is also accepted), " +
-    "old_string (required, exact text to find), " +
-    "new_string (required, replacement text, use empty string to delete), " +
-    "position (optional, {line, column} where old_string must start), " +
-    "replace_all (optional, replace all occurrences; cannot be combined with position). " +
-    "Send planned replacements together as separate Edit calls in a single response when their inputs are already known. " +
+    "Use file_path (prefer workspace-relative), old_string and new_string. " +
+    "Trim shared prefixes and suffixes from both strings while the exact match stays unique. " +
+    "Preserve whitespace. For repeats add more context or set position at the match start " +
+    "(1-based line and UTF-16 column). Never combine replace_all and position. " +
+    "Batch independent calls only when all arguments fit. " +
     "Edits run in the order you list them, including multiple edits to the same file. " +
-    "Wait for a result before choosing any next replacement that depends on inspecting that result. " +
-    "Never use this to rewrite entire files — use for targeted changes only.",
+    "Earlier edits can shift lines. Wait for results before dependent edits.",
   schema: EditSchema,
   isReadOnly: false,
   isConcurrencySafe: false, // Same file edits must be serial
@@ -247,7 +244,7 @@ export const EditTool: Tool = buildTool({
         const statBefore = statMtimeMs(filePath);
         const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
         if (!gate.ok) {
-          return { content: "", error: gate.reason! };
+          return { content: "", error: gate.reason };
         }
 
         const content = fs.readFileSync(filePath, "utf-8");
@@ -359,7 +356,7 @@ export const EditTool: Tool = buildTool({
       context.allowedDirectories,
     );
     if (danger.dangerous) {
-      return { allowed: false, reason: danger.reason! };
+      return { allowed: false, reason: danger.reason };
     }
     return { allowed: true };
   },
@@ -370,7 +367,7 @@ export const EditTool: Tool = buildTool({
 // ============================================================
 
 const MultiEditSchema = z.strictObject({
-  filePath: z.string().describe("The absolute path to the file to edit"),
+  filePath: z.string().describe(FILE_PATH_DESCRIPTION),
   edits: z
     .array(
       z.strictObject({
@@ -398,12 +395,11 @@ export const MultiEditTool: Tool = buildTool({
   name: "multi_edit",
   description: "Apply multiple search/replace edits to a single file atomically",
   promptDescription:
-    "Apply multiple search/replace edits to ONE file in a single atomic operation. " +
-    "Use when you need to make several changes to the same file — all edits succeed or none are written. " +
-    "Parameters: file_path (required, absolute path; `filePath` is also accepted), " +
-    "edits (required, array of {old_string, new_string, position?, replace_all?}). " +
-    "Edits apply in order; each sees the result of previous edits. position gives the 1-based line and UTF-16 column where old_string must start. " +
-    "If ANY edit fails, NO changes are written. Prefer this over multiple edit calls.",
+    "For several edits to one file, supply file_path (prefer workspace-relative). " +
+    "Supply edits as {old_string, new_string, position?, replace_all?} entries in order. " +
+    "Omit shared context from both strings while each match stays unique and nonempty. " +
+    "Each edit sees earlier changes. Count position from the resulting text (1-based line and UTF-16 column). " +
+    "All edits succeed or none are written.",
   schema: MultiEditSchema,
   isReadOnly: false,
   isConcurrencySafe: false, // Same file — must be serial
@@ -436,7 +432,7 @@ export const MultiEditTool: Tool = buildTool({
         const statBefore = statMtimeMs(filePath);
         const gate = checkReadBeforeEdit(context.sessionId, filePath, statBefore);
         if (!gate.ok) {
-          return { content: "", error: gate.reason! };
+          return { content: "", error: gate.reason };
         }
 
         const original = fs.readFileSync(filePath, "utf-8");
@@ -547,7 +543,7 @@ export const MultiEditTool: Tool = buildTool({
       context.allowedDirectories,
     );
     if (danger.dangerous) {
-      return { allowed: false, reason: danger.reason! };
+      return { allowed: false, reason: danger.reason };
     }
     return { allowed: true };
   },

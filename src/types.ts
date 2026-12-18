@@ -108,6 +108,8 @@ export interface ToolResultMessage {
   isError?: boolean;
   /** Settled exit status reported by a foreground shell, when available. */
   foregroundExitCode?: number;
+  /** One confirmed, unmodified foreground git mv. Carries no command text. */
+  gitMove?: true;
   /** A saved progress placeholder until this invocation has returned a result. */
   outcomeUnknown?: true;
   /** The tool returned but its post-processed output is unavailable. */
@@ -786,6 +788,8 @@ export interface ModelConfig {
   baseURL?: string;
   maxTokens?: number;
   temperature?: number;
+  /** Current conversation for providers that require session routing. Never sent verbatim. */
+  getSessionId?: () => string;
   /** Local session sink inherited by workers. Consumed once at the model boundary. */
   onModelUsage?: (
     usage: ProviderUsage,
@@ -823,6 +827,8 @@ export type StreamEvent =
       /** A loop can override the default rates for its primary model. */
       costUsd?: number | null;
       finish_reason: string;
+      /** UTF-8 bytes of incomplete tool JSON discarded at the output limit. */
+      incompleteToolInputBytes?: number;
       /** Completion is confirmed, but the provider omitted token usage. */
       usageIncomplete?: true;
       /**
@@ -949,6 +955,8 @@ export interface Terminal {
 
 export interface ToolExecutionResult {
   toolName: string;
+  /** Executed the original single-file git mv, before post-tool hooks. */
+  gitMove?: true;
   result?: ToolResult;
   error?: string;
   formatted: string;

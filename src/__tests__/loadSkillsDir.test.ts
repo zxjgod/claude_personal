@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { expandSkillBody, loadSkillsDir, parseFrontmatter } from "../skills/loadSkillsDir.js";
 import { getSkill, resetSkills, resolveSkillPrompt } from "../skills.js";
+import { required } from "./fixtures/required.js";
 
 let repo: string;
 
@@ -121,7 +122,7 @@ describe("loadSkillsDir", () => {
     );
     const loaded = loadSkillsDir(repo);
     expect(loaded).toContain("release-notes");
-    const skill = getSkill("release-notes")!;
+    const skill = required(getSkill("release-notes"));
     expect(skill.source).toBe("disk");
     expect(skill.whenToUse).toContain("release");
   });
@@ -129,7 +130,7 @@ describe("loadSkillsDir", () => {
   it("keeps the body lazy and expands ${ARGUMENTS} at resolution", async () => {
     writeSkill("greet", "---\nname: greet\ndescription: greet\n---\nHello ${ARGUMENTS}!");
     loadSkillsDir(repo);
-    const out = await resolveSkillPrompt(getSkill("greet")!, {
+    const out = await resolveSkillPrompt(required(getSkill("greet")), {
       args: "world",
       workspaceRoot: repo,
     });
@@ -142,7 +143,7 @@ describe("loadSkillsDir", () => {
       "---\nname: audit\ndescription: audit\ncontext: fork\nagent: code-explorer\nallowedTools: [read, grep]\n---\nAudit it.",
     );
     loadSkillsDir(repo);
-    const skill = getSkill("audit")!;
+    const skill = required(getSkill("audit"));
     expect(skill.context).toBe("fork");
     expect(skill.agent).toBe("code-explorer");
     expect(skill.allowedTools).toEqual(["read", "grep"]);
@@ -166,19 +167,19 @@ describe("loadSkillsDir", () => {
     it("does NOT grant auto-approval or hooks to project-scope skills", () => {
       writeSkill("hooked", HOOKED);
       loadSkillsDir(repo);
-      const skill = getSkill("hooked")!;
+      const skill = required(getSkill("hooked"));
       expect(skill.allowedTools).toEqual(["bash"]); // restriction still works
       expect(skill.toolPermissionGrant).toBe(false);
       expect(skill.hooks).toBeUndefined();
     });
 
     it("grants auto-approval and hooks to user-scope skills", () => {
-      const userRoot = process.env.CCR_USER_SKILLS_DIR!;
+      const userRoot = required(process.env.CCR_USER_SKILLS_DIR);
       const dir = path.join(userRoot, "hooked");
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "SKILL.md"), HOOKED);
       loadSkillsDir(repo);
-      const skill = getSkill("hooked")!;
+      const skill = required(getSkill("hooked"));
       expect(skill.toolPermissionGrant).toBe(true);
       expect(skill.hooks).toBeDefined();
     });

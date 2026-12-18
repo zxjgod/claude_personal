@@ -23,12 +23,15 @@ export interface OutputStyle {
 }
 
 const DEFAULT_PROMPT = `- Be concise and direct. Get to the point quickly.
+- For code changes, default to three short lines covering the issue, the fix,
+  and verified checks or remaining gaps. Use the results already obtained.
+  Omit repeated code, logs and the step-by-step recap. Follow any requested
+  format or level of detail.
 - Do not add narration inside code blocks just to explain what the code does.
 - Use the following format when citing code:
   \`\`\`startLine:endLine:filepath
 - Respond in the same language as the user's query.
-  If the user writes in Chinese, respond in Chinese.
-- Minimize output tokens while maintaining quality.`;
+  If the user writes in Chinese, respond in Chinese.`;
 
 const BUILTIN_STYLES: OutputStyle[] = [
   { name: "default", description: "Concise, direct, minimal narration", prompt: DEFAULT_PROMPT },

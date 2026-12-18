@@ -14,6 +14,7 @@ import { render } from "ink-testing-library";
 import { describe, expect, it } from "vitest";
 import { TuiStore } from "../tui/store.js";
 import { TranscriptReview } from "../tui/TranscriptReview.js";
+import { required } from "./fixtures/required.js";
 
 const PGUP = "\x1b[5~";
 const PGDN = "\x1b[6~";
@@ -34,7 +35,7 @@ describe("TranscriptReview", () => {
     const store = storeWithTranscript();
     const { lastFrame } = render(<TranscriptReview store={store} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Transcript — 60 lines");
     expect(frame).toContain("message 29");
     expect(frame).not.toContain("message 0");
@@ -82,7 +83,7 @@ describe("TranscriptReview", () => {
     store.addUserMessage("late arrival 30");
     store.addUserMessage("late arrival 31");
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Transcript — 64 lines"); // content grew
     expect(frame).toContain("message 0"); // viewport stayed at the top
     expect(frame).not.toContain("late arrival 31");

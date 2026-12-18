@@ -26,6 +26,7 @@ import {
   TuiStore,
 } from "../tui/store.js";
 import type { Tool } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 30));
 
@@ -157,7 +158,7 @@ describe("C3 — two-stage rewind menu", () => {
     await flush();
     stdin.write("\r"); // pick turn #3
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Restore code and conversation");
     expect(frame).toContain("Restore conversation");
     expect(frame).toContain("Restore code");
@@ -185,7 +186,7 @@ describe("C3 — two-stage rewind menu", () => {
     expect(lastFrame()).toContain("Restore code and conversation");
     stdin.write("\x1b"); // back
     await flush();
-    expect(lastFrame()!).not.toContain("Restore code and conversation");
+    expect(required(lastFrame())).not.toContain("Restore code and conversation");
     expect(lastFrame()).toContain("third prompt");
     unmount();
   });
@@ -253,7 +254,7 @@ describe("D-review — PlanApproval overflow", () => {
     const { lastFrame, unmount } = render(<PlanApproval overlay={overlay} />);
     await flush();
     expect(lastFrame()).toContain("three");
-    expect(lastFrame()!).not.toContain("lines");
+    expect(required(lastFrame())).not.toContain("lines");
     unmount();
   });
 });
@@ -264,7 +265,7 @@ describe("C4 — compact summary + context-low line", () => {
   it("store.addCompactSummary commits the official rows", () => {
     const store = new TuiStore("p/m");
     store.addCompactSummary("summarized: we fixed the bug", 42);
-    const item = store.getSnapshot().transcript[0]!;
+    const item = store.getSnapshot().transcript[0];
     expect(item).toMatchObject({ kind: "compact", messages: 42 });
   });
 
@@ -273,7 +274,7 @@ describe("C4 — compact summary + context-low line", () => {
     store.addCompactSummary("we fixed the bug and wrote tests", 42);
     const { lastFrame, unmount } = render(<App store={store} commands={[]} onSubmit={() => {}} />);
     await flush();
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("Summarized conversation");
     expect(frame).toContain("Summarized 42 messages");
     expect(frame).toContain("Context:");
@@ -299,7 +300,7 @@ describe("C4 — compact summary + context-low line", () => {
     store2.addUsage(50_000, 0, undefined, 50_000);
     const two = render(<App store={store2} commands={[]} onSubmit={() => {}} />);
     await flush();
-    expect(two.lastFrame()!).not.toContain("Context low");
+    expect(required(two.lastFrame())).not.toContain("Context low");
     two.unmount();
   });
 
@@ -361,6 +362,6 @@ describe("C5 — input history persistence", () => {
  *  same file the module reads. */
 function hashName(root: string): string {
   let h = 0;
-  for (const ch of root) h = (Math.imul(h, 31) + ch.codePointAt(0)!) | 0;
+  for (const ch of root) h = (Math.imul(h, 31) + required(ch.codePointAt(0))) | 0;
   return (h >>> 0).toString(36);
 }

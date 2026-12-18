@@ -96,7 +96,7 @@ export class Telemetry {
         event,
         ...(props ? { props } : {}),
       } satisfies Record<string, unknown>);
-      fs.appendFileSync(this.filePath, line + "\n");
+      fs.appendFileSync(this.filePath, `${line}\n`);
       // Review fix (§五 "events.jsonl 无限增长"): an opted-in workspace
       // accumulated events forever. Rotate past a cap: keep the newest tail
       // and rewrite atomically (tmp + rename). Events are diagnostic, so

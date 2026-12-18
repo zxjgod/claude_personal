@@ -6,6 +6,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isBlockedPath } from "../../permissions.js";
 
+// A relative path resolves against the active workspace. In particular an
+// isolated task can forbid absolute paths even when the file is inside it.
+export const FILE_PATH_DESCRIPTION = "Prefer paths relative to the workspace.";
+
 /** Apply the sensitive-file policy to both the supplied and canonical path. */
 export function resolveAllowedWorkspaceFile(
   inputPath: string,

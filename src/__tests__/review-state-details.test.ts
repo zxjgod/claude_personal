@@ -18,6 +18,7 @@ import {
   resetScheduledJobs,
 } from "../tools/extended/cron-shared.js";
 import { enqueueScheduledInput, takeScheduledInput } from "../tools/extended/schedule-scope.js";
+import { required } from "./fixtures/required.js";
 
 let root: string;
 beforeEach(() => {
@@ -38,14 +39,16 @@ it("resume releases old scheduling state after saving it, and can restore its qu
   saveSessionRuntime(root, "new");
   setSessionGoal("new", "");
   setSessionGoal("old", "old objective");
-  const job = registerScheduledJob({
-    cron: "* * * * *",
-    prompt: "old prompt",
-    recurring: true,
-    durable: false,
-    workspaceRoot: root,
-    sessionId: "old",
-  })!;
+  const job = required(
+    registerScheduledJob({
+      cron: "* * * * *",
+      prompt: "old prompt",
+      recurring: true,
+      durable: false,
+      workspaceRoot: root,
+      sessionId: "old",
+    }),
+  );
   enqueueScheduledInput({
     registry: "cron",
     source: "cron",

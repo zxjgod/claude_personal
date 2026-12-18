@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { required } from "./fixtures/required.js";
 
 const modelState = vi.hoisted(() => ({ started: undefined as (() => void) | undefined })); // Mock the model caller: yields one text chunk then done (no tool calls).
 vi.mock("../llm-adapter.js", () => ({
@@ -115,7 +116,7 @@ describe("team manager state", () => {
   it("stopAgent marks an agent stopped", () => {
     createAgents("team-sess", [{ role: "general", name: "w" }]);
     expect(stopAgent("team-sess", "w")).toBe(true);
-    expect(getAgent("team-sess", "w")!.status).toBe("stopped");
+    expect(required(getAgent("team-sess", "w")).status).toBe("stopped");
     expect(stopAgent("team-sess", "missing")).toBe(false);
   });
 });
@@ -125,7 +126,7 @@ describe("runAgentTurn", () => {
     createAgents("team-sess", [{ role: "general", name: "w" }]);
     const r = await runAgentTurn(runContext(), "w", "do something");
     expect(r.output).toBe("agent reply");
-    const agent = getAgent("team-sess", "w")!;
+    const agent = required(getAgent("team-sess", "w"));
     expect(agent.status).toBe("done");
     expect(agent.lastOutput).toBe("agent reply");
     // user message + assistant reply now in history
@@ -136,7 +137,7 @@ describe("runAgentTurn", () => {
     createAgents("team-sess", [{ role: "general", name: "w" }]);
     await runAgentTurn(runContext(), "w", "first");
     await runAgentTurn(runContext(), "w", "second");
-    const agent = getAgent("team-sess", "w")!;
+    const agent = required(getAgent("team-sess", "w"));
     const userTexts = agent.messages
       .filter((m) => m.role === "user")
       .map((m) => (m as any).content[0].text);
@@ -309,7 +310,7 @@ describe("team tools", () => {
     await TeamCreateTool.call({ agents: [{ role: "general", name: "w" }] }, ctx());
     const r = await TaskStopTool.call({ agent_id: "w" }, ctx());
     expect(r.content).toContain("stopped");
-    expect(getAgent("team-sess", "w")!.status).toBe("stopped");
+    expect(required(getAgent("team-sess", "w")).status).toBe("stopped");
   });
 });
 

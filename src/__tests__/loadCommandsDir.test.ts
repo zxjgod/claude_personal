@@ -14,6 +14,7 @@ import {
   registerCustomCommand,
   resetCustomCommands,
 } from "../commands/loadCommandsDir.js";
+import { required } from "./fixtures/required.js";
 
 let repo: string;
 
@@ -69,11 +70,11 @@ describe("loadCommandsDir", () => {
     const loaded = loadCommandsDir(repo);
     expect(loaded).toEqual(["commit"]);
 
-    const cmd = getCustomCommands().get("commit");
+    const cmd = required(getCustomCommands().get("commit"));
     expect(cmd).toBeDefined();
-    expect(cmd!.description).toBe("Draft a commit message");
+    expect(cmd.description).toBe("Draft a commit message");
 
-    const res = await cmd!.run("the login fix", { workspaceRoot: repo } as never);
+    const res = await cmd.run("the login fix", { workspaceRoot: repo } as never);
     expect(res?.prompt).toContain("Draft for: the login fix");
   });
 

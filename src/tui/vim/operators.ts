@@ -91,7 +91,7 @@ export function executeLineOp(op: Operator, count: number, ctx: OperatorContext)
   }
 
   let content = text.slice(lineStart, lineEnd);
-  if (!content.endsWith("\n")) content = content + "\n";
+  if (!content.endsWith("\n")) content = `${content}\n`;
   ctx.setRegister(content, true);
 
   if (op === "yank") {
@@ -117,7 +117,7 @@ export function executeLineOp(op: Operator, count: number, ctx: OperatorContext)
       ctx.enterInsert(lineStart);
     }
   }
-  ctx.recordChange({ type: "operator", op, motion: op[0]!, count });
+  ctx.recordChange({ type: "operator", op, motion: op[0], count });
 }
 
 export function executeX(count: number, ctx: OperatorContext): void {
@@ -172,7 +172,7 @@ export function executeJoin(count: number, ctx: OperatorContext): void {
   const { line: currentLine } = ctx.cursor.getPosition();
   if (currentLine >= lines.length - 1) return;
   const linesToJoin = Math.min(count, lines.length - currentLine - 1);
-  let joinedLine = lines[currentLine]!;
+  let joinedLine = lines[currentLine];
   const cursorPos = joinedLine.length;
   for (let i = 1; i <= linesToJoin; i++) {
     const nextLine = (lines[currentLine + i] ?? "").trimStart();
@@ -231,7 +231,7 @@ export function executeIndent(dir: ">" | "<", count: number, ctx: OperatorContex
     else if (line.startsWith("\t")) lines[lineIdx] = line.slice(1);
     else {
       let removed = 0;
-      while (removed < indent.length && removed < line.length && /\s/.test(line[removed]!)) {
+      while (removed < indent.length && removed < line.length && /\s/.test(line[removed])) {
         removed++;
       }
       lines[lineIdx] = line.slice(removed);
@@ -326,7 +326,7 @@ function applyOperator(
   linewise = false,
 ): void {
   let content = ctx.text.slice(from, to);
-  if (linewise && !content.endsWith("\n")) content = content + "\n";
+  if (linewise && !content.endsWith("\n")) content = `${content}\n`;
   ctx.setRegister(content, linewise);
 
   if (op === "yank") {

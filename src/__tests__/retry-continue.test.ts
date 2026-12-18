@@ -76,7 +76,7 @@ describe("continuation retry (M1)", () => {
       // drain
     }
     expect(caller.calls).toHaveLength(2);
-    const second = caller.calls[1]!;
+    const second = caller.calls[1];
     // Partial text was committed as an assistant message before the retry.
     const partial = second.find((m) => m.role === "assistant" && m.content === "A".repeat(1500));
     expect(partial).toBeTruthy();
@@ -103,7 +103,7 @@ describe("continuation retry (M1)", () => {
     )) {
       // drain
     }
-    const second = caller.calls[1]!;
+    const second = caller.calls[1];
     expect(second.find((m) => m.role === "assistant")).toBeUndefined();
     expect(second).toHaveLength(1); // just the original user message
   });
@@ -118,7 +118,7 @@ describe("continuation retry (M1)", () => {
     })) {
       // drain
     }
-    const second = caller.calls[1]!;
+    const second = caller.calls[1];
     expect(second.find((m) => m.role === "assistant")).toBeUndefined();
   });
 

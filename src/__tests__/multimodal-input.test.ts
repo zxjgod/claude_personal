@@ -222,7 +222,7 @@ it("keeps ordered SDK audio and PDF content, then adapts the same history for di
     },
   ];
   const input = Readable.from([
-    JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n",
+    `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`,
   ]);
   const iterator = headlessInputs(parseCliArgs(["-p", "--input-format", "stream-json"]), input);
   const { value } = await iterator.next();

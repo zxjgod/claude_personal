@@ -99,9 +99,12 @@ describe("openAICompatibleCaller", () => {
       ]),
     );
     const calls = [];
+    let incompleteBytes: number | undefined;
     for await (const event of createModelCaller(config)(messages, [], "sys", config)) {
       if (event.type === "tool_use") calls.push([event.id, event.input, event.rawArguments]);
+      if (event.type === "done") incompleteBytes = event.incompleteToolInputBytes;
     }
+    expect(incompleteBytes).toBe(reason === "length" ? Buffer.byteLength('{"value":') : undefined);
     const complete = [
       ["call_2", {}, undefined],
       ["call_3", { value: 1 }, undefined],

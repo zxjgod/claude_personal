@@ -12,6 +12,7 @@ import {
   resetSkills,
   resolveSkillPrompt,
 } from "../skills.js";
+import { required } from "./fixtures/required.js";
 
 beforeEach(() => resetSkills());
 afterEach(() => resetSkills());
@@ -19,7 +20,7 @@ afterEach(() => resetSkills());
 describe("skill registry — back-compat", () => {
   it("accepts the legacy { prompt } shape and resolves it", async () => {
     registerSkill({ name: "legacy", description: "old shape", prompt: "Do the thing." });
-    const skill = getSkill("legacy")!;
+    const skill = required(getSkill("legacy"));
     expect(skill).toBeDefined();
     expect(skill.source).toBe("builtin");
     expect(await resolveSkillPrompt(skill)).toBe("Do the thing.");
@@ -27,7 +28,7 @@ describe("skill registry — back-compat", () => {
 
   it("appends an Arguments line when args are present", async () => {
     registerSkill({ name: "legacy", description: "d", prompt: "Body." });
-    const out = await resolveSkillPrompt(getSkill("legacy")!, { args: "foo bar" });
+    const out = await resolveSkillPrompt(required(getSkill("legacy")), { args: "foo bar" });
     expect(out).toContain("Body.");
     expect(out).toContain("Arguments: foo bar");
   });
@@ -71,7 +72,7 @@ describe("skill registry — rich definition", () => {
         return `body for ${ctx.args ?? ""}`;
       },
     });
-    const out = await resolveSkillPrompt(getSkill("lazy")!, { args: "X" });
+    const out = await resolveSkillPrompt(required(getSkill("lazy")), { args: "X" });
     expect(calls).toBe(1);
     expect(out).toContain("body for X");
   });
@@ -85,7 +86,7 @@ describe("skill registry — rich definition", () => {
       allowedTools: ["read", "grep"],
       getPromptForCommand: async () => "go",
     });
-    const skill = getSkill("forked")!;
+    const skill = required(getSkill("forked"));
     expect(skill.context).toBe("fork");
     expect(skill.agent).toBe("code-explorer");
     expect(skill.allowedTools).toEqual(["read", "grep"]);

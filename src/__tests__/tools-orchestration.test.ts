@@ -213,7 +213,7 @@ describe("ScheduleCron", () => {
     expect(r.content).toContain("recurring");
     expect(r.content).toContain("*/7 * * * *");
     expect(listScheduledJobs()).toHaveLength(1);
-    expect(listScheduledJobs()[0]!.prompt).toBe("check the deploy");
+    expect(listScheduledJobs()[0].prompt).toBe("check the deploy");
   });
 
   it("rejects an invalid cron expression", async () => {
@@ -229,7 +229,7 @@ describe("ScheduleCron", () => {
     );
     expect(r.content).toContain("one-shot");
     expect(r.content).toContain("durable");
-    const job = listScheduledJobs()[0]!;
+    const job = listScheduledJobs()[0];
     expect(job.recurring).toBe(false);
     expect(job.durable).toBe(true);
   });
@@ -246,7 +246,7 @@ describe("Sleep", () => {
     expect(r.content).toContain("120s");
     expect(r.content).toContain("Job ");
     expect(listScheduledJobs()).toHaveLength(1);
-    const job = listScheduledJobs()[0]!;
+    const job = listScheduledJobs()[0];
     expect(job.prompt).toBe("resume");
   });
 

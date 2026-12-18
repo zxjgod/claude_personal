@@ -150,7 +150,7 @@ export function truncateVisual(value: string, max: number): string {
     out += segment;
     w += width;
   }
-  return out + "…";
+  return `${out}…`;
 }
 
 /**

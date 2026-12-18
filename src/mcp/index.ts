@@ -116,11 +116,8 @@ async function closeMcpConnection(
   }
   try {
     if (transport?.close) {
-      await withTimeout(
-        `${label}.transport`,
-        Promise.resolve().then(() => transport.close!()),
-        CLOSE_TIMEOUT_MS,
-      );
+      const close = transport.close.bind(transport);
+      await withTimeout(`${label}.transport`, Promise.resolve().then(close), CLOSE_TIMEOUT_MS);
     }
   } catch {
     // Best-effort teardown must never pin CLI shutdown.
@@ -1144,9 +1141,9 @@ export function discoverMCPConfigs(
   for (let index = 0; index < process.argv.length; index++)
     if (process.argv[index] === "--mcp-config" && process.argv[index + 1])
       configs.push({
-        path: process.argv[index + 1]!.trim().startsWith("{")
-          ? process.argv[++index]!
-          : path.resolve(workspaceRoot, process.argv[++index]!),
+        path: process.argv[index + 1].trim().startsWith("{")
+          ? process.argv[++index]
+          : path.resolve(workspaceRoot, process.argv[++index]),
         scope: "explicit",
       });
   if (strict) return configs;

@@ -52,7 +52,7 @@ export const branchCommand: SlashCommand = {
 
     console.log(chalk.gray(`  Branched ${ctx.messages.length} messages into a new session.`));
     console.log(
-      chalk.gray(`  New session: ${terminalColors.highlight(newId.slice(0, 8) + "...")}`),
+      chalk.gray(`  New session: ${terminalColors.highlight(`${newId.slice(0, 8)}...`)}`),
     );
     console.log(chalk.gray(`  Resume it with: /resume ${newId.slice(0, 8)}`));
     console.log(chalk.gray("  (The current session is unchanged.)"));

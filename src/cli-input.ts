@@ -43,7 +43,7 @@ export function createCliInputReader(rl: readline.Interface): CliInputReader {
   rl.on("close", () => {
     stdinClosed = true;
     while (waiters.length > 0) {
-      waiters.shift()!.resolve(null);
+      waiters.shift()?.resolve(null);
     }
   });
 
@@ -55,7 +55,7 @@ export function createCliInputReader(rl: readline.Interface): CliInputReader {
     if (signal?.aborted) return Promise.resolve(null);
     if (prompt) process.stdout.write(prompt);
     const next = queue.findIndex((item) => acceptScheduled || typeof item === "string");
-    if (next >= 0) return Promise.resolve(queue.splice(next, 1)[0]!);
+    if (next >= 0) return Promise.resolve(queue.splice(next, 1)[0]);
     if (stdinClosed) return Promise.resolve(null);
     return new Promise((resolve) => {
       const listener =
@@ -120,7 +120,7 @@ export function createCliInputReader(rl: readline.Interface): CliInputReader {
       const waiter = waiters.findIndex(
         ({ acceptScheduled }) => acceptScheduled || typeof line === "string",
       );
-      if (waiter >= 0) waiters.splice(waiter, 1)[0]!.resolve(line);
+      if (waiter >= 0) waiters.splice(waiter, 1)[0].resolve(line);
       else queue.unshift(line);
     },
   };

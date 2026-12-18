@@ -149,7 +149,7 @@ function splitKeys(data: Buffer): Key[] {
       continue;
     }
 
-    const ch = seq[i]!;
+    const ch = seq[i];
     if (ch === "\x1b") {
       flushChars();
       keys.push({ name: "escape", ctrl: false, sequence: ch });
@@ -290,7 +290,7 @@ export function createRawInputReader(opts: {
       const start = Math.max(0, state.selected - MAX_SUGGESTIONS + 1);
       const end = Math.min(start + MAX_SUGGESTIONS, state.suggestions.length);
       for (let i = start; i < end; i++) {
-        const s = state.suggestions[i]!;
+        const s = state.suggestions[i];
         const selected = i === state.selected;
         const color = chalk.hex(selected ? palette.commandSelected : palette.secondary);
         lines.push(color(formatCommandMenuRow(s, selected, opts.commands, width)));
@@ -446,8 +446,8 @@ export function createRawInputReader(opts: {
             return;
           case "tab":
             if (state.suggestions.length > 0) {
-              const chosen = state.suggestions[state.selected]!;
-              state.buffer = "/" + chosen.name + " ";
+              const chosen = state.suggestions[state.selected];
+              state.buffer = `/${chosen.name} `;
               state.cursor = state.buffer.length;
               repaint();
             }
@@ -613,27 +613,27 @@ export function promptPermissionMenu(opts: {
 
     const render = () => {
       const width = Math.min(terminalColumns() - 1, 100);
-      const top = chalk.dim("┌" + "─".repeat(width - 2) + "┐");
-      const bottom = chalk.dim("└" + "─".repeat(width - 2) + "┘");
+      const top = chalk.dim(`┌${"─".repeat(width - 2)}┐`);
+      const bottom = chalk.dim(`└${"─".repeat(width - 2)}┘`);
       const lines: string[] = [top];
       lines.push(boxLine(terminalColors.highlight.bold(t("ui.permission.title")), width));
       lines.push(boxLine("", width));
 
       if (header) {
-        lines.push(boxLine("  " + chalk.bold(header), width));
+        lines.push(boxLine(`  ${chalk.bold(header)}`, width));
       }
 
       if (detail) {
         lines.push(boxLine("", width));
         for (const dl of wrapPlain(detail, width - 4)) {
-          lines.push(boxLine("  📄 " + dl, width));
+          lines.push(boxLine(`  📄 ${dl}`, width));
         }
       }
 
       if (riskHint) {
         lines.push(boxLine("", width));
         // P1-4: Better formatting for risk hints
-        lines.push(boxLine("  " + terminalColors.warning("⚠︎ " + riskHint), width));
+        lines.push(boxLine(`  ${terminalColors.warning(`⚠︎ ${riskHint}`)}`, width));
       }
 
       lines.push(bottom);
@@ -675,11 +675,11 @@ export function promptPermissionMenu(opts: {
           selected = (selected + 1) % options.length;
           render();
         } else if (key.name === "enter") {
-          finish(options[selected]!.value);
+          finish(options[selected].value);
         } else if (key.name === "escape" || (key.ctrl && key.name === "c")) {
           finish("no");
         } else if (key.name === "char" && /^[1-3]$/.test(key.sequence)) {
-          finish(options[parseInt(key.sequence, 10) - 1]!.value);
+          finish(options[parseInt(key.sequence, 10) - 1].value);
         }
       }
     };
@@ -730,7 +730,7 @@ export function promptSelectMenu(opts: {
     ...(opt.description ? { description: sanitizeTerminalText(opt.description) } : {}),
   }));
   const valueAt = (index: number): string => {
-    const option = opts.options[index]!;
+    const option = opts.options[index];
     return option.value ?? option.label;
   };
 
@@ -741,8 +741,8 @@ export function promptSelectMenu(opts: {
 
     const render = () => {
       const width = Math.min(terminalColumns() - 1, 100);
-      const top = chalk.dim("┌" + "─".repeat(width - 2) + "┐");
-      const bottom = chalk.dim("└" + "─".repeat(width - 2) + "┘");
+      const top = chalk.dim(`┌${"─".repeat(width - 2)}┐`);
+      const bottom = chalk.dim(`└${"─".repeat(width - 2)}┘`);
       const lines: string[] = [top];
       lines.push(boxLine(terminalColors.highlight.bold(header), width));
       lines.push(boxLine("", width));
@@ -765,7 +765,7 @@ export function promptSelectMenu(opts: {
       const hint = multi
         ? "↑↓ move · Space toggle · Enter confirm · Esc cancel"
         : "↑↓ move · Enter select · Esc cancel";
-      lines.push(chalk.dim("  " + hint));
+      lines.push(chalk.dim(`  ${hint}`));
       region.paint(lines);
     };
 
@@ -842,11 +842,11 @@ function wrapPlain(text: string, width: number): string[] {
   const lines: string[] = [];
   let current = "";
   for (const word of words) {
-    if (visualWidth(current + " " + word) > width && current) {
+    if (visualWidth(`${current} ${word}`) > width && current) {
       lines.push(current);
       current = word;
     } else {
-      current = current ? current + " " + word : word;
+      current = current ? `${current} ${word}` : word;
     }
   }
   if (current) lines.push(current);

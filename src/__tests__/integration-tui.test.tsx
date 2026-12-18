@@ -20,6 +20,7 @@ import { App } from "../tui/App.js";
 import { messagesToTranscript } from "../tui/history-replay.js";
 import { TuiStore } from "../tui/store.js";
 import type { Message, ToolExecutionResult } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const commands = [{ name: "help", description: "Show help" }];
 const noop = () => {};
@@ -109,7 +110,7 @@ describe("TUI store over a long session", () => {
 
     const p = store.askPermission("Run bash?", "rm -rf ./build", "deletes the build dir");
     expect(store.getSnapshot().overlay?.kind).toBe("permission");
-    const ov = store.getSnapshot().overlay!;
+    const ov = required(store.getSnapshot().overlay);
     if (ov.kind === "permission") ov.resolve("yes");
     await expect(p).resolves.toBe("yes");
     expect(store.getSnapshot().overlay).toBeNull();
@@ -147,7 +148,7 @@ describe("App renders a long / resumed session", () => {
     const store = new TuiStore("deepseek/chat");
     for (let i = 0; i < ROUNDS; i++) round(store, i);
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noop} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     // Check for content from the latest turn (model name may not be visible in frame)
     expect(frame).toContain(`question ${ROUNDS - 1}`);
     expect(frame).toContain(`answer number ${ROUNDS - 1}`);
@@ -168,7 +169,7 @@ describe("App renders a long / resumed session", () => {
     expect(store.getSnapshot().transcript).toHaveLength(20);
 
     const { lastFrame } = render(<App store={store} commands={commands} onSubmit={noop} />);
-    const frame = lastFrame()!;
+    const frame = required(lastFrame());
     expect(frame).toContain("saved q0");
     expect(frame).toContain("saved a9");
   });

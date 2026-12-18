@@ -26,6 +26,7 @@ import {
   resetWorktrees,
   worktreeGit,
 } from "../worktrees.js";
+import { required } from "./fixtures/required.js";
 
 let root: string;
 function commitFixture(cwd: string, message: string) {
@@ -66,7 +67,7 @@ it("keeps /cd, attachments, edit preview and rewind on one path and restores the
   const sessionId = "safe-wt";
   const ctx = { workspaceRoot: root, sessionId, permissionMode: "default" as const };
   const enter = await EnterWorktreeTool.call({ name: "docs", baseRef: "head" }, ctx);
-  const tree = enter.metadata!.worktreePath!;
+  const tree = required(enter.metadata?.worktreePath);
   const docs = path.join(tree, "docs");
   const target = path.join(docs, "README.md");
   fs.mkdirSync(docs);
@@ -225,7 +226,7 @@ it("keeps edits and independent commits while cleaning truly empty workers", asy
 it("routes file tools into the active tree, supports reopening it, and returns to main", async () => {
   const ctx = { workspaceRoot: root, sessionId: "safe-wt", permissionMode: "default" as const };
   const result = await EnterWorktreeTool.call({ name: "selected", baseRef: "head" }, ctx);
-  const directory = result.metadata!.worktreePath!;
+  const directory = required(result.metadata?.worktreePath);
   fs.writeFileSync(path.join(directory, "a.txt"), "selected tree");
   const call = {
     id: "fixture",

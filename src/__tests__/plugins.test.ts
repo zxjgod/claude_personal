@@ -247,7 +247,7 @@ function crc32(buf: Buffer): number {
     }
   }
   let c = -1;
-  for (const b of buf) c = (c >>> 8) ^ table![(c ^ b) & 0xff];
+  for (const b of buf) c = (c >>> 8) ^ table[(c ^ b) & 0xff];
   return (c ^ -1) >>> 0;
 }
 

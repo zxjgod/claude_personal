@@ -188,7 +188,7 @@ export function tailVisualLines(text: string, maxLines: number, colWidth: number
   }
   let anyWideLast = false;
   for (let i = startIdx; i < lines.length; i++) {
-    const l = lines[i]!;
+    const l = lines[i];
     total += lineCost(l, width);
     if (measureWidth(l) > width) {
       if (i === completeCount) anyWideLast = true;
@@ -199,7 +199,7 @@ export function tailVisualLines(text: string, maxLines: number, colWidth: number
   // means the text stopped being append-only and the next call re-seeds).
   if (completeCount > startIdx || (!cached && completeCount > 0)) {
     const settled = text.slice(0, text.lastIndexOf("\n") + 1);
-    const lastLine = lines[completeCount]!;
+    const lastLine = lines[completeCount];
     prefixCaches.set(width, {
       settled,
       lineCount: completeCount,
@@ -222,7 +222,7 @@ export function tailVisualLines(text: string, maxLines: number, colWidth: number
   let budget = 0;
   let start = lines.length;
   while (start > 0) {
-    const w = measureWidth(lines[start - 1]!);
+    const w = measureWidth(lines[start - 1]);
     if (budget + w > charBudget && start < lines.length) break;
     budget += w;
     start--;
@@ -234,7 +234,7 @@ export function tailVisualLines(text: string, maxLines: number, colWidth: number
     let w = 0;
     let cut = cps.length;
     while (cut > 0) {
-      const cw = cellWidth(cps[cut - 1]!);
+      const cw = cellWidth(cps[cut - 1]);
       if (w + cw > charBudget) break;
       w += cw;
       cut--;

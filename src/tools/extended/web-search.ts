@@ -164,7 +164,7 @@ export function parseBingResults(html: string, limit = MAX_RESULTS): SearchResul
   return results;
 }
 
-async function readLimitedBody(response: Response): Promise<{ html?: string; error?: string }> {
+async function readLimitedBody(response: Response): Promise<{ html: string } | { error: string }> {
   const reader = response.body?.getReader();
   if (!reader) return { error: "Search response body is not readable" };
   const chunks: Buffer[] = [];
@@ -206,8 +206,8 @@ async function searchDuckDuckGoLite(
       return { ok: false, error: `${response.status} ${response.statusText}` };
     }
     const body = await readLimitedBody(response);
-    if (body.error) return { ok: false, error: body.error };
-    return { ok: true, results: parseDdgLiteResults(body.html!, limit) };
+    if ("error" in body) return { ok: false, error: body.error };
+    return { ok: true, results: parseDdgLiteResults(body.html, limit) };
   } catch (err) {
     if ((err as Error).name === "AbortError")
       return { ok: false, error: `timed out after ${TIMEOUT_MS / 1000}s` };
@@ -238,8 +238,8 @@ async function searchDuckDuckGo(query: string, limit: number, df?: string): Prom
       return { ok: false, error: `${response.status} ${response.statusText}` };
     }
     const body = await readLimitedBody(response);
-    if (body.error) return { ok: false, error: body.error };
-    return { ok: true, results: parseSearchResults(body.html!, limit) };
+    if ("error" in body) return { ok: false, error: body.error };
+    return { ok: true, results: parseSearchResults(body.html, limit) };
   } catch (err) {
     if ((err as Error).name === "AbortError")
       return { ok: false, error: `timed out after ${TIMEOUT_MS / 1000}s` };
@@ -262,8 +262,8 @@ async function searchBing(query: string, limit: number): Promise<SearchOutcome> 
       return { ok: false, error: `${response.status} ${response.statusText}` };
     }
     const body = await readLimitedBody(response);
-    if (body.error) return { ok: false, error: body.error };
-    return { ok: true, results: parseBingResults(body.html!, limit) };
+    if ("error" in body) return { ok: false, error: body.error };
+    return { ok: true, results: parseBingResults(body.html, limit) };
   } catch (err) {
     if ((err as Error).name === "AbortError")
       return { ok: false, error: `timed out after ${TIMEOUT_MS / 1000}s` };

@@ -97,9 +97,9 @@ export function PermissionPrompt({
     }
     if (key.upArrow) setSelected((s) => (s - 1 + options.length) % options.length);
     else if (key.downArrow) setSelected((s) => (s + 1) % options.length);
-    else if (key.return) overlay.resolve(options[selected]!.value);
+    else if (key.return) overlay.resolve(options[selected].value);
     else if (key.escape) overlay.resolve("no");
-    else if (/^[1-3]$/.test(input)) overlay.resolve(options[parseInt(input, 10) - 1]!.value);
+    else if (/^[1-3]$/.test(input)) overlay.resolve(options[parseInt(input, 10) - 1].value);
     // Single-letter shortcuts (official muscle memory): y = allow once,
     // a = always, n = deny.
     else if (input === "y") overlay.resolve("yes");
@@ -155,7 +155,6 @@ export function PermissionPrompt({
       {overlay.diff && overlay.diff.length > 0 ? (
         <Box flexDirection="column" marginTop={1}>
           {overlay.diff.slice(0, DIFF_PREVIEW_MAX).map((line, i) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: static preview lines
             <Text key={i}>{line}</Text>
           ))}
           {overlay.diff.length > DIFF_PREVIEW_MAX ? (
@@ -227,10 +226,10 @@ export function QuestionPrompt({ overlay }: { overlay: Extract<Overlay, { kind: 
     else if (key.escape) overlay.resolve(null);
     else if (key.return) {
       if (multiSelect) {
-        const labels = [...checked].sort((a, b) => a - b).map((i) => options[i]!.label);
+        const labels = [...checked].sort((a, b) => a - b).map((i) => options[i].label);
         overlay.resolve(labels);
       } else {
-        overlay.resolve([options[selected]!.label]);
+        overlay.resolve([options[selected].label]);
       }
     } else if (/^[1-9]$/.test(input)) {
       const idx = parseInt(input, 10) - 1;
@@ -239,7 +238,7 @@ export function QuestionPrompt({ overlay }: { overlay: Extract<Overlay, { kind: 
           toggle(idx);
           setCursor(idx);
         } else {
-          overlay.resolve([options[idx]!.label]);
+          overlay.resolve([options[idx].label]);
         }
       }
     }
@@ -272,7 +271,7 @@ export function QuestionPrompt({ overlay }: { overlay: Extract<Overlay, { kind: 
             onCancel={() => (textOnly ? overlay.resolve(null) : setEditing(false))}
             onSubmit={(answer) => {
               const chosen = multiSelect
-                ? [...checked].sort((a, b) => a - b).map((i) => options[i]!.label)
+                ? [...checked].sort((a, b) => a - b).map((i) => options[i].label)
                 : [];
               overlay.resolve([...new Set([...chosen, answer])]);
             }}
@@ -429,7 +428,7 @@ export function ConfirmPrompt({ overlay }: { overlay: Extract<Overlay, { kind: "
     if (key.leftArrow || key.rightArrow || key.upArrow || key.downArrow) {
       setSelected((s) => (s + 1) % options.length);
     } else if (key.return) {
-      overlay.resolve(options[selected]!.value);
+      overlay.resolve(options[selected].value);
     } else if (key.escape) {
       overlay.resolve(false);
     } else if (/^[12]$/.test(input)) {

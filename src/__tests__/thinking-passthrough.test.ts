@@ -24,6 +24,7 @@ import type {
   StreamEvent,
   Tool,
 } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const testConfig: ModelConfig = {
   provider: "anthropic",
@@ -244,9 +245,9 @@ describe("persistence — thinking field round-trip", () => {
     ];
 
     await pm.save(sessionId, messages);
-    const loaded = await pm.load(sessionId);
+    const loaded = required(await pm.load(sessionId));
 
     expect(loaded).not.toBeNull();
-    expect(loaded!.messages[1]).toEqual(messages[1]);
+    expect(loaded.messages[1]).toEqual(messages[1]);
   });
 });

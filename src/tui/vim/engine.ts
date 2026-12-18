@@ -260,7 +260,7 @@ export class VimEngine {
       return;
     }
     if (key === "Enter") {
-      this.text = this.text.slice(0, this.offset) + "\n" + this.text.slice(this.offset);
+      this.text = `${this.text.slice(0, this.offset)}\n${this.text.slice(this.offset)}`;
       this.offset += 1;
       return;
     }

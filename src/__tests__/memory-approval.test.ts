@@ -19,6 +19,7 @@ import {
 import { isGlobalInstall, settingsTargetFile } from "../settings-target.js";
 import { MemorySaveTool } from "../tools/extended/memory-save.js";
 import type { ToolContext } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const tmpDirs: string[] = [];
 function tmp(prefix: string): string {
@@ -27,7 +28,7 @@ function tmp(prefix: string): string {
   return d;
 }
 afterEach(() => {
-  while (tmpDirs.length) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+  while (tmpDirs.length) fs.rmSync(required(tmpDirs.pop()), { recursive: true, force: true });
 });
 
 function ctx(overrides: Partial<ToolContext> = {}): ToolContext {

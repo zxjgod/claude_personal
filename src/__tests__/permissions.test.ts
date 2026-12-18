@@ -729,7 +729,7 @@ describe("checkPermission + classifier integration", () => {
     });
     expect(askUser).toHaveBeenCalledTimes(1);
     // The enriched model reason is what was shown to the user.
-    expect(askUser.mock.calls[0]![2]).toBe("deletes the build dir recursively");
+    expect(askUser.mock.calls[0][2]).toBe("deletes the build dir recursively");
     expect(result.allowed).toBe(false);
   });
 
@@ -745,7 +745,7 @@ describe("checkPermission + classifier integration", () => {
     });
     expect(askUser).toHaveBeenCalledTimes(1);
     // ALLOW → no model annotation; the original regex reason is shown.
-    expect(askUser.mock.calls[0]![2]).toBe(
+    expect(askUser.mock.calls[0][2]).toBe(
       "递归删除命令 (rm -r / rm -rf) — 将删除目录及其所有子内容",
     );
   });
@@ -761,7 +761,7 @@ describe("checkPermission + classifier integration", () => {
       },
     });
     expect(askUser).toHaveBeenCalledTimes(1);
-    expect(askUser.mock.calls[0]![2]).toBe(
+    expect(askUser.mock.calls[0][2]).toBe(
       "递归删除命令 (rm -r / rm -rf) — 将删除目录及其所有子内容",
     );
   });
@@ -773,7 +773,7 @@ describe("checkPermission + classifier integration", () => {
       askUser,
     });
     expect(askUser).toHaveBeenCalledTimes(1);
-    expect(askUser.mock.calls[0]![2]).toBe(
+    expect(askUser.mock.calls[0][2]).toBe(
       "递归删除命令 (rm -r / rm -rf) — 将删除目录及其所有子内容",
     );
     expect(result.allowed).toBe(false);

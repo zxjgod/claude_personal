@@ -191,8 +191,8 @@ export function getPermissionMode(workspaceRoot: string): PermissionMode {
 function flagValues(flag: string): string[] {
   const out: string[] = [];
   for (let i = 0; i < process.argv.length; i++) {
-    const arg = process.argv[i]!;
-    if (arg === flag && process.argv[i + 1]) out.push(process.argv[++i]!);
+    const arg = process.argv[i];
+    if (arg === flag && process.argv[i + 1]) out.push(process.argv[++i]);
     else if (arg.startsWith(`${flag}=`)) out.push(arg.slice(flag.length + 1));
   }
   return out
@@ -225,7 +225,7 @@ function projectAllowTrustStorePath(): string {
 function projectAllowFingerprint(workspaceRoot: string): { allow: string[]; fp: string } | null {
   const perms = readProjectSettings(workspaceRoot)?.permissions as { allow?: unknown } | undefined;
   const allow = Array.isArray(perms?.allow)
-    ? (perms!.allow as unknown[]).filter((x): x is string => typeof x === "string")
+    ? (perms.allow as unknown[]).filter((x): x is string => typeof x === "string")
     : [];
   if (allow.length === 0) return null;
   const fp = crypto
@@ -334,39 +334,7 @@ export function getPermissionPolicy(workspaceRoot: string): PermissionPolicy {
 }
 
 // --- Max turns (loop bound) ---
-/**
- * Parse a maxTurns value: a positive integer is used as-is; "unlimited" /
- * "infinity" / "0" disable the cap entirely. Returns undefined for anything
- * invalid so callers fall back to the default.
- */
-export function parseMaxTurns(raw: string | undefined): number | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim().toLowerCase();
-  if (trimmed === "unlimited" || trimmed === "infinity" || trimmed === "0") {
-    return Number.POSITIVE_INFINITY;
-  }
-  const n = Number(trimmed);
-  return Number.isInteger(n) && n > 0 ? n : undefined;
-}
-
-/**
- * Resolve the main agent loop's maxTurns bound. Precedence: CLI `--max-turns <n>`
- * → env `CCR_MAX_TURNS` → unlimited by default. A finite value is an explicit
- * operator safety ceiling, never an implicit reason to cut off a main task.
- */
-export function resolveMaxTurns(): number {
-  // flagValues covers BOTH "--max-turns 5" and "--max-turns=5" — the old
-  // indexOf lookup silently missed the "=" form and fell through to
-  // unlimited (fail-open).
-  const flagRaw = flagValues("--max-turns")[0];
-  if (flagRaw !== undefined) {
-    const parsed = parseMaxTurns(flagRaw);
-    if (parsed !== undefined) return parsed;
-  }
-  const envParsed = parseMaxTurns(process.env.CCR_MAX_TURNS);
-  if (envParsed !== undefined) return envParsed;
-  return Number.POSITIVE_INFINITY;
-}
+export { parseMaxTurns, resolveMaxTurns } from "./cli-args.js";
 
 // --- Load CLAUDE.md ---
 

@@ -7,6 +7,7 @@ import { setLanguage } from "../tui/i18n.js";
 import { TuiStore } from "../tui/store.js";
 import { selectionEqual } from "../tui/useStoreSelector.js";
 import type { ToolExecutionResult } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 // Pin the UI language so literal-string assertions hold on zh-locale machines.
 beforeAll(() => setLanguage("en"));
@@ -161,9 +162,9 @@ describe("TuiStore", () => {
   it("resolves a permission overlay with the chosen value", async () => {
     const store = new TuiStore("p/m");
     const p = store.askPermission("Edit request", "a.ts");
-    const overlay = store.getSnapshot().overlay;
+    const overlay = required(store.getSnapshot().overlay);
     expect(overlay?.kind).toBe("permission");
-    overlay!.kind === "permission" && overlay!.resolve("always");
+    overlay.kind === "permission" && overlay.resolve("always");
     await expect(p).resolves.toBe("always");
     expect(store.getSnapshot().overlay).toBeNull();
   });
@@ -194,9 +195,9 @@ describe("TuiStore", () => {
   it("resolves a question overlay with selected labels", async () => {
     const store = new TuiStore("p/m");
     const p = store.askQuestion("Pick", "which?", [{ label: "A" }, { label: "B" }], true);
-    const overlay = store.getSnapshot().overlay;
+    const overlay = required(store.getSnapshot().overlay);
     expect(overlay?.kind).toBe("question");
-    overlay!.kind === "question" && overlay!.resolve(["A", "B"]);
+    overlay.kind === "question" && overlay.resolve(["A", "B"]);
     await expect(p).resolves.toEqual(["A", "B"]);
     expect(store.getSnapshot().overlay).toBeNull();
   });
@@ -207,9 +208,9 @@ describe("TuiStore", () => {
       { sessionId: "abc123", label: "abc123 · 4 msgs" },
       { sessionId: "def456", label: "def456 · 2 msgs" },
     ]);
-    const overlay = store.getSnapshot().overlay;
+    const overlay = required(store.getSnapshot().overlay);
     expect(overlay?.kind).toBe("sessionPicker");
-    overlay!.kind === "sessionPicker" && overlay!.resolve("def456");
+    overlay.kind === "sessionPicker" && overlay.resolve("def456");
     await expect(p).resolves.toBe("def456");
     expect(store.getSnapshot().overlay).toBeNull();
   });
@@ -217,8 +218,8 @@ describe("TuiStore", () => {
   it("resolves the picker with null when cancelled", async () => {
     const store = new TuiStore("p/m");
     const p = store.pickSession([{ sessionId: "abc", label: "abc" }]);
-    const overlay = store.getSnapshot().overlay;
-    overlay!.kind === "sessionPicker" && overlay!.resolve(null);
+    const overlay = required(store.getSnapshot().overlay);
+    overlay.kind === "sessionPicker" && overlay.resolve(null);
     await expect(p).resolves.toBeNull();
   });
 
@@ -228,9 +229,9 @@ describe("TuiStore", () => {
       { name: "help", description: "Show help" },
       { name: "effort", description: "Set effort" },
     ]);
-    const overlay = store.getSnapshot().overlay;
+    const overlay = required(store.getSnapshot().overlay);
     expect(overlay?.kind).toBe("commandPicker");
-    overlay!.kind === "commandPicker" && overlay!.resolve("effort");
+    overlay.kind === "commandPicker" && overlay.resolve("effort");
     await expect(p).resolves.toBe("effort");
     expect(store.getSnapshot().overlay).toBeNull();
   });
@@ -238,8 +239,8 @@ describe("TuiStore", () => {
   it("resolves the command picker with null when cancelled", async () => {
     const store = new TuiStore("p/m");
     const p = store.pickCommand([{ name: "help", description: "Show help" }]);
-    const overlay = store.getSnapshot().overlay;
-    overlay!.kind === "commandPicker" && overlay!.resolve(null);
+    const overlay = required(store.getSnapshot().overlay);
+    overlay.kind === "commandPicker" && overlay.resolve(null);
     await expect(p).resolves.toBeNull();
   });
 

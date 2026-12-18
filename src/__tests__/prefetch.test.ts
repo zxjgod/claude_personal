@@ -73,7 +73,7 @@ describe("rankMemories", () => {
   it("ranks by keyword overlap and drops zero-score", () => {
     const ranked = rankMemories("how do I run the security pipeline", memories);
     expect(ranked.length).toBeGreaterThan(0);
-    expect(ranked[0]!.memory.text).toContain("security pipeline");
+    expect(ranked[0].memory.text).toContain("security pipeline");
     // The tabs memory shares no keywords → excluded.
     expect(ranked.find((r) => r.memory.text.includes("tabs"))).toBeUndefined();
   });
@@ -93,7 +93,7 @@ describe("rankMemories", () => {
     const memories = [mem("数据库查询要走索引"), mem("部署前要先跑集成测试")];
     const ranked = rankMemories("数据库查询很慢怎么优化", memories);
     expect(ranked.length).toBeGreaterThan(0);
-    expect(ranked[0]!.memory.text).toBe("数据库查询要走索引");
+    expect(ranked[0].memory.text).toBe("数据库查询要走索引");
   });
 });
 
@@ -144,7 +144,7 @@ describe("keywords (CJK)", () => {
 describe("rankSkills", () => {
   it("surfaces the most relevant skill by name+description overlap", () => {
     const ranked = rankSkills("please do a security review of this branch", skills);
-    expect(ranked[0]!.skill.name).toBe("security-review");
+    expect(ranked[0].skill.name).toBe("security-review");
   });
 
   it("returns [] when nothing overlaps", () => {
@@ -156,7 +156,7 @@ describe("renderPrefetchAttachment", () => {
   it("wraps memories and skills in a system-reminder", () => {
     const out = renderPrefetchAttachment({
       memories: [{ memory: mem("Use Vitest"), score: 1 }],
-      skills: [{ skill: skills[0]!, score: 2 }],
+      skills: [{ skill: skills[0], score: 2 }],
     });
     expect(out).toContain("<system-reminder>");
     expect(out).toContain("Use Vitest");
@@ -178,6 +178,6 @@ describe("startPrefetch", () => {
       skills: () => skills,
     });
     expect(result.memories).toEqual([]);
-    expect(result.skills[0]!.skill.name).toBe("security-review");
+    expect(result.skills[0].skill.name).toBe("security-review");
   });
 });

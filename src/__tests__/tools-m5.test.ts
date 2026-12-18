@@ -13,6 +13,7 @@ import { EditTool, MultiEditTool, ReadTool, WriteTool } from "../tools/index.js"
 import * as toolPaths from "../tools/utils/path.js";
 import type { ToolContext } from "../types.js";
 import { makePdf } from "./fixtures/pdf.js";
+import { required } from "./fixtures/required.js";
 
 let tmpDir: string;
 let ctx: ToolContext;
@@ -245,8 +246,8 @@ describe("multimodal Read", () => {
     const result = await ReadTool.call({ filePath: "pic.png" }, ctx);
     expect(result.error).toBeUndefined();
     expect(result.images).toHaveLength(1);
-    expect(result.images![0].source.media_type).toBe("image/png");
-    expect(result.images![0].source.type).toBe("base64");
+    expect(required(result.images)[0].source.media_type).toBe("image/png");
+    expect(required(result.images)[0].source.type).toBe("base64");
   });
 
   it("returns locally extracted PDF text and PNG pages", async () => {
@@ -256,7 +257,7 @@ describe("multimodal Read", () => {
     const result = await ReadTool.call({ filePath: "doc.pdf" }, ctx);
     expect(result.error).toBeUndefined();
     expect(result.content).toContain("Page 1 content");
-    expect(result.images![0].source.media_type).toBe("image/png");
+    expect(required(result.images)[0].source.media_type).toBe("image/png");
   });
 
   it("returns a tool error for bad PDFs and incompatible PDF parameters", async () => {

@@ -9,6 +9,7 @@ import {
   renderNumberedDiffLine,
   toolOutputLines,
 } from "../tui/tool-output.js";
+import { required } from "./fixtures/required.js";
 
 const originalLevel = chalk.level;
 beforeEach(() => {
@@ -33,8 +34,8 @@ describe("tool output colors", () => {
 
   it("uses diff backgrounds only for edit output, never ordinary shell lines", () => {
     const formatted = '+ const message = "你好";';
-    const edit = toolOutputLines({ toolName: "edit", formatted }, "app.ts")[0]!;
-    const bash = toolOutputLines({ toolName: "bash", formatted })[0]!;
+    const edit = toolOutputLines({ toolName: "edit", formatted }, "app.ts")[0];
+    const bash = toolOutputLines({ toolName: "bash", formatted })[0];
     expect(edit).toContain("\x1b[48;2;0;40;0m");
     expect(stripAnsi(edit).trimEnd()).toBe(formatted);
     expect(bash).not.toContain("\x1b[48;");
@@ -100,43 +101,49 @@ describe("tool output colors", () => {
 
 describe("buildPermissionDiff (#33)", () => {
   it("renders an Edit preview from input alone (old then new, diff-banded)", () => {
-    const lines = buildPermissionDiff("edit", {
-      filePath: "/repo/app.ts",
-      old_string: "const a = 1;",
-      new_string: "const a = 2;\nconst b = 3;",
-    })!;
+    const lines = required(
+      buildPermissionDiff("edit", {
+        filePath: "/repo/app.ts",
+        old_string: "const a = 1;",
+        new_string: "const a = 2;\nconst b = 3;",
+      }),
+    );
     expect(lines).toHaveLength(3);
-    expect(stripAnsi(lines[0]!).trimEnd()).toBe("- const a = 1;");
-    expect(stripAnsi(lines[1]!).trimEnd()).toBe("+ const a = 2;");
-    expect(lines[0]!).toContain("\x1b[48;2;56;0;0m"); // removed band
-    expect(lines[1]!).toContain("\x1b[48;2;0;40;0m"); // added band
+    expect(stripAnsi(lines[0]).trimEnd()).toBe("- const a = 1;");
+    expect(stripAnsi(lines[1]).trimEnd()).toBe("+ const a = 2;");
+    expect(lines[0]).toContain("\x1b[48;2;56;0;0m"); // removed band
+    expect(lines[1]).toContain("\x1b[48;2;0;40;0m"); // added band
   });
 
   it("renders a Write preview as all-added lines", () => {
-    const lines = buildPermissionDiff("write", {
-      filePath: "n.txt",
-      content: "one\ntwo",
-    })!;
+    const lines = required(
+      buildPermissionDiff("write", {
+        filePath: "n.txt",
+        content: "one\ntwo",
+      }),
+    );
     expect(lines.map((l) => stripAnsi(l).trimEnd())).toEqual(["+ one", "+ two"]);
   });
 
   it("concatenates multi_edit edits in order", () => {
-    const lines = buildPermissionDiff("multi_edit", {
-      filePath: "m.js",
-      edits: [
-        { old_string: "x", new_string: "y" },
-        { old_string: "p", new_string: "q" },
-      ],
-    })!;
+    const lines = required(
+      buildPermissionDiff("multi_edit", {
+        filePath: "m.js",
+        edits: [
+          { old_string: "x", new_string: "y" },
+          { old_string: "p", new_string: "q" },
+        ],
+      }),
+    );
     expect(lines.map((l) => stripAnsi(l).trimEnd())).toEqual(["- x", "+ y", "- p", "+ q"]);
   });
 
   it("folds overflow with a true remaining-count notice inside the cap", () => {
     const content = Array.from({ length: 50 }, (_, i) => `line${i}`).join("\n");
-    const lines = buildPermissionDiff("write", { filePath: "big.txt", content })!;
+    const lines = required(buildPermissionDiff("write", { filePath: "big.txt", content }));
     expect(lines).toHaveLength(DIFF_PREVIEW_MAX);
     // 50 raw lines: 19 rendered + fold notice reporting the other 31.
-    expect(stripAnsi(lines[DIFF_PREVIEW_MAX - 1]!)).toContain("31 more lines");
+    expect(stripAnsi(lines[DIFF_PREVIEW_MAX - 1])).toContain("31 more lines");
   });
 
   it("returns undefined for non-edit tools and empty/invalid input", () => {

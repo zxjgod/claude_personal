@@ -62,8 +62,8 @@ describe("effort-fx buildEffortFrame", () => {
 
   it("Faster aligns to the track start, Smarter to the track end", () => {
     const f = buildEffortFrame({ active: "high", phase: 0, cols: 124 }).map(stripAnsi);
-    const endsRow = f[3]!; // Faster … Smarter
-    const trackRow = f[4]!; // slider track
+    const endsRow = f[3]; // Faster … Smarter
+    const trackRow = f[4]; // slider track
     const trackStart = trackRow.search(/\S/);
     expect(endsRow.indexOf("Faster")).toBe(trackStart); // left-aligned
     expect(endsRow.replace(/\s+$/, "").length).toBe(trackRow.replace(/\s+$/, "").length); // right
@@ -71,7 +71,7 @@ describe("effort-fx buildEffortFrame", () => {
 
   it("the marker is a single ▲ for every tier (no gap)", () => {
     for (const lvl of ORDER) {
-      const trackRow = buildEffortFrame({ active: lvl, phase: 0, cols: 124 }).map(stripAnsi)[4]!;
+      const trackRow = buildEffortFrame({ active: lvl, phase: 0, cols: 124 }).map(stripAnsi)[4];
       expect((trackRow.match(/▲/g) || []).length).toBe(1);
       expect(trackRow).not.toMatch(/✦▲|▲✦/); // no ✦ hugging ▲
     }
@@ -114,7 +114,7 @@ describe("effort-fx buildEffortFrame", () => {
     );
     expect(shades.length).toBeGreaterThan(10);
     // Indigo/violet → blue channel dominates green on average.
-    const avg = (i: number) => shades.reduce((a, s) => a + s[i]!, 0) / shades.length;
+    const avg = (i: number) => shades.reduce((a, s) => a + s[i], 0) / shades.length;
     expect(avg(2)).toBeGreaterThan(avg(1)); // b > g
   });
 

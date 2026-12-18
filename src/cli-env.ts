@@ -118,9 +118,9 @@ export async function checkOrCreateEnv(): Promise<boolean> {
   // For interactive mode, offer to create the file
   if (process.stdin.isTTY) {
     console.log("  请选择操作:");
-    console.log(terminalColors.highlight("    1.") + " 复制模板并编辑 (推荐)");
-    console.log(terminalColors.highlight("    2.") + " 仅复制模板，稍后手动编辑");
-    console.log(terminalColors.highlight("    3.") + " 退出");
+    console.log(`${terminalColors.highlight("    1.")} 复制模板并编辑 (推荐)`);
+    console.log(`${terminalColors.highlight("    2.")} 仅复制模板，稍后手动编辑`);
+    console.log(`${terminalColors.highlight("    3.")} 退出`);
     console.log("");
 
     const readline = await import("node:readline");
@@ -268,7 +268,8 @@ Options:
                              Extra permission deny rules, comma separated
   --append-system-prompt <text> Append text to the system prompt
   --system-prompt <text>     Replace the default system prompt
-  --max-turns <n>            Turn bound (positive integer, or "unlimited")
+  --max-turns <n>            Main turn cap (positive integer, or "unlimited")
+                             Overrides CCR_MAX_TURNS across all CLI modes
   --disable-slash-commands   Disable all skills (disk + plugin); built-in
                              slash commands and MCP prompts stay available
   -w, --worktree [name]      Run the session in a new git worktree; the name

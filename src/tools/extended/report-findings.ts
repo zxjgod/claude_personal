@@ -143,7 +143,7 @@ export const ReportFindingsTool: Tool = buildTool({
     ];
 
     for (let i = 0; i < report.findings.length; i++) {
-      const f = report.findings[i]!;
+      const f = report.findings[i];
       const location = f.line ? `${f.file}:${f.line}` : f.file;
       const verdict = f.verdict ? ` [${f.verdict}]` : "";
       const outcome = f.outcome ? ` → ${f.outcome}` : "";

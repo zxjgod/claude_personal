@@ -6,6 +6,9 @@
 
 ### 使用影响
 
+- **回合与命令行**。TUI、`--no-tui` 与 `-p` 统一采用命令行优先的回合上限。结果帧的 `num_turns` 计入最后一次回答。无效的限额或输入输出格式在调用模型前报错，详细模式横幅显示当前包版本。
+- **Shell 执行**。策略文件无效时拒绝执行命令。Windows 原生模式要求受限令牌，启动失败不会回到普通进程。目录与网络限制见[局限性说明](局限性说明.md)。
+- **SDK 与发布包**。TypeScript SDK 支持 `bare: true`。发布包排除测试声明，未随包分发的说明改为仓库链接。
 - **会话与工作树**。工作树内切换子目录后，附件、文件工具与审批预览使用同一目录。项目记忆按来源仓库读取和归档。`--resume` 找不到指定会话会停止，`--continue` 按更新时间选择，`--session-id` 保留明确指定的新 ID。
 - **上下文和费用**。压缩旧工具结果后重新判断是否需要模型摘要。SDK 输入的 PDF 按转换后的文本与页面估算。会话、循环与共享预算采用同一套缓存计费逻辑。
 - **扩展与运行环境**。技能短目录按模型可调用性筛选。可兼容的端点支持按需加载 MCP 定义。`/status` 展示媒体能力来源和 Shell 目录。原生沙箱下，Bash 工具只向模型提供前台选项。
@@ -109,21 +112,21 @@
 
 - **SDK 控制请求去重（2026-11-25 本地增量）**：TypeScript 与 Python SDK 在同一 CLI 进程内只处理一次审批请求 ID。重复帧产生协议诊断。CLI 收到重复控制请求时重发原响应，避免上一轮的中断命令取消下一轮审批。
 
-- **中断后的编码协作验收（2026-11-22 本地增量）**：核心测量新增严格 TypeScript 多文件任务。首个 CLI 在隔离 worker 草案审查后被 SDK 主动中断，新 CLI 恢复原 agent 和工作树，按变更后的排序要求修订并整合，最终通过构建、测试、边界检查和干净仓库补丁重放。评估器只在指定工具、精确命令的结果和预期中断终态都已观察到时允许续跑，普通错误不会被当作恢复证据。历史 v3 两轮曾为 1/2；v4 增加首段恢复预留、Agent 调用预算、内容无关心跳、可恢复超时，以及按 Agent 类型在漏传 isolation 时自动强制 worktree 的路径防护，路径防护后复测曾为 1/2；补齐 Anthropic 通用连接错误的统一 transient 重试及脱敏重试审计后，两轮复测为 2/2，均完成恢复、整合和补丁重放。本轮未实际触发连接重试，断连恢复由真实本地 Anthropic socket 故障测试证明。报告保存每段起止/剩余预算、部分输出、worker 进度、result 错误与进程 cleanup，不再笼统归因 provider 挂起。活跃 worker 回归另覆盖模型流、工具和输出扫描期间取消；Agent/Task 不再在扫描与资源收尾前误发成功终态，Task 晚取消会保存 interrupted 并可恢复原 worktree。可恢复 typed run 即使无修改也保留原 worktree，MCP 异步收尾中的晚取消不会再造成结果、run 与进度原因互相矛盾。Task 现已继承与 Agent 相同的单次委派墙钟预算、started/heartbeat/tool/done 进度、零预算早退和扫描期耗尽保护，预算只取消 worker，不连带中止父查询。Team 成员 turn 也支持同一预算与进度契约；目标成员耗尽后保存 stopped、错误和对话快照，父查询与兄弟成员继续，恢复后可沿用原成员历史。Workflow 步骤 worker 同样获得独立预算与进度；耗尽后保留未确认位置，默认恢复不重放任何副作用，只有核对后显式 retryUnconfirmed 才重试未确认步骤并复用已确认缓存。见[中断协作验收](更新日志/20261122-interrupted-catalog-collaboration.md)。
-- **多模块编码与官方真实对照（2026-11-23 本地增量）**：新增严格 TypeScript 订阅计费任务，覆盖精确金额、JSONL、发票、排序汇总、构建后中断恢复和干净仓库补丁重放。用户明确授权后，本实现真实四轮为 **0/4**：均恢复原 session，但隐藏精确金额、溢出或异常验收失败，patch replay 均 false。官方首次 `spawn claude ENOENT` 仅作启动证据；Claude Code 2.1.202 实际四轮也为 **0/4**，三轮首段超时，一轮组合 build/test 命令绕过精确限制而未恢复。官方组实际越权命令暴露了对照权限缺口，不能据此宣称效果等价或优劣。再次授权后的 evaluator 10 本实现复测仍为 0/4；官方也为 0/4，但预防性 PreToolUse hook 已阻止全部越权，失败转为官方专用中断终态未适配，不能当作最终语义结果。evaluator 11 窄条件接受该官方终态，真实官方 CLI + 本地模拟 provider 的权限/恢复四场景 4/4，相关回归 48/48、核心集 34 文件 474/474。追加授权后的官方 evaluator 11 外部四轮均恢复原 session 且无越权执行，但最终仍为 0/4：隐藏验收发现精确边界、normalizeId 异常和 parse 校验复用问题，patch replay 均 false。本实现最新同为 0/4，不提前宣称效果等价。逐轮 usage、费用、失败、补丁和权限/恢复证据见[测量记录](更新日志/20261123-subscription-billing-evaluation.md)。
-- **v2 真实复测与 v3 最终段审查（2026-11-23 本地增量）**：本实现 v2 四轮均总时限耗尽，官方两轮超时、两轮隐藏语义失败，双方均 0/4。开放式审查显著增加预算风险。evaluator 13 / v3 改为只在最终自然完成段审查一次，首段不加载 Stop，并禁止超出原始需求的推测性重构；双方本地组合验证首段 0、恢复段 2/2/1/1。相关回归 50/50、核心集 476/476，v3 外部效果尚未测量。见[测量记录](更新日志/20261123-subscription-billing-evaluation.md)。
-- **完成前公共契约审查（2026-11-23 本地增量）**：基于双方八份失败补丁的共同根因，`subscription-billing-v2-completion-review` 通过原生 Stop hook 增加一次结构化公共 API、边界、异常、中间算术和模块契约审查；fixture、prompt、verifier 和预算不变。报告强制保存 Stop lifecycle 与审查续跑证据，缺失即失败。相关回归 50/50，固定核心集 34 文件 476/476，官方本地六场景 6/6，本实现单段/恢复审查通过。该显式能力不默认增加普通用户付费回合，真实复测未获通过样本，结果见上一条。见[测量记录](更新日志/20261123-subscription-billing-evaluation.md)。
-- **上下文保留近期更正（2026-11-14 本地增量）**：自动压缩保留最新真实用户请求及最多两条近期纯文本请求，按时间顺序提供给模型。额外保留的旧文本合计最多 12,000 字符，旧附件仍由摘要处理。见[更正验收](更新日志/20261114-context-correction.md)。
-- **后台 Bash 宿主强停（2026-11-14 本地增量）**：后台命令由独立监护进程持有。CLI 被强制终止后，监护进程尝试停止其仍可追踪的命令树。恢复后的任务记录会报告中断，并说明磁盘快照无法确认命令是否已退出。见[后台进程监护](更新日志/20261114-background-shell-supervisor.md)。
-- **Workflow 未确认步骤（2026-11-14 本地增量）**：worker 启动前保存步骤位置。宿主强停后，`/workflows` 显示原运行 ID 与未确认步骤。默认恢复会停在执行前，核对旧步骤影响后可显式重试。见[恢复记录](更新日志/20261114-workflow-unconfirmed-recovery.md)。
-- **Headless 批次中断恢复（2026-11-14 本地增量）**：会话快照保留整批工具调用及已收到的结果。恢复后，未确认的调用会提示先检查磁盘和外部状态，再决定是否重试。见[批次中断恢复](更新日志/20261114-headless-partial-batch-recovery.md)。
-- **Headless 长任务恢复（2026-11-12 本地增量）**：CLI 接收用户输入后及完整工具批次结束后保存会话。模型响应尚未结束时宿主被强停，可以从最近保存的批次恢复并继续处理新要求。见[恢复记录](更新日志/20261112-headless-crash-recovery.md)。
-- **SDK 结果归属（2026-11-12 本地增量）**：本项目 CLI 为带 `input_id` 的输入回传相同标识。TypeScript 与 Python SDK 拒绝用重复、乱序或缺少必需标识的结果完成后续输入。中断后的新输入与恢复后的新进程使用各自标识。见[结果归属记录](更新日志/20261112-sdk-result-ownership.md)。
-- **工作树补丁冲突验收（2026-11-12 本地增量）**：真实 CLI 测试覆盖并发子代理修改同一处代码、Git 拒绝重叠补丁、主模型解决冲突以及同文件用户改动的保留。见[冲突验收](更新日志/20261112-collaboration-conflict-evaluation.md)。
-- **跨进程协作验收（2026-11-12 本地增量）**：评估器支持在首个 CLI 正常退出后用原会话 ID 启动新的 CLI。新增离线回归验证从已保存的审查继续原工作树并整合补丁，另用真实 `k3` 测量完成率与超时。见[跨进程验收](更新日志/20261112-collaboration-resume-evaluation.md)。
-- **子代理协作验收（2026-11-12 本地增量）**：通过真实 CLI 验证主模型委派、审查、恢复同一工作树及整合补丁。评估器可在 Git 夹具内预置未暂存改动，独立重放候选补丁并检查改动是否保留。见[协作验收](更新日志/20261112-collaboration-evaluation.md)。
-- **隔离子代理恢复（2026-11-12 本地增量）**：Agent 和 Task 用同一个 agent id 恢复时继续原隔离工作树，沿用工作会话。原工作树缺失、分支变更或偏离初始基点时，恢复会在运行工具前报错。见[修复记录](更新日志/20261112-subagent-worktree-resume-fix.md)。
-- **工程编码验收（2026-11-12 本地增量）**：新增 TypeScript 构建修复与模块迁移套件，验证公开类型、运行边界、实际构建/测试及候选补丁重放。评估器补丁现在包含暂存移动、创建文件和根文档，固定命令审批覆盖原本自动允许的只读 Shell。真实 `k3` 严格配置两轮 4/4 通过，口径与边界见[记录](更新日志/20261112-repository-task-evaluation.md)。进程收尾另补齐 Windows 非零原生返回码的状态核验。
+- **中断后的编码协作验收（2026-11-22 本地增量）**：核心测量新增严格 TypeScript 多文件任务。首个 CLI 在隔离 worker 草案审查后被 SDK 主动中断，新 CLI 恢复原 agent 和工作树，按变更后的排序要求修订并整合，最终通过构建、测试、边界检查和干净仓库补丁重放。评估器只在指定工具、精确命令的结果和预期中断终态都已观察到时允许续跑，普通错误不会被当作恢复证据。历史 v3 两轮曾为 1/2；v4 增加首段恢复预留、Agent 调用预算、内容无关心跳、可恢复超时，以及按 Agent 类型在漏传 isolation 时自动强制 worktree 的路径防护，路径防护后复测曾为 1/2；补齐 Anthropic 通用连接错误的统一 transient 重试及脱敏重试审计后，两轮复测为 2/2，均完成恢复、整合和补丁重放。本轮未实际触发连接重试，断连恢复由真实本地 Anthropic socket 故障测试证明。报告保存每段起止/剩余预算、部分输出、worker 进度、result 错误与进程 cleanup，不再笼统归因 provider 挂起。活跃 worker 回归另覆盖模型流、工具和输出扫描期间取消；Agent/Task 不再在扫描与资源收尾前误发成功终态，Task 晚取消会保存 interrupted 并可恢复原 worktree。可恢复 typed run 即使无修改也保留原 worktree，MCP 异步收尾中的晚取消不会再造成结果、run 与进度原因互相矛盾。Task 现已继承与 Agent 相同的单次委派墙钟预算、started/heartbeat/tool/done 进度、零预算早退和扫描期耗尽保护，预算只取消 worker，不连带中止父查询。Team 成员 turn 也支持同一预算与进度契约；目标成员耗尽后保存 stopped、错误和对话快照，父查询与兄弟成员继续，恢复后可沿用原成员历史。Workflow 步骤 worker 同样获得独立预算与进度；耗尽后保留未确认位置，默认恢复不重放任何副作用，只有核对后显式 retryUnconfirmed 才重试未确认步骤并复用已确认缓存。见[中断协作验收](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261122-interrupted-catalog-collaboration.md)。
+- **多模块编码与官方真实对照（2026-11-23 本地增量）**：新增严格 TypeScript 订阅计费任务，覆盖精确金额、JSONL、发票、排序汇总、构建后中断恢复和干净仓库补丁重放。用户明确授权后，本实现真实四轮为 **0/4**：均恢复原 session，但隐藏精确金额、溢出或异常验收失败，patch replay 均 false。官方首次 `spawn claude ENOENT` 仅作启动证据；Claude Code 2.1.202 实际四轮也为 **0/4**，三轮首段超时，一轮组合 build/test 命令绕过精确限制而未恢复。官方组实际越权命令暴露了对照权限缺口，不能据此宣称效果等价或优劣。再次授权后的 evaluator 10 本实现复测仍为 0/4；官方也为 0/4，但预防性 PreToolUse hook 已阻止全部越权，失败转为官方专用中断终态未适配，不能当作最终语义结果。evaluator 11 窄条件接受该官方终态，真实官方 CLI + 本地模拟 provider 的权限/恢复四场景 4/4，相关回归 48/48、核心集 34 文件 474/474。追加授权后的官方 evaluator 11 外部四轮均恢复原 session 且无越权执行，但最终仍为 0/4：隐藏验收发现精确边界、normalizeId 异常和 parse 校验复用问题，patch replay 均 false。本实现最新同为 0/4，不提前宣称效果等价。逐轮 usage、费用、失败、补丁和权限/恢复证据见[测量记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261123-subscription-billing-evaluation.md)。
+- **v2 真实复测与 v3 最终段审查（2026-11-23 本地增量）**：本实现 v2 四轮均总时限耗尽，官方两轮超时、两轮隐藏语义失败，双方均 0/4。开放式审查显著增加预算风险。evaluator 13 / v3 改为只在最终自然完成段审查一次，首段不加载 Stop，并禁止超出原始需求的推测性重构；双方本地组合验证首段 0、恢复段 2/2/1/1。相关回归 50/50、核心集 476/476，v3 外部效果尚未测量。见[测量记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261123-subscription-billing-evaluation.md)。
+- **完成前公共契约审查（2026-11-23 本地增量）**：基于双方八份失败补丁的共同根因，`subscription-billing-v2-completion-review` 通过原生 Stop hook 增加一次结构化公共 API、边界、异常、中间算术和模块契约审查；fixture、prompt、verifier 和预算不变。报告强制保存 Stop lifecycle 与审查续跑证据，缺失即失败。相关回归 50/50，固定核心集 34 文件 476/476，官方本地六场景 6/6，本实现单段/恢复审查通过。该显式能力不默认增加普通用户付费回合，真实复测未获通过样本，结果见上一条。见[测量记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261123-subscription-billing-evaluation.md)。
+- **上下文保留近期更正（2026-11-14 本地增量）**：自动压缩保留最新真实用户请求及最多两条近期纯文本请求，按时间顺序提供给模型。额外保留的旧文本合计最多 12,000 字符，旧附件仍由摘要处理。见[更正验收](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261114-context-correction.md)。
+- **后台 Bash 宿主强停（2026-11-14 本地增量）**：后台命令由独立监护进程持有。CLI 被强制终止后，监护进程尝试停止其仍可追踪的命令树。恢复后的任务记录会报告中断，并说明磁盘快照无法确认命令是否已退出。见[后台进程监护](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261114-background-shell-supervisor.md)。
+- **Workflow 未确认步骤（2026-11-14 本地增量）**：worker 启动前保存步骤位置。宿主强停后，`/workflows` 显示原运行 ID 与未确认步骤。默认恢复会停在执行前，核对旧步骤影响后可显式重试。见[恢复记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261114-workflow-unconfirmed-recovery.md)。
+- **Headless 批次中断恢复（2026-11-14 本地增量）**：会话快照保留整批工具调用及已收到的结果。恢复后，未确认的调用会提示先检查磁盘和外部状态，再决定是否重试。见[批次中断恢复](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261114-headless-partial-batch-recovery.md)。
+- **Headless 长任务恢复（2026-11-12 本地增量）**：CLI 接收用户输入后及完整工具批次结束后保存会话。模型响应尚未结束时宿主被强停，可以从最近保存的批次恢复并继续处理新要求。见[恢复记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261112-headless-crash-recovery.md)。
+- **SDK 结果归属（2026-11-12 本地增量）**：本项目 CLI 为带 `input_id` 的输入回传相同标识。TypeScript 与 Python SDK 拒绝用重复、乱序或缺少必需标识的结果完成后续输入。中断后的新输入与恢复后的新进程使用各自标识。见[结果归属记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261112-sdk-result-ownership.md)。
+- **工作树补丁冲突验收（2026-11-12 本地增量）**：真实 CLI 测试覆盖并发子代理修改同一处代码、Git 拒绝重叠补丁、主模型解决冲突以及同文件用户改动的保留。见[冲突验收](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261112-collaboration-conflict-evaluation.md)。
+- **跨进程协作验收（2026-11-12 本地增量）**：评估器支持在首个 CLI 正常退出后用原会话 ID 启动新的 CLI。新增离线回归验证从已保存的审查继续原工作树并整合补丁，另用真实 `k3` 测量完成率与超时。见[跨进程验收](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261112-collaboration-resume-evaluation.md)。
+- **子代理协作验收（2026-11-12 本地增量）**：通过真实 CLI 验证主模型委派、审查、恢复同一工作树及整合补丁。评估器可在 Git 夹具内预置未暂存改动，独立重放候选补丁并检查改动是否保留。见[协作验收](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261112-collaboration-evaluation.md)。
+- **隔离子代理恢复（2026-11-12 本地增量）**：Agent 和 Task 用同一个 agent id 恢复时继续原隔离工作树，沿用工作会话。原工作树缺失、分支变更或偏离初始基点时，恢复会在运行工具前报错。见[修复记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261112-subagent-worktree-resume-fix.md)。
+- **工程编码验收（2026-11-12 本地增量）**：新增 TypeScript 构建修复与模块迁移套件，验证公开类型、运行边界、实际构建/测试及候选补丁重放。评估器补丁现在包含暂存移动、创建文件和根文档，固定命令审批覆盖原本自动允许的只读 Shell。真实 `k3` 严格配置两轮 4/4 通过，口径与边界见[记录](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261112-repository-task-evaluation.md)。进程收尾另补齐 Windows 非零原生返回码的状态核验。
 - **SDK 命令进程收尾（2026-11-12 本地增量）**：TS 查询早退、外部取消、输入源失败和 Python 断开现在清理自有 CLI 的普通进程树，避免 CLI 已结束而前台/后台命令仍运行；TS 暂停消费时取消仍能触发清理。已完成请求先允许正常 EOF 保存；硬停止后恢复读取最后快照的中断状态与诊断，不自动重启命令。主动脱离或已失去父关系的进程仍不在保证内。
 - **后台任务归属（2026-11-12 本地增量）**：子代理启动的后台任务由主会话统一管理，子代理仅可访问自身及下级任务；Agent/Task 恢复与 Team 连续回合保持范围。CLI 切换会话后退出会清理本次访问过的会话作业，保留无关会话；旧会话只更新后台诊断，不改变目标、队列或保存时间。
 - **后台生命周期（2026-11-12 本地增量）**：取消和 TTL 等真实进程关闭或代理清理完成后才发布终态；不带 reason 的取消正确记录 killed，父回合取消的后台代理也不会误报 done。后台命令非零退出报告 error 与退出码，补齐解码尾字节并按 stdout/stderr 合计限制输出。取消输出等待不结束任务；已取消的 Bash/PowerShell 请求不启动进程。headless 正常结束、REPL 退出和 TUI `/exit` 清理自有作业后再保存状态，无法停止的作业报告告警并保持 running 记录。
@@ -160,11 +163,11 @@
 
 ### 变更依据
 
-- [v1.6.1 审查问题修复与运行环境调整](./更新日志/20261002-review-remediation.md)
+- [v1.6.1 审查问题修复与运行环境调整](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261002-review-remediation.md)
 - 2026-10-06 本地增量：消息布局、输入与文件补全、帮助页、选择器配色、会话回退和版本说明。
 - 2026-10-07 本地增量：发布白名单、无调用代码清理、文档与旧计划归档。
-- [2026-10-08 PDF 故障修复与多模态检查](./更新日志/20261008-multimodal-pdf.md)。
-- [2026-11-07 SDK 控制协议与权限审批通道](./更新日志/20261107-sdk-control-protocol.md)。
+- [2026-10-08 PDF 故障修复与多模态检查](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261008-multimodal-pdf.md)。
+- [2026-11-07 SDK 控制协议与权限审批通道](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261107-sdk-control-protocol.md)。
 
 ---
 
@@ -179,7 +182,7 @@
 
 ### 变更依据
 
-[v1.6.0 全面升级、配置迁移及能力边界](./更新日志/20261002-comprehensive-upgrade.md)
+[v1.6.0 全面升级、配置迁移及能力边界](https://github.com/zxjgod/claude_personal/blob/main/docs/更新日志/20261002-comprehensive-upgrade.md)
 
 ---
 
@@ -189,7 +192,7 @@
 
 - 新增 `scripts/doc-sync.mjs`（`npm run docs:sync`）一键复核项目指标（版本/行数/文件数/命令数/工具数/测试文件数），`--check` 与 `项目总览.md` 比对，已挂 `.husky/pre-commit` 作警告。
 - `new-tools.test.ts` 的 WebFetchTool URL 测试改为 stub `fetch`，不再依赖真实网络（此前受限网络下超时，套件 951/952）。
-- `package.json` version 定为 **1.2.0**（唯一版本真源），`项目总览.md`/`架构.md`/`维护方案.md`/`快速开始.md`/`.env.example`/CHANGELOG 同步校正。详见 [`更新日志/20260802-doc-sync-and-hermetic-tests.md`](archive/历史更新记录/20260802-doc-sync-and-hermetic-tests.md)。
+- `package.json` version 定为 **1.2.0**（唯一版本真源），`项目总览.md`/`架构.md`/`维护方案.md`/`快速开始.md`/`.env.example`/CHANGELOG 同步校正。详见 [`更新日志/20260802-doc-sync-and-hermetic-tests.md`](https://github.com/zxjgod/claude_personal/blob/main/docs/archive/历史更新记录/20260802-doc-sync-and-hermetic-tests.md)。
 
 ---
 
@@ -284,7 +287,7 @@ Smoke Test: PASSED
 
 ### 安全与架构修复（`0ca3cd4`：S-2 / S-4 / P1-1 / P1-4 / M-7）
 
-详见 [`更新日志/20260708-three-week-security-architecture-fixes.md`](archive/历史更新记录/20260708-three-week-security-architecture-fixes.md)。
+详见 [`更新日志/20260708-three-week-security-architecture-fixes.md`](https://github.com/zxjgod/claude_personal/blob/main/docs/archive/历史更新记录/20260708-three-week-security-architecture-fixes.md)。
 
 - **S-2 子代理权限继承**：Team 子代理改用 `createSubAgentApprover()`，破坏性工具（bash/write/edit）不再绕过父级审批，与 task.ts fork 模式一致。
 - **S-4 统一 usage 口径**：移除 Anthropic 路径的 cache token 重复计数，`input_tokens` 用 provider 上报值。
@@ -294,7 +297,7 @@ Smoke Test: PASSED
 
 ### 代码审查修复（M41 改动复审）
 
-对未提交的 M41 改动（输入历史导航 + Emacs 行编辑 + highlight.js 语法高亮 + 结构化错误显示）进行代码审查，修复 4 个问题并清理死代码。详见 [`更新日志/20260708-code-review-fixes.md`](archive/历史更新记录/20260708-code-review-fixes.md)。
+对未提交的 M41 改动（输入历史导航 + Emacs 行编辑 + highlight.js 语法高亮 + 结构化错误显示）进行代码审查，修复 4 个问题并清理死代码。详见 [`更新日志/20260708-code-review-fixes.md`](https://github.com/zxjgod/claude_personal/blob/main/docs/archive/历史更新记录/20260708-code-review-fixes.md)。
 
 #### 修复
 

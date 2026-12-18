@@ -531,11 +531,14 @@ async function runSpecs(
       };
       try {
         signal?.throwIfAborted();
+        const field = HOOK_TYPE_FIELDS[spec.type][0];
+        const target = spec[field];
+        if (!target) throw new Error(`Missing ${field} for ${spec.type} hook`);
         if (spec.type === "command")
-          return await runCommandHook(spec.command!, stdin, cwd, timeoutMs, onOutput, signal);
+          return await runCommandHook(target, stdin, cwd, timeoutMs, onOutput, signal);
         if (spec.type === "http") {
           const timeoutSignal = AbortSignal.timeout(timeoutMs);
-          const response = await fetch(spec.url!, {
+          const response = await fetch(target, {
             method: "POST",
             headers: { "Content-Type": "application/json", ...spec.headers },
             body: JSON.stringify(stdin),
@@ -587,13 +590,13 @@ async function runSpecs(
             const invocation =
               spec.type === "mcp_tool"
                 ? services.callMcpTool?.(
-                    spec.server ? `mcp__${spec.server}__${spec.tool}` : spec.tool!,
+                    spec.server ? `mcp__${spec.server}__${target}` : target,
                     Object.fromEntries(
                       Object.entries(spec.input ?? {}).map(([key, value]) => [key, expand(value)]),
                     ),
                     ...cancellation,
                   )
-                : services.evaluate?.(spec.prompt!, stdin, spec.type === "agent", ...cancellation);
+                : services.evaluate?.(target, stdin, spec.type === "agent", ...cancellation);
             if (!invocation) throw new Error(`Hook ${spec.type} service is unavailable`);
             return await Promise.race([
               invocation,

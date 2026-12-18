@@ -18,7 +18,7 @@ import type { Tool, ToolResult } from "../../types.js";
 import { InputValidator } from "../../utils/input-validator.js";
 import { type BuildToolConfig, buildTool } from "../registry.js";
 import { isBinary } from "../utils/file.js";
-import { resolveAllowedWorkspaceFile } from "../utils/path.js";
+import { FILE_PATH_DESCRIPTION, resolveAllowedWorkspaceFile } from "../utils/path.js";
 
 const DEFAULT_TEXT_LINES = 2000;
 const RESEARCH_DEFAULT_LINES = 100;
@@ -221,7 +221,7 @@ async function readLargeText(
 }
 
 const ReadSchema = z.strictObject({
-  filePath: z.string().describe("The absolute path to the file to read"),
+  filePath: z.string().describe(FILE_PATH_DESCRIPTION),
   offset: z
     .number()
     .int()
@@ -243,12 +243,9 @@ const ReadSchema = z.strictObject({
 
 function readPrompt(window: string): string {
   return (
-    "Read a file from the local filesystem. Returns text content with line numbers (4-space padded). " +
-    "Parameters: file_path (required, absolute path to the file; `filePath` " +
-    "is also accepted), " +
-    "offset (optional, line number to start reading from, 1-based), " +
-    `limit (optional, maximum number of lines to read, ${window}). ` +
-    "For part of a long line, set column (1-based UTF-16 column) and use offset for its line number; omit limit or set it to 1. " +
+    "Read a local file. Required file_path, preferably workspace-relative. " +
+    `Text has 4-space padded line numbers. Optional offset (1-based line) and limit (lines, ${window}). ` +
+    "For a long line use offset and column (1-based UTF-16), with limit omitted or 1. " +
     "Images (PNG/JPG/GIF/WebP) are returned as visual content blocks. " +
     "Videos (MP4/MOV/WebM/MKV) return sampled frames, not sound or continuous motion. " +
     "WAV/MP3 recordings require an audio-capable model. Never infer omitted media content. " +

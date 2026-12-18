@@ -64,7 +64,7 @@ export function helpLines(
     for (let i = 0; i < Math.max(labels.length, descriptions.length); i++) {
       const left = labels[i] ?? "";
       lines.push({
-        label: padAligned(left, visualWidth(left), labelWidth) + "  ",
+        label: `${padAligned(left, visualWidth(left), labelWidth)}  `,
         description: descriptions[i] ?? "",
         color,
       });

@@ -94,7 +94,7 @@ export function enqueueScheduledInput(input: PendingScheduledInput): void {
 
 export function takeScheduledInput(scope: ScheduleScope): ScheduledInput | undefined {
   for (let index = 0; index < pendingInputs.length; ) {
-    const item = pendingInputs[index]!;
+    const item = pendingInputs[index];
     if (!matchesScheduleScope(item, scope)) {
       index++;
       continue;

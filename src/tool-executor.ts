@@ -20,6 +20,7 @@ import { BashTool } from "./tools/core/bash.js";
 import { PowerShellTool } from "./tools/core/powershell.js";
 import { WriteTool } from "./tools/core/write.js";
 import { InputValidationError } from "./tools/registry.js";
+import { isDirectGitMove } from "./tools/utils/command.js";
 import { resolveTool } from "./tools/utils/official-names.js";
 import { expandWriteBody, reusableWriteBody } from "./tools/write-content-retry.js";
 import type {
@@ -411,6 +412,11 @@ export async function executeSingleTool(
       }
     };
 
+    // Capture a primitive before hooks or approval can rewrite the command.
+    const requestedCommand =
+      (tool === BashTool || tool === PowerShellTool) && !input.run_in_background
+        ? input.command
+        : undefined;
     // === PreToolUse hook (before permission + side effects) ===
     if (hooks) {
       const pre = await withToolWatchdog(
@@ -652,6 +658,14 @@ export async function executeSingleTool(
       readFiles.add(input.filePath);
     }
 
+    const gitMove =
+      requestedCommand !== undefined &&
+      requestedCommand === input.command &&
+      !cached &&
+      !input.run_in_background &&
+      result.error == null &&
+      result.metadata?.exitCode === 0 &&
+      isDirectGitMove(requestedCommand);
     // === PostToolUse hook (may rewrite the result) ===
     if (hooks) {
       const post = await withToolWatchdog(
@@ -705,6 +719,7 @@ export async function executeSingleTool(
       result,
       isError: result.error != null,
       formatted,
+      ...(gitMove && { gitMove: true as const }),
       durationMs: duration,
     };
   } catch (error) {

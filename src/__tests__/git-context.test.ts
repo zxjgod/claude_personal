@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatGitContext, gatherDiffSummary, gatherGitContext } from "../git-context.js";
+import { required } from "./fixtures/required.js";
 
 let repo: string;
 let hasGit = true;
@@ -49,11 +50,11 @@ describe("gatherGitContext", () => {
     // Now create an uncommitted change.
     fs.writeFileSync(path.join(repo, "b.txt"), "dirty");
 
-    const ctx = await gatherGitContext(repo);
+    const ctx = required(await gatherGitContext(repo));
     expect(ctx).not.toBeNull();
-    expect(ctx!.branch).toBe("main");
-    expect(ctx!.recentCommits).toContain("first commit");
-    expect(ctx!.dirtyFiles.some((f) => f.includes("b.txt"))).toBe(true);
+    expect(ctx.branch).toBe("main");
+    expect(ctx.recentCommits).toContain("first commit");
+    expect(ctx.dirtyFiles.some((f) => f.includes("b.txt"))).toBe(true);
   });
 
   it("reports a clean working tree after commit", async () => {
@@ -61,8 +62,8 @@ describe("gatherGitContext", () => {
     fs.writeFileSync(path.join(repo, "a.txt"), "hello");
     git(["add", "."], repo);
     git(["commit", "-m", "init"], repo);
-    const ctx = await gatherGitContext(repo);
-    expect(ctx!.dirtyFiles).toHaveLength(0);
+    const ctx = required(await gatherGitContext(repo));
+    expect(ctx.dirtyFiles).toHaveLength(0);
   });
 });
 

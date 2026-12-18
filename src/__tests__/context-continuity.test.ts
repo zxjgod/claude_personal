@@ -12,6 +12,7 @@ import { ReadTool } from "../tools/core/read.js";
 import { WriteTool } from "../tools/core/write.js";
 import { buildTool } from "../tools/registry.js";
 import type { Message, ModelCaller, ModelConfig } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 const config: ModelConfig = { provider: "custom", model: "fixture", apiKey: "unused" };
 
@@ -80,10 +81,12 @@ it("compresses consecutive parallel tool batches while preserving call/result pa
 
 it("retains a copy of an older result referenced by two compacted tail results", async () => {
   const history = toolHistory();
-  const anchor = history.find(
-    (message): message is Extract<Message, { role: "tool" }> =>
-      message.role === "tool" && message.tool_call_id === "0-a",
-  )!;
+  const anchor = required(
+    history.find(
+      (message): message is Extract<Message, { role: "tool" }> =>
+        message.role === "tool" && message.tool_call_id === "0-a",
+    ),
+  );
   for (const message of history) {
     if (message.role === "tool" && message.tool_call_id.startsWith("29-"))
       message.content = "[duplicate of earlier tool result 0-a]";
@@ -141,7 +144,7 @@ it("makes a large folded result available through Read after restoring the compa
     expect(archive).toMatchObject({ toolCallId: "29-a", toolName: "read" });
     expect(fs.readFileSync(archive.path, "utf8")).toBe(original);
     await persistence.save(sessionId, result);
-    const resumed = await new PersistenceManager(root).loadForResume(sessionId);
+    const resumed = required(await new PersistenceManager(root).loadForResume(sessionId));
     expect(resumed).not.toBeNull();
     let calls = 0;
     const caller: ModelCaller = async function* (history, _tools, systemPrompt) {
@@ -167,7 +170,7 @@ it("makes a large folded result available through Read after restoring the compa
       ).toContain(marker);
       yield* lossySummary(history, [], systemPrompt, config);
     };
-    const loop = agentLoop(resumed!.messages, [ReadTool], caller, config, {
+    const loop = agentLoop(resumed.messages, [ReadTool], caller, config, {
       systemPrompt: "",
       speculation: false,
       toolContext: { workspaceRoot: root, sessionId, permissionMode: "default" },

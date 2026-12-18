@@ -152,18 +152,18 @@ it("cancels a scoped approval and ignores its late interrupt without denying sib
   const sibling = channel.requestPermission("write", { filePath: "sibling.txt" });
   scope.abort();
   expect(frames).toHaveLength(3);
-  expect(frames[2]).toEqual({ type: "control_cancel_request", request_id: frames[0]!.request_id });
+  expect(frames[2]).toEqual({ type: "control_cancel_request", request_id: frames[0].request_id });
   await expect(worker).resolves.toEqual({
     behavior: "deny",
     message: "permission request cancelled",
   });
   channel.handleResponse({
-    request_id: frames[0]!.request_id,
+    request_id: frames[0].request_id,
     subtype: "success",
     response: { behavior: "deny", interrupt: true },
   });
   channel.handleResponse({
-    request_id: frames[1]!.request_id,
+    request_id: frames[1].request_id,
     subtype: "success",
     response: { behavior: "allow" },
   });
@@ -179,7 +179,7 @@ it("routes permission asks through can_use_tool and executes on allow", async ()
   });
   h.userLine("go");
   await vi.waitFor(() => expect(permissionRequest(h.frames())).toBeDefined());
-  const request = permissionRequest(h.frames())!;
+  const request = permissionRequest(h.frames());
   expect(request.request.tool_name).toBe("probe");
   expect(request.request.input).toEqual({ value: "original" });
   h.send({
@@ -209,7 +209,7 @@ it("applies updatedInput from the approval response before execution", async () 
     type: "control_response",
     response: {
       subtype: "success",
-      request_id: permissionRequest(h.frames())!.request_id,
+      request_id: permissionRequest(h.frames()).request_id,
       response: { behavior: "allow", updatedInput: { value: "rewritten" } },
     },
   });
@@ -227,7 +227,7 @@ it("honors updatedInput on the dangerous-pattern safety-floor ask", async () => 
   });
   h.userLine("go");
   await vi.waitFor(() => expect(permissionRequest(h.frames())).toBeDefined());
-  const request = permissionRequest(h.frames())!;
+  const request = permissionRequest(h.frames());
   expect(request.request.tool_name).toBe("bash");
   expect(request.request.input).toEqual({ command: "rm -rf /tmp/target" });
   h.send({
@@ -258,7 +258,7 @@ it("denies execution when the approval response denies", async () => {
     type: "control_response",
     response: {
       subtype: "success",
-      request_id: permissionRequest(h.frames())!.request_id,
+      request_id: permissionRequest(h.frames()).request_id,
       response: { behavior: "deny", message: "not allowed" },
     },
   });

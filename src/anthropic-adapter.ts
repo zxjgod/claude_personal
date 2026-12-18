@@ -13,16 +13,16 @@ import {
   anthropicEffort,
   getEffort,
   kimiMessagesEffort,
-  resolveEffortMaxTokens,
+  resolveModelOutputLimit,
 } from "./effort.js";
 import { IncompleteModelStreamError } from "./model-error-diagnostics.js";
 import {
   DEFAULT_ANTHROPIC_MODEL,
-  modelMaxOutput,
   modelSupportsAdaptiveThinking,
   modelSupportsEffort,
 } from "./model-metadata.js";
 import { prepareMultimodalMessages } from "./multimodal.js";
+import { openCodeGoRequestOptions } from "./opencode-go.js";
 import { checkResponseForCacheBreak, recordPromptState } from "./prompt-cache.js";
 import { DYNAMIC_BOUNDARY } from "./system-prompt.js";
 import { modelToolResultText } from "./tools/truncation.js";
@@ -358,15 +358,21 @@ export async function countTokensAnthropic(
       maxRetries: 0,
       timeout: 8_000,
     });
-    const res = await client.messages.countTokens({
-      model: config.model || DEFAULT_ANTHROPIC_MODEL,
-      system: systemPrompt,
-      messages: convertMessagesToAnthropic(messages, tools) as unknown as Anthropic.MessageParam[],
-      tools:
-        tools.length > 0
-          ? (formatToolsForAnthropic(tools) as unknown as Anthropic.Tool[])
-          : undefined,
-    });
+    const res = await client.messages.countTokens(
+      {
+        model: config.model || DEFAULT_ANTHROPIC_MODEL,
+        system: systemPrompt,
+        messages: convertMessagesToAnthropic(
+          messages,
+          tools,
+        ) as unknown as Anthropic.MessageParam[],
+        tools:
+          tools.length > 0
+            ? (formatToolsForAnthropic(tools) as unknown as Anthropic.Tool[])
+            : undefined,
+      },
+      openCodeGoRequestOptions(config),
+    );
     return typeof res.input_tokens === "number" ? res.input_tokens : null;
   } catch {
     return null;
@@ -442,10 +448,7 @@ export const anthropicCaller: ModelCaller = async function* (
   // Per-model output cap from the metadata table (e.g. Haiku 4.5 streams to
   // 64K, not the 128K raise ceiling) — an explicit LLM_MAX_TOKENS override
   // must never exceed what the model accepts.
-  const maxTokens = Math.min(
-    resolveEffortMaxTokens(effort, config.maxTokens),
-    modelMaxOutput(model) ?? Number.POSITIVE_INFINITY,
-  );
+  const maxTokens = resolveModelOutputLimit(model, effort, config.maxTokens);
 
   // output_config.effort is a documented 400 on Sonnet 4.5 / Haiku 4.5 —
   // gate on the capability table (Top10 follow-up A5). An explicit
@@ -473,6 +476,7 @@ export const anthropicCaller: ModelCaller = async function* (
     },
     {
       signal: combinedSignal,
+      ...openCodeGoRequestOptions(config),
       // The old `interleaved-thinking-2025-05-14` beta header is GONE:
       // adaptive thinking enables interleaving automatically, and the header
       // is on the API's remove-list (Top10 follow-up #28).
@@ -617,6 +621,7 @@ export const anthropicCaller: ModelCaller = async function* (
     // in deltas) and the agent loop stores them on the assistant message for
     // verbatim passback in convertMessagesToAnthropic above.
     const thinkingBlocks: Array<ThinkingBlock | RedactedThinkingBlock> = [];
+    let incompleteToolInputBytes = 0;
     for (const [index, block] of final.content.entries()) {
       if (block.type === "tool_use") {
         // Blocks already emitted at their content_block_stop boundary are
@@ -635,6 +640,8 @@ export const anthropicCaller: ModelCaller = async function* (
           )
             continue;
           input = readToolInput(pending);
+          if (input === undefined && pending.jsonBuf)
+            incompleteToolInputBytes += Buffer.byteLength(pending.jsonBuf);
           if (!isPlainObject(input)) continue;
         } else {
           input = block.input ?? {};
@@ -699,6 +706,7 @@ export const anthropicCaller: ModelCaller = async function* (
         input < 0 ||
         !Number.isSafeInteger(u?.output_tokens)) && { usageIncomplete: true as const }),
       finish_reason: finishReason,
+      ...(incompleteToolInputBytes > 0 && { incompleteToolInputBytes }),
       ...(thinkingBlocks.length > 0 ? { thinking: thinkingBlocks } : {}),
     };
   } catch (error) {

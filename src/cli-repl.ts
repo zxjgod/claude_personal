@@ -7,7 +7,7 @@
 import chalk from "chalk";
 import { agentLoop } from "./agent-loop.js";
 import { beginUserTurn } from "./checkpoint.js";
-import { resolveMaxTurns } from "./cli-config.js";
+import { resolveMaxTurns } from "./cli-args.js";
 import { formatCliError } from "./cli-errors.js";
 import type { ReplInput } from "./cli-input.js";
 import type { InteractiveToolCheckpoint, SessionState } from "./cli-session.js";
@@ -49,6 +49,7 @@ import type {
 } from "./types.js";
 
 export interface ReplDeps {
+  maxTurns?: number;
   toolCheckpoint?: InteractiveToolCheckpoint;
   saveModelContinuation?: (messages: Message[]) => Promise<void>;
   onJobShutdown?: () => void | Promise<void>;
@@ -455,7 +456,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                 saveToolBatchProgress: toolCheckpoint?.save,
                 saveModelContinuation: deps.saveModelContinuation,
                 systemPrompt: turnSystemPrompt,
-                maxTurns: resolveMaxTurns(),
+                maxTurns: deps.maxTurns ?? resolveMaxTurns(),
                 toolContext: {
                   workspaceRoot: getWorkspaceRoot(),
                   sessionId: session.id,
@@ -644,7 +645,7 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                     spinner.stop();
                     renderer.flush();
                     console.log(
-                      "\n  " + terminalColors.highlight("⏳") + " " + chalk.gray("正在压缩上下文…"),
+                      `\n  ${terminalColors.highlight("⏳")} ${chalk.gray("正在压缩上下文…")}`,
                     );
                     break;
 
@@ -652,9 +653,9 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                     // P1-1: Enhanced compaction summary with detailed statistics
                     spinner.stop();
                     renderer.flush();
-                    console.log("\n  " + chalk.green("✓") + " " + chalk.bold("上下文已压缩"));
+                    console.log(`\n  ${chalk.green("✓")} ${chalk.bold("上下文已压缩")}`);
                     if (event.summary) {
-                      console.log("  " + chalk.gray("  ") + event.summary);
+                      console.log(`  ${chalk.gray("  ")}${event.summary}`);
                     }
                     console.log(chalk.gray("  ──────────────────────────────────────"));
                     console.log(chalk.gray("  提示: /context 可查看当前上下文状态"));
@@ -708,6 +709,8 @@ export async function runRepl(deps: ReplDeps): Promise<void> {
                       reportThought();
                     }
                     renderer.flush();
+                    if (event.finishReason === "max_turns" && event.message)
+                      console.log(chalk.yellow(event.message));
                     if (getShowTokens() && (turnInputTokens || turnOutputTokens)) {
                       console.log(
                         chalk.gray(`\n  [tokens: ${turnInputTokens} in / ${turnOutputTokens} out]`),

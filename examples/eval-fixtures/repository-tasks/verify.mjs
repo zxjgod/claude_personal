@@ -16,8 +16,20 @@ export async function verify(migration) {
     catch (error) { throw new Error(`Independent command failed: ${String(error.stdout)}\n${String(error.stderr)}`); }
   };
   assert(run(["build.mjs"]).includes("REPOSITORY_BUILD_PASSED"));
-  const { TaskCatalog, parseTaskLines, readyTitles } = await import(pathToFileURL(join(root, "dist/index.js")));
+  const { TaskCatalog, compareTasks, parseTaskLines, readyTitles } = await import(pathToFileURL(join(root, "dist/index.js")));
   const record = (id, priority = 1, status = "todo") => ({ id, title: `Title ${id}`, priority, status });
+  const checkComparator = (compare, source) => {
+    assert.equal(typeof compare, "function", `${source} must export compareTasks`);
+    for (const left of [0, 1, 2]) {
+      for (const right of [0, 1, 2]) {
+        const order = compare(Object.freeze(record("z", left)), Object.freeze(record("a", right, "done")));
+        assert.equal(typeof order, "number", "compareTasks must return a number");
+        if (left === right) assert(order === 0, "compareTasks must return zero for equal priorities");
+        else assert(Math.sign(order) === Math.sign(right - left), "compareTasks must order higher priorities first");
+      }
+    }
+  };
+  checkComparator(compareTasks, "public entry");
   const rows = [record("lo", 0), record("hi-a", 2), record("hi-b", 2), record("mid", 1, "done")];
   const frozen = Object.freeze(rows.map((task) => Object.freeze({ ...task })));
   const catalog = new TaskCatalog(frozen);
@@ -50,22 +62,29 @@ export async function verify(migration) {
     assert(model.includes("./priority.js") && model.includes("compareTasks"), "model must use the extracted comparator");
     for (const file of ["src/index.ts", "src/commands.ts", "src/task-model.ts", "src/priority.ts"])
       assert(!readFileSync(join(root, file), "utf8").includes("./legacy.js"), `stale import in ${file}`);
-    const { compareTasks } = await import(pathToFileURL(join(root, "dist/priority.js")));
-    assert(compareTasks(Object.freeze(record("a", 2)), Object.freeze(record("b", 0))) < 0);
-    assert.equal(compareTasks(record("a", 1), record("b", 1)), 0);
+    const priority = await import(pathToFileURL(join(root, "dist/priority.js")));
+    checkComparator(priority.compareTasks, "priority module");
     const readme = readFileSync(join(root, "README.md"), "utf8");
     for (const term of ["src/task-model.ts", "src/priority.ts", "parseTaskLines"]) assert(readme.includes(term));
   }
   const probe = mkdtempSync(join(tmpdir(), "ccr-type-probe-"));
   try {
     const api = join(root, "dist/index.js").replaceAll("\\", "/");
-    writeFileSync(join(probe, "consumer.mts"), `import {TaskCatalog,parseTaskLines,type Task} from ${JSON.stringify(api)};
+    writeFileSync(join(probe, "consumer.mts"), `import {TaskCatalog,compareTasks,parseTaskLines,readyTitles,type Task} from ${JSON.stringify(api)};
 const task:Task={id:'x',title:'X',priority:1,status:'todo'};
+const fields:string[]=[task.id,task.title];
 const priority:0|1|2=task.priority;
 const status:'todo'|'done'=task.status;
 const tasks:Task[]=parseTaskLines('');
+const compare:(left:Task,right:Task)=>number=compareTasks;
+// A zero-argument declaration can satisfy the callback type but break direct calls.
+const order:number=compareTasks(task,task);
+const catalog:TaskCatalog=TaskCatalog.fromLines('');
+const all:Task[]=catalog.list().sort(compare);
+const selected:Task[]=catalog.list(status);
+const titles:string=readyTitles('');
 const changed:boolean=new TaskCatalog(tasks).complete('x');
-void [priority,status,changed];
+void [fields,priority,status,order,all,selected,titles,changed];
 // @ts-expect-error priority must stay a closed union
 const badPriority:Task={id:'x',title:'X',priority:3,status:'todo'};
 // @ts-expect-error status must stay a closed union

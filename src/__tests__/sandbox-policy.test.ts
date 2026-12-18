@@ -1,14 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  __resetSandboxWarnedForTests,
-  reportSandboxDegraded,
-  runWindowsSandbox,
-  splitSandboxWarnings,
-  trimToUtf8Boundary,
-} from "../native-sandbox.js";
+import { describe, expect, it } from "vitest";
+import { runWindowsSandbox, trimToUtf8Boundary } from "../native-sandbox.js";
 import { loadSandboxPolicy, requiresNativeSandbox, sandboxViolation } from "../sandbox-policy.js";
 import { advertisedShellTools, BashTool } from "../tools/core/bash.js";
 
@@ -32,62 +26,68 @@ describe("trimToUtf8Boundary", () => {
   });
 });
 
-// Top10 #7: degraded isolation (restricted token / CreateProcessAsUser
-// unavailable → unrestricted-token fallback) must be surfaced, but as a
-// per-process console notice — never inside result.stderr, which tools and
-// the win32 e2e suite contract to be empty for clean commands.
-describe("degraded-isolation warnings", () => {
-  afterEach(() => {
-    __resetSandboxWarnedForTests();
-    vi.restoreAllMocks();
-  });
-
-  it("strips WARNING sentinels and keeps real host diagnostics", () => {
-    const host = [
-      "ccr-sandbox: WARNING: restricted token unavailable - the command will run WITHOUT token privilege restriction",
-      "ccr-sandbox: spawn failed (win32 error 5)",
-      "some powershell noise",
-    ].join("\n");
-    const { clean, warnings } = splitSandboxWarnings(host);
-    expect(warnings).toEqual([
-      "restricted token unavailable - the command will run WITHOUT token privilege restriction",
-    ]);
-    // Hard-failure lines do NOT carry the WARNING prefix and must survive.
-    expect(clean).toContain("ccr-sandbox: spawn failed (win32 error 5)");
-    expect(clean).toContain("some powershell noise");
-    expect(clean).not.toContain("WARNING");
-  });
-
-  it("passes sentinel-free host stderr through byte-identical", () => {
-    const host = "Add-Type compile error at line 3\n";
-    const { clean, warnings } = splitSandboxWarnings(host);
-    expect(clean).toBe(host);
-    expect(warnings).toEqual([]);
-  });
-
-  it("reduces a sentinel-only host stderr to empty (clean-command contract)", () => {
-    const { clean, warnings } = splitSandboxWarnings("ccr-sandbox: WARNING: fallback\r\n");
-    expect(clean).toBe("");
-    expect(warnings).toEqual(["fallback"]);
-  });
-
-  it("escalates only the first warning per process", () => {
-    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    reportSandboxDegraded(["first degraded reason"]);
-    reportSandboxDegraded(["second degraded reason"]);
-    expect(spy).toHaveBeenCalledTimes(1);
-    expect(String(spy.mock.calls[0][0])).toContain("first degraded reason");
-    expect(String(spy.mock.calls[0][0])).toContain("[ccr-sandbox]");
-  });
-
-  it("stays quiet when there is nothing to report", () => {
-    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    reportSandboxDegraded([]);
-    expect(spy).not.toHaveBeenCalled();
-  });
+it("keeps native launches restricted even when setup fails", () => {
+  const source = fs.readFileSync(new URL("../native-sandbox.ts", import.meta.url), "utf8");
+  expect(source).toContain("CreateProcessAsUser(restricted,shell,");
+  expect(source).not.toMatch(/\bCreateProcess(?:W|A)?\s*\(/);
 });
 
 describe("sandbox policy", () => {
+  it("allows a missing policy but refuses malformed settings before launching a shell", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-policy-"));
+    try {
+      fs.mkdirSync(path.join(root, ".claude"));
+      expect(loadSandboxPolicy(root).enabled).toBe(false);
+      const file = path.join(root, ".claude", "sandbox.json");
+      for (const contents of [
+        "{",
+        '{"enabled":true,"native":"true"}',
+        '{"enabled":true,"allowedDirectories":null}',
+        '{"enabled":true,"nativ":true}',
+      ]) {
+        fs.writeFileSync(file, contents);
+        const result = await BashTool.call(
+          { command: "echo no", description: "check policy" },
+          { workspaceRoot: root, sessionId: "invalid-policy", permissionMode: "default" },
+        );
+        expect(result.error).toMatch(/policy.*refused/i);
+        expect(result.metadata).toBeUndefined();
+      }
+      fs.writeFileSync(file, `\uFEFF${JSON.stringify({ enabled: true, native: true })}`);
+      expect(requiresNativeSandbox(loadSandboxPolicy(root))).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it("rejects a policy path that cannot be read as a regular file", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-policy-path-"));
+    try {
+      fs.mkdirSync(path.join(root, ".claude", "sandbox.json"), { recursive: true });
+      expect(sandboxViolation(loadSandboxPolicy(root), "echo test", root)).toMatch(/refused/i);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("checks the resolved shell working directory including junctions", () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-policy-cwd-"));
+    try {
+      const root = path.join(parent, "workspace");
+      const other = path.join(parent, "other");
+      fs.mkdirSync(root);
+      fs.mkdirSync(other);
+      fs.symlinkSync(
+        other,
+        path.join(root, "link"),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const policy = { enabled: true, network: "deny" as const, allowedDirectories: [root] };
+      expect(sandboxViolation(policy, "echo ok", root)).toBeUndefined();
+      expect(sandboxViolation(policy, "echo no", path.join(root, "link"))).toContain("directory");
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  });
   it("offers only foreground execution under native sandbox without changing the global Bash tool", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-shell-schema-"));
     try {
@@ -330,29 +330,19 @@ describe("native windows sandbox (win32 end-to-end)", () => {
     expect(result.stdout).not.toContain("涓"); // E4 B8 AD decoded as GBK
   });
 
-  win32("degraded-isolation sentinels never leak into result.stderr", async () => {
-    // On machines where CreateProcessAsUser falls back (the common non-admin
-    // case), the C# Warn sentinel travels through the REAL host-stderr pipe.
-    // Whatever the machine does, a clean command's stderr must stay empty and
-    // the escalation (if any) must go to console.error, not the result.
-    __resetSandboxWarnedForTests();
-    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+  win32("reports restricted launch failure without running the command", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-launch-failure-"));
     try {
       const result = await runWindowsSandbox({
-        command: "echo clean-run",
-        cwd: process.cwd(),
-        timeoutMs: 60_000,
+        command: "echo should-not-run",
+        cwd: path.join(root, "missing"),
+        timeoutMs: 30000,
       });
-      expect(result.code).toBe(0);
-      expect(result.stderr).toBe("");
-      expect(result.stderr).not.toContain("ccr-sandbox: WARNING");
-      for (const call of spy.mock.calls) {
-        // The only acceptable console noise is the once-per-process notice.
-        expect(String(call[0])).toContain("[ccr-sandbox]");
-      }
+      expect(result.code).toBe(-101);
+      expect(result.stderr).toContain("CreateProcessAsUser failed");
+      expect(result.stdout).toBe("");
     } finally {
-      spy.mockRestore();
-      __resetSandboxWarnedForTests();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

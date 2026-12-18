@@ -42,7 +42,7 @@ export function TogglePicker({ overlay }: { overlay: Extract<Overlay, { kind: "t
     const cur = valuesRef.current[rowIdx] ?? row.current;
     const at = row.values.indexOf(cur);
     // Wrap around: ← from the first档位 lands on the last (and vice versa).
-    const next = row.values[(at + delta + row.values.length) % row.values.length]!;
+    const next = row.values[(at + delta + row.values.length) % row.values.length];
     if (!onChange(row.id, next)) return;
     const nextValues = valuesRef.current.map((v, i) => (i === rowIdx ? next : v));
     valuesRef.current = nextValues;

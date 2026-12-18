@@ -14,6 +14,7 @@ import { registerSkill, resetSkills } from "../skills.js";
 import { clearCwd, getCwd, setCwd } from "../tools/session-cwd.js";
 import { SessionStats } from "../tui/session-stats.js";
 import type { Message, ModelCaller, ModelConfig } from "../types.js";
+import { required } from "./fixtures/required.js";
 
 // A model caller that yields a single text + done (used by /compact).
 const fakeCaller: ModelCaller = async function* () {
@@ -571,7 +572,7 @@ describe("handleSlashCommand", () => {
       const ctx = ctxFor();
       await handleSlashCommand("/init", ctx);
       const content = fs.readFileSync(path.join(dir, "CLAUDE.md"), "utf-8");
-      expect(content).toContain("# " + path.basename(dir));
+      expect(content).toContain(`# ${path.basename(dir)}`);
       expect(content).toContain("npm run build");
 
       // Second /init without force must not overwrite.
@@ -676,9 +677,9 @@ describe("handleSlashCommand", () => {
 
         // A FRESH instance (simulating a kill + resume) must see the
         // truncated history — not the pre-rewind 4 messages.
-        const reloaded = await new PersistenceManager(root).load(sessionId);
-        expect(reloaded!.messageCount).toBe(2);
-        expect(reloaded!.taskState).toBe("paused");
+        const reloaded = required(await new PersistenceManager(root).load(sessionId));
+        expect(reloaded.messageCount).toBe(2);
+        expect(reloaded.taskState).toBe("paused");
       } finally {
         fs.rmSync(root, { recursive: true, force: true });
       }
@@ -753,8 +754,8 @@ describe("handleSlashCommand", () => {
       const r = await handleSlashCommand("/branch", ctx);
       expect(r.handled).toBe(true);
       expect(saved).toHaveLength(1);
-      expect(saved[0]!.id).toBe("new-branch-id");
-      expect(saved[0]!.msgs).toHaveLength(2);
+      expect(saved[0].id).toBe("new-branch-id");
+      expect(saved[0].msgs).toHaveLength(2);
       // Original messages untouched.
       expect(ctx.messages).toHaveLength(2);
     });
